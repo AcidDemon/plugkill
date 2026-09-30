@@ -1,6 +1,6 @@
 [package]
 name = "plugkill-relay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Kill signal relay mesh for plugkill that fans out authenticated shutdown signals between hosts"
 license = "GPL-3.0-or-later"
