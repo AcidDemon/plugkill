@@ -5,6 +5,29 @@ and the project follows [semantic versioning](https://semver.org/spec/v2.0.0.htm
 While the major version is 0 the control protocol and the config schema may
 change between minor versions, and any such change is listed here.
 
+## [Unreleased]
+
+### Changed
+
+- Gated commands need Linux 6.5 or newer for `SO_PEERPIDFD`. On an older
+  kernel a non-root caller is refused with a reason that says so. The pidfd
+  also closes the pid-reuse window that the session subject had been chosen to
+  avoid, so the bare `(pid, start-time)` subject is not used as a fallback.
+
+### Fixed
+
+- `require_auth` no longer takes polkitd down with it. The daemon named the
+  caller with a `unix-session` subject, which polkit accepts on the wire and
+  then hands to a JS authority that knows only `unix-process` and
+  `system-bus-name`. A session subject reached `g_assert_not_reached()` in
+  `push_subject` and polkitd dumped core on every gated command, so the client
+  got `org.freedesktop.DBus.Error.NoReply: Remote peer disconnected` and no
+  prompt ever appeared. The caller is now named as a `unix-process`, by the
+  pidfd the control socket reads with `SO_PEERPIDFD`. Nothing else about the
+  behaviour changes: polkit runs the same session lookup the daemon used to
+  walk by hand, down to asking the display session of the caller's uid when
+  the caller has no session of its own.
+
 ## [0.1.0] - 2026-09-20
 
 First release.

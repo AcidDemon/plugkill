@@ -2,7 +2,7 @@ use crate::daemon_state::{DaemonState, PairingWindow};
 use log::{debug, error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
-    ACTION_ALLOW, ACTION_DISARM, ACTION_LEARN, ACTION_RELOAD, Authority, Authorization,
+    ACTION_ALLOW, ACTION_DISARM, ACTION_LEARN, ACTION_RELOAD, Authority, Authorization, Caller,
 };
 use plugkill_core::config::{Config, LidPolicy, NetworkPolicy, PowerPolicy};
 use plugkill_core::ipc::{AUTH_REQUIRED_ERROR, Request, Response, format_duration};
@@ -15,6 +15,7 @@ use plugkill_core::thunderbolt::{self, ThunderboltDeviceInfo};
 use plugkill_core::usb::{self, UsbDeviceInfo};
 use plugkill_core::{display, pci};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -112,21 +113,27 @@ fn set_socket_group(path: &Path, group: &str) -> std::io::Result<()> {
 /// says about itself. `pid` is `None` where the platform's peer-credential
 /// sockopt carries no pid; a gated command from a non-root caller is then
 /// refused, because there is no subject to hand the authority.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PeerCreds {
+#[derive(Clone, Copy, Debug)]
+struct PeerCreds<'fd> {
     uid: u32,
     pid: Option<u32>,
+    /// `SO_PEERPIDFD`, read once when the connection is accepted. polkit names
+    /// the subject by this handle rather than by the number in `pid`, which
+    /// would carry a pid-reuse window. `None` on a kernel older than 6.5 and
+    /// on every platform but Linux, and then every gated command is refused.
+    pidfd: Option<BorrowedFd<'fd>>,
 }
 
 /// Credentials of the connected client, or `None` where the platform does not
 /// expose them. Callers must treat `None` as unprivileged.
-fn peer_creds(stream: &UnixStream) -> Option<PeerCreds> {
+fn peer_creds<'fd>(stream: &UnixStream, pidfd: Option<BorrowedFd<'fd>>) -> Option<PeerCreds<'fd>> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
         getsockopt(stream, PeerCredentials).ok().map(|c| PeerCreds {
             uid: c.uid(),
             pid: u32::try_from(c.pid()).ok(),
+            pidfd,
         })
     }
     #[cfg(any(target_os = "freebsd", target_os = "macos", target_os = "ios"))]
@@ -138,6 +145,7 @@ fn peer_creds(stream: &UnixStream) -> Option<PeerCreds> {
         getsockopt(stream, LocalPeerCred).ok().map(|c| PeerCreds {
             uid: c.uid(),
             pid: None,
+            pidfd,
         })
     }
     // ponytail: no other platform ships this daemon. Anything else fails
@@ -149,6 +157,44 @@ fn peer_creds(stream: &UnixStream) -> Option<PeerCreds> {
         target_os = "macos",
         target_os = "ios"
     )))]
+    {
+        let _ = (stream, pidfd);
+        None
+    }
+}
+
+/// The peer's process as a handle, for polkit to name the subject by.
+///
+/// `SO_PEERPIDFD` pins the process that actually connected, so there is no
+/// window in which the pid could be recycled between the accept and the
+/// authorization check. It needs Linux 6.5 or newer; `None` anywhere else,
+/// and the authority refuses rather than falling back to a bare pid.
+fn peer_pidfd(stream: &UnixStream) -> Option<OwnedFd> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // nix 0.29 has no sockopt for SO_PEERPIDFD, so this is the raw call.
+        let mut raw: libc::c_int = -1;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: SO_PEERPIDFD is an int-valued sockopt, `raw` and `len` are
+        // sized for one, and `stream` owns the socket for the whole call.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERPIDFD,
+                (&raw mut raw).cast(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: on success the kernel installed a new descriptor and handed
+        // us the only reference to it.
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let _ = stream;
         None
@@ -188,8 +234,11 @@ fn handle_connection(
     // Set a read timeout so we don't hang forever on misbehaving clients
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
-    // Read once here: handle_request no longer has the stream to ask.
-    let creds = peer_creds(&stream);
+    // Read once here: handle_request no longer has the stream to ask. The
+    // pidfd is owned for the life of the connection so the borrow the creds
+    // hand to the authority stays valid for every command on it.
+    let peer_process = peer_pidfd(&stream);
+    let creds = peer_creds(&stream, peer_process.as_ref().map(AsFd::as_fd));
 
     let reader = BufReader::new(&stream);
     let mut writer = &stream;
@@ -261,7 +310,7 @@ fn gated_action(req: &Request) -> Option<&'static str> {
 fn authorize(
     req: &Request,
     config: &Arc<RwLock<Config>>,
-    creds: Option<PeerCreds>,
+    creds: Option<PeerCreds<'_>>,
     authority: &dyn Authority,
 ) -> Option<Response> {
     let action = gated_action(req)?;
@@ -284,6 +333,7 @@ fn authorize(
     let Some(PeerCreds {
         uid: caller_uid,
         pid: Some(pid),
+        pidfd,
     }) = creds
     else {
         warn!("{action} refused for {who}: no peer pid");
@@ -292,7 +342,14 @@ fn authorize(
         )));
     };
 
-    match authority.check(action, caller_uid, pid) {
+    match authority.check(
+        action,
+        Caller {
+            uid: caller_uid,
+            pid,
+            pidfd,
+        },
+    ) {
         Authorization::Allowed => {
             info!("{action} authorized for {who} (pid {pid})");
             None
@@ -309,7 +366,7 @@ fn handle_request(
     state: &Arc<Mutex<DaemonState>>,
     config: &Arc<RwLock<Config>>,
     baselines: &Arc<RwLock<Baselines>>,
-    creds: Option<PeerCreds>,
+    creds: Option<PeerCreds<'_>>,
     authority: &dyn Authority,
 ) -> Response {
     if let Some(refusal) = authorize(&req, config, creds, authority) {
@@ -1123,11 +1180,11 @@ mod tests {
     }
 
     impl Authority for FakeAuthority {
-        fn check(&self, action: &str, caller_uid: u32, caller_pid: u32) -> Authorization {
+        fn check(&self, action: &str, caller: Caller<'_>) -> Authorization {
             self.calls
                 .lock()
                 .unwrap()
-                .push((action.to_string(), caller_uid, caller_pid));
+                .push((action.to_string(), caller.uid, caller.pid));
             if self.allow {
                 Authorization::Allowed
             } else {
@@ -1702,8 +1759,9 @@ mod tests {
         let _client = UnixStream::connect(&path).unwrap();
         let (server_side, _) = listener.accept().unwrap();
 
-        let creds =
-            peer_creds(&server_side).expect("peer credentials must be readable on this platform");
+        let pidfd = peer_pidfd(&server_side);
+        let creds = peer_creds(&server_side, pidfd.as_ref().map(AsFd::as_fd))
+            .expect("peer credentials must be readable on this platform");
         assert_eq!(
             creds.uid,
             nix::unistd::geteuid().as_raw(),
@@ -1718,14 +1776,43 @@ mod tests {
         );
     }
 
+    /// `SO_PEERPIDFD` is a raw `getsockopt`, so nothing but running it says
+    /// whether the constant and the out-parameter sizes are right. A silent
+    /// `None` here refuses every gated command in production while every
+    /// other test in this file, which uses a fake authority, still passes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn test_peer_pidfd_reads_a_handle_on_the_connecting_process() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pidfd.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        let (server_side, _) = listener.accept().unwrap();
+
+        let pidfd = peer_pidfd(&server_side)
+            .expect("SO_PEERPIDFD must work on Linux 6.5 and newer, or polkit gets no subject");
+        assert!(pidfd.as_raw_fd() >= 0, "a pidfd is a real descriptor");
+        // The client is this process, so the handle must name us.
+        let link = std::fs::read_link(format!("/proc/self/fd/{}", pidfd.as_raw_fd()))
+            .expect("a pidfd shows up in /proc/self/fd");
+        assert!(
+            link.to_string_lossy().contains("pidfd"),
+            "the descriptor must be a pidfd, got {link:?}"
+        );
+    }
+
     /// uid 1000 with a pid: the ordinary caller the gate is about.
-    const USER: Option<PeerCreds> = Some(PeerCreds {
+    const USER: Option<PeerCreds<'static>> = Some(PeerCreds {
         uid: 1000,
         pid: Some(4242),
+        pidfd: None,
     });
-    const ROOT: Option<PeerCreds> = Some(PeerCreds {
+    const ROOT: Option<PeerCreds<'static>> = Some(PeerCreds {
         uid: 0,
         pid: Some(1),
+        pidfd: None,
     });
 
     fn gated() -> Vec<Request> {
@@ -1904,6 +1991,7 @@ mod tests {
         let no_pid = Some(PeerCreds {
             uid: 1000,
             pid: None,
+            pidfd: None,
         });
 
         let resp = handle_request(
