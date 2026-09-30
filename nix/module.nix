@@ -51,6 +51,38 @@ in
       description = "Group that owns the control socket (members can use the GUI and CLI).";
     };
 
+    tray = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Install plugkill-gui, the tray icon and dashboard. It is an ordinary
+          socket client and never runs as root, so it only works for a user who
+          is in `services.plugkill.socketGroup`. Put them there with
+          `users.users.<name>.extraGroups`; this option does not touch group
+          membership.
+        '';
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = flake.packages.${pkgs.stdenv.hostPlatform.system}.gui;
+        defaultText = lib.literalExpression "plugkill.packages.\${system}.gui";
+        description = "The plugkill-gui package to use.";
+      };
+
+      autostart = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Start the tray with the graphical session, through an XDG autostart
+          entry in `/etc/xdg/autostart`. Turn it off if the session already
+          starts it some other way: the GUI is deliberately not single
+          instance, so two launchers give two tray icons.
+        '';
+      };
+    };
+
     requireAuth = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -141,7 +173,19 @@ in
     # polkit reads actions out of the system path, which security.polkit.enable
     # links; the package carries share/polkit-1/actions. This also puts the CLI
     # on the path, which is where a person answers the prompt from.
-    environment.systemPackages = lib.optional cfg.requireAuth cfg.package;
+    environment.systemPackages =
+      lib.optional cfg.requireAuth cfg.package
+      ++ lib.optional cfg.tray.enable cfg.tray.package;
+
+    # The package ships the entry under share/applications, which is a
+    # launcher and nothing more. Autostart is a policy choice, so it is a
+    # separate link the module makes rather than something installing the
+    # package decides for you. systemd-xdg-autostart-generator turns this into
+    # a unit under xdg-desktop-autostart.target.
+    environment.etc."xdg/autostart/io.github.aciddemon.plugkill.desktop" =
+      lib.mkIf (cfg.tray.enable && cfg.tray.autostart) {
+        source = "${cfg.tray.package}/share/applications/io.github.aciddemon.plugkill.desktop";
+      };
 
     # Create directories with correct ownership. RuntimeDirectory= below
     # re-applies owner and mode to /run/plugkill on every start, so keep this

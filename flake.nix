@@ -66,6 +66,18 @@
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
           buildInputs = with pkgs; [ gtk4 gtk4-layer-shell ];
 
+          # The desktop entry is named for the GTK application id, so the
+          # compositor matches the dashboard window to it and the launcher
+          # shows the right name and icon. The tray's own icons are embedded
+          # in the binary and written out at startup; this one is the app
+          # icon that the entry points at.
+          postInstall = ''
+            install -Dm444 assets/io.github.aciddemon.plugkill.desktop \
+              -t $out/share/applications
+            install -Dm444 assets/plugkill-icon.svg \
+              $out/share/icons/hicolor/scalable/apps/io.github.aciddemon.plugkill.svg
+          '';
+
           meta = {
             description = "Tray icon and dashboard for the plugkill daemon";
             license = pkgs.lib.licenses.gpl3Plus;

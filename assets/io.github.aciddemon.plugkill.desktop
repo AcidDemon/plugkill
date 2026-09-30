@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=plugkill
+GenericName=Hardware kill switch
+Comment=Tray icon and dashboard for the plugkill daemon
+Exec=plugkill-gui
+Icon=io.github.aciddemon.plugkill
+Terminal=false
+Categories=System;Security;
+Keywords=security;kill switch;usb;thunderbolt;
+StartupNotify=false

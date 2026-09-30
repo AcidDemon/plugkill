@@ -173,7 +173,17 @@ cargo build --release -p plugkill-gui     # anywhere else
 
 The `-p` matters. plugkill-gui is not a workspace default member, so a plain `cargo build` skips it and the rest of the tree builds without GTK.
 
-There is no desktop entry yet. Copy `target/release/plugkill-gui` somewhere on your path and start it from your session's autostart. It takes one optional argument, the control socket path, which you need if the daemon runs with a non-default `--socket`.
+On NixOS the module installs it. `services.plugkill.tray.enable = true` puts plugkill-gui on the system path and starts it with the graphical session through an XDG autostart entry. Set `services.plugkill.tray.autostart = false` if your compositor already spawns it, because the GUI is not single instance and two launchers give two tray icons. Group membership stays yours to set: add yourself to `services.plugkill.socketGroup` with `users.users.<name>.extraGroups`.
+
+The package also installs a desktop entry and an app icon, both named for the GTK application id, so the launcher shows plugkill and the compositor matches the dashboard window to it. A source install wants the same two files:
+
+```bash
+sudo install -Dm444 assets/io.github.aciddemon.plugkill.desktop -t /usr/share/applications
+sudo install -Dm444 assets/plugkill-icon.svg \
+  /usr/share/icons/hicolor/scalable/apps/io.github.aciddemon.plugkill.svg
+```
+
+Copy `target/release/plugkill-gui` onto your path as well, and put the same desktop file in `/etc/xdg/autostart` if you want the session to start it. plugkill-gui takes one optional argument, the control socket path, which you need if the daemon runs with a non-default `--socket`.
 
 On Wayland compositors that implement wlr-layer-shell (Hyprland, Sway, KWin) the dashboard anchors next to the tray icon. On GNOME and on any X11 session it opens as an ordinary window, and the GNOME panel needs the AppIndicator extension before it shows tray icons at all.
 
@@ -341,6 +351,7 @@ a portable archive cannot carry. Build it from source or run it from the flake.
         {
           services.plugkill = {
             enable = true;
+            tray.enable = true;
             settings = {
               general.sleep_ms = 250;
               general.watch_power = true;

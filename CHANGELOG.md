@@ -7,6 +7,20 @@ change between minor versions, and any such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- plugkill-gui ships a desktop entry and an app icon, both named for the GTK
+  application id, so it has a launcher entry and the compositor can match the
+  dashboard window to it.
+- `services.plugkill.tray.enable` on the NixOS module installs plugkill-gui
+  and starts it with the graphical session through `/etc/xdg/autostart`.
+  `services.plugkill.tray.autostart = false` installs it without the autostart
+  entry, for a session that spawns the tray itself. Neither option touches
+  group membership: a user still needs to be in
+  `services.plugkill.socketGroup` to reach the control socket.
+- CI builds the `gui` package, not just the crate, so the packaging is
+  exercised too.
+
 ### Changed
 
 - Gated commands need Linux 6.5 or newer for `SO_PEERPIDFD`. On an older
