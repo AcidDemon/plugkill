@@ -281,8 +281,9 @@ impl Dashboard {
         foot.add_css_class("foot");
         let footer = label(&["state-detail"]);
         footer.set_hexpand(true);
-        // One line that has to give way: a long uptime plus violation count
-        // would otherwise widen a window the placement math assumes is WIDTH.
+        // Uptime over the violation count: beside three buttons, the two on
+        // one line were cut off. Each line still gives way, or a long one
+        // would widen a window the placement math assumes is WIDTH.
         footer.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let close = gtk::Button::with_label("Close");
         {

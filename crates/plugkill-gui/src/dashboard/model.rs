@@ -113,7 +113,7 @@ pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
             1 => "1 violation".to_string(),
             n => format!("{n} violations"),
         };
-        model.footer = format!("Up {} · {violations}", format_uptime(s.uptime_secs));
+        model.footer = format!("Up {}\n{violations}", format_uptime(s.uptime_secs));
     }
     model
 }
@@ -361,7 +361,7 @@ mod tests {
             value: "off".into(),
             watched: false
         }));
-        assert_eq!(m.footer, "Up 2h 7m · 1 violation");
+        assert_eq!(m.footer, "Up 2h 7m\n1 violation");
     }
 
     #[test]
