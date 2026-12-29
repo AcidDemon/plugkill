@@ -139,15 +139,13 @@ impl Dashboard {
         notice.set_visible(false);
         root.append(&notice);
 
-        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-        mode_row.add_css_class("segm");
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mode_row.add_css_class("linked");
         mode_row.set_homogeneous(true);
         let enforce = gtk::ToggleButton::with_label("Enforce");
         let learn = gtk::ToggleButton::with_label("Learn");
         enforce.set_hexpand(true);
         learn.set_hexpand(true);
-        enforce.add_css_class("seg");
-        learn.add_css_class("seg");
         learn.set_group(Some(&enforce));
         mode_row.append(&enforce);
         mode_row.append(&learn);
@@ -207,6 +205,7 @@ impl Dashboard {
         rearms.set_label("re-arms automatically");
         let arm = command_button("Arm now", Command::Arm, &commands);
         arm.add_css_class("bigbtn");
+        arm.add_css_class("suggested-action");
         arm.set_halign(gtk::Align::Start);
         countdown_text.append(&unprotected);
         countdown_text.append(&rearms);
@@ -223,7 +222,7 @@ impl Dashboard {
         pending_reason.set_max_width_chars(1);
         let disarm = command_button("Disarm 5 min", Command::Disarm(300), &commands);
         disarm.add_css_class("bigbtn");
-        disarm.add_css_class("danger");
+        disarm.add_css_class("destructive-action");
         disarm.set_halign(gtk::Align::Start);
         pending.append(&pending_title);
         pending.append(&pending_reason);
@@ -479,7 +478,6 @@ impl Dashboard {
         if self.layer_shell {
             self.place(x, y);
         }
-        follow_theme(&self.window);
         // Set before showing: GTK only picks the first focusable widget (the
         // Enforce toggle) when the window has no focus widget, and a click on
         // another button while open moves the focus there.
@@ -526,21 +524,6 @@ impl Dashboard {
     }
 }
 
-/// The card carries its own colours, so it has to pick the palette itself.
-/// The window paints nothing and keeps the theme's text colour, which says
-/// whether the desktop is light or dark. GTK's `prefers-color-scheme` was
-/// light here on a dark desktop, so it is not used. The settings window picks
-/// its palette the same way.
-pub fn follow_theme(window: &gtk::Window) {
-    let fg = WidgetExt::color(window);
-    let light_text = 0.2126 * fg.red() + 0.7152 * fg.green() + 0.0722 * fg.blue() > 0.5;
-    if light_text {
-        window.remove_css_class("light");
-    } else {
-        window.add_css_class("light");
-    }
-}
-
 /// The disarm countdown: a faint full track, and the remaining time over it,
 /// both in the disarmed orange.
 fn draw_ring(cr: &gtk::cairo::Context, width: i32, height: i32, fraction: f64) {
@@ -555,4 +538,124 @@ fn draw_ring(cr: &gtk::cairo::Context, width: i32, height: i32, fraction: f64) {
     let end = -PI / 2.0 + 2.0 * PI * fraction.clamp(0.0, 1.0);
     cr.arc(cx, cy, radius, -PI / 2.0, end);
     let _ = cr.stroke();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    const STYLE: &str = include_str!("style.css");
+    const FALLBACK: &str = include_str!("theme-fallback.css");
+
+    /// The CSS without its comments, which name colours no rule uses.
+    fn code(css: &str) -> String {
+        let mut out = String::new();
+        let mut rest = css;
+        while let Some((before, after)) = rest.split_once("/*") {
+            out.push_str(before);
+            rest = after.split_once("*/").map_or("", |(_, tail)| tail);
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// Every `@name` the CSS reads. A name `@define-color` gives a value to
+    /// is not read, so it is not in the set.
+    fn references(css: &str) -> BTreeSet<String> {
+        code(css)
+            .split('@')
+            .skip(1)
+            .map(|s| {
+                s.chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                    .collect::<String>()
+            })
+            .filter(|name| name != "define-color")
+            .collect()
+    }
+
+    fn fallbacks() -> BTreeSet<String> {
+        code(FALLBACK)
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("@define-color "))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn declarations(css: &str) -> Vec<(String, String)> {
+        code(css)
+            .split('}')
+            .filter_map(|block| block.split_once('{'))
+            .flat_map(|(_, body)| body.split(';'))
+            .filter_map(|declaration| declaration.split_once(':'))
+            .map(|(property, value)| (property.trim().to_string(), value.trim().to_string()))
+            .collect()
+    }
+
+    /// GTK's own theme and Dracula define none of the libadwaita names, so a
+    /// name without a fallback line leaves its rule with no colour there.
+    #[test]
+    fn test_every_colour_the_stylesheet_reads_has_a_fallback() {
+        let defined = fallbacks();
+        let read = references(STYLE);
+        assert!(read.contains("window_fg_color"), "{read:?}");
+        for name in &read {
+            assert!(
+                defined.contains(name),
+                "@{name} has no line in theme-fallback.css"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_fallback_file_defines_only_colours_the_stylesheet_reads() {
+        for line in code(FALLBACK).lines().map(str::trim) {
+            assert!(
+                line.is_empty() || line.starts_with("@define-color "),
+                "not a colour definition: {line}"
+            );
+        }
+        let read = references(STYLE);
+        for name in fallbacks() {
+            assert!(read.contains(&name), "nothing reads @{name}");
+        }
+    }
+
+    /// Colours come from the theme. Custom properties and color-mix() are out
+    /// as well: they need GTK 4.16, and the crate builds against 4.10.
+    #[test]
+    fn test_the_stylesheet_has_no_colour_of_its_own() {
+        let style = code(STYLE).to_lowercase();
+        for banned in ["rgb(", "rgba(", "hsl(", "hsla(", "color-mix(", "var(", "--"] {
+            assert!(!style.contains(banned), "style.css uses {banned}");
+        }
+        for (at, _) in style.match_indices('#') {
+            let digits = style[at + 1..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .count();
+            assert!(
+                digits < 3,
+                "a colour literal: {}",
+                &style[at..at + 1 + digits]
+            );
+        }
+    }
+
+    /// Themes do not choose their status colours to carry text: Nordic's
+    /// success is 1.6:1 on its own window.
+    #[test]
+    fn test_no_text_is_in_a_status_hue() {
+        let all = declarations(STYLE);
+        assert!(all.iter().any(|(property, _)| property == "color"));
+        for (property, value) in all {
+            for hue in ["success_color", "warning_color", "error_color"] {
+                assert!(
+                    property != "color" || !value.contains(hue),
+                    "text in @{hue}: color: {value}"
+                );
+            }
+        }
+    }
 }
