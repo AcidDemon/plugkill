@@ -79,18 +79,18 @@ jobs:
             service plugkill start
             service plugkill status
             i=0
-            while ! grep -q 'plugkill.*patrolling every' /var/log/messages; do
+            while ! grep -q 'plugkill.*patrolling every.*dry_run=true' /var/log/auth.log; do
               i=$((i + 1))
               if [ "$i" -ge 20 ]; then
                 echo "no syslog line from plugkill" >&2
-                tail -50 /var/log/messages >&2
+                tail -50 /var/log/auth.log >&2
                 exit 1
               fi
               sleep 1
             done
-            grep 'plugkill' /var/log/messages | tail -5
+            grep 'plugkill' /var/log/auth.log | tail -5
             service plugkill stop
-            if pgrep -x plugkill >/dev/null || pgrep -x daemon >/dev/null; then
+            if pgrep -x plugkill >/dev/null || pgrep -f '^daemon: plugkill\[' >/dev/null; then
               ps -ax -o pid=,command= >&2
               echo "plugkill left processes behind" >&2
               exit 1
