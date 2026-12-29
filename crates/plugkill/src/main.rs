@@ -905,7 +905,7 @@ fn main() {
                     &cli.config,
                     &description,
                     &kill::SystemPowerOff,
-                    &|| kill::block_sleep_in_background(lid::block_sleep),
+                    &block_sleep_for_kill,
                 );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
@@ -1042,8 +1042,8 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
 
 /// How the suspend watch reaches the poll loop. A suspend or a resume cuts
 /// the loop's wait short. A suspend also makes the next check end every
-/// grace that is already counting down, since no countdown can run while
-/// the machine sleeps.
+/// grace that is already counting down, and a lid grace that would start
+/// on that check, since no countdown can run while the machine sleeps.
 #[derive(Default)]
 struct PollWake {
     state: std::sync::Mutex<WakeState>,
@@ -1054,6 +1054,9 @@ struct PollWake {
 struct WakeState {
     woken: bool,
     going_to_sleep: bool,
+    /// Lets a test send its event only once the waiter is parked.
+    #[cfg(test)]
+    waiting: bool,
 }
 
 impl PollWake {
@@ -1068,16 +1071,26 @@ impl PollWake {
     /// Wait until `timeout` has passed or an event has come since the last
     /// wait, whichever is first.
     fn wait(&self, timeout: Duration) {
-        let st = self.lock();
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut st = self.lock();
+        #[cfg(test)]
+        {
+            st.waiting = true;
+        }
         let (mut st, _) = self
             .woken
             .wait_timeout_while(st, timeout, |st| !st.woken)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.woken = false;
+        #[cfg(test)]
+        {
+            st.waiting = false;
+        }
     }
 
     /// Whether the machine is about to sleep. True for one check per
-    /// suspend: a grace that starts after it counts down as usual.
+    /// suspend: a power or network grace that starts after it counts down
+    /// as usual.
     fn take_going_to_sleep(&self) -> bool {
         std::mem::take(&mut self.lock().going_to_sleep)
     }
@@ -1087,6 +1100,13 @@ impl PollWake {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// The kill sequence's request for a sleep block. FreeBSD has no logind, so
+/// there is nothing to ask for.
+fn block_sleep_for_kill() {
+    #[cfg(target_os = "linux")]
+    kill::block_sleep_in_background(lid::block_sleep);
 }
 
 /// The startup's sleep inhibitor, also taken when a reload switches lid
@@ -1870,9 +1890,12 @@ fn check_lid_violation_with(
         let grace = Duration::from_secs(cfg.lid.grace_secs);
         match st.lid_close_at {
             None => {
-                info!("lid closed, grace period started ({}s)", cfg.lid.grace_secs);
                 st.lid_close_at = Some(now);
-                if let Some(until) = grace_until(now, grace, now) {
+                // A lid first seen closed on the going-to-sleep check is the
+                // close that puts the machine to sleep. Its grace could only
+                // run out while the machine sleeps.
+                if !going_to_sleep && let Some(until) = grace_until(now, grace, now) {
+                    info!("lid closed, grace period started ({}s)", cfg.lid.grace_secs);
                     st.lid_grace = Some(Grace {
                         until,
                         reason: "lid closed".to_string(),
@@ -3543,6 +3566,30 @@ mod tests {
         assert!(state.lock().unwrap().lid_grace.is_none());
     }
 
+    /// With `HandleLidSwitch=suspend`, logind sends `PrepareForSleep(true)`
+    /// as the lid closes, and the event wakes the loop at once. So the first
+    /// check that reads the lid closed is the going-to-sleep check. It
+    /// fires: on resume the lid reads open and would cancel any grace.
+    #[test]
+    fn test_a_lid_first_seen_closed_on_the_sleep_check_fires() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+
+        wake.on_prepare_for_sleep(true);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            wake.take_going_to_sleep(),
+        );
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
     #[test]
     fn test_a_pending_power_grace_fires_when_the_system_goes_to_sleep() {
         let (config, baselines, state) =
@@ -3641,7 +3688,11 @@ mod tests {
                 done_tx.send(()).unwrap();
             })
         };
-        // Before the wait or during it, the resume ends the wait at once.
+        // The waiter sets `waiting` and parks under one lock, so once the
+        // flag shows, only a notify can end the wait within the hour.
+        while !wake.lock().waiting {
+            std::thread::yield_now();
+        }
         wake.on_prepare_for_sleep(false);
         done.recv_timeout(Duration::from_secs(10))
             .expect("the poll loop slept on after the resume");

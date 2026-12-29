@@ -53,9 +53,21 @@ pub fn read_lid_state() -> LidState {
 #[cfg(target_os = "linux")]
 pub(crate) const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often a read that keeps timing out is logged.
+/// How often a read that keeps timing out, or another warning that keeps
+/// coming, is logged.
 #[cfg(any(target_os = "linux", test))]
 const TIMEOUT_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether a warning limited to one per `TIMEOUT_WARN_EVERY` may be logged
+/// at `now`. If so, `last` is set to `now`.
+#[cfg(any(target_os = "linux", test))]
+fn warn_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
 
 /// A system bus connection whose method calls fail after `LOGIND_TIMEOUT`.
 /// zbus waits for a reply forever unless told otherwise.
@@ -166,9 +178,7 @@ impl BoundedRead {
             .last_warn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY) {
-            *last = Some(now);
+        if warn_due(&mut last, Instant::now()) {
             warn!("{}: {why}, {}", self.what, self.fallback);
         }
     }
@@ -330,20 +340,14 @@ const BLOCK_SLEEP_TIMEOUT: Duration = Duration::from_millis(500);
 /// Take a logind `block` inhibitor for the kill sequence, so the machine
 /// cannot be put to sleep with the sequence halfway. Waits for logind's
 /// answer, so call it from a thread the sequence does not wait on.
+#[cfg(target_os = "linux")]
 pub fn block_sleep() -> Result<std::os::fd::OwnedFd, String> {
-    #[cfg(target_os = "linux")]
-    {
-        inhibit(
-            BLOCK_SLEEP_TIMEOUT,
-            KILL_BLOCKS,
-            "kill sequence running",
-            "block",
-        )
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("no logind on this platform".to_string())
-    }
+    inhibit(
+        BLOCK_SLEEP_TIMEOUT,
+        KILL_BLOCKS,
+        "kill sequence running",
+        "block",
+    )
 }
 
 /// logind's `Inhibit` call. Each method call fails after `timeout`.
@@ -420,6 +424,8 @@ fn watch_sleep_linux(on_event: &dyn Fn(bool), warned: &mut bool) -> zbus::Result
     )?;
     info!("watching logind for suspend and resume");
     *warned = false;
+    // Any local user can send spoofed signals in a loop.
+    let mut last_spoof_warn = None;
     for msg in signals {
         let msg = msg?;
         // Any client on the bus can send this signal to us directly. Only
@@ -434,7 +440,10 @@ fn watch_sleep_linux(on_event: &dyn Fn(bool), warned: &mut bool) -> zbus::Result
         let logind: String = reply.body().deserialize()?;
         match prepare_for_sleep(&msg, &logind) {
             Some(going) => on_event(going),
-            None => warn!("ignored a PrepareForSleep signal that logind did not send"),
+            None if warn_due(&mut last_spoof_warn, Instant::now()) => warn!(
+                "ignored a PrepareForSleep signal that logind did not send; more are logged at most once a minute"
+            ),
+            None => {}
         }
     }
     Ok(())
@@ -713,6 +722,17 @@ mod tests {
     fn test_bounded_read_returns_a_prompt_answer() {
         static BOUND: BoundedRead = BoundedRead::new("test prompt", Duration::from_secs(2));
         assert_eq!(BOUND.run(|| 7), Some(7));
+    }
+
+    /// A flood of spoofed `PrepareForSleep` signals logs once a minute.
+    #[test]
+    fn test_a_repeated_warning_is_due_once_a_minute() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(warn_due(&mut last, t0));
+        assert!(!warn_due(&mut last, t0 + Duration::from_secs(59)));
+        assert!(warn_due(&mut last, t0 + TIMEOUT_WARN_EVERY));
+        assert!(!warn_due(&mut last, t0 + TIMEOUT_WARN_EVERY));
     }
 
     #[test]

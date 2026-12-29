@@ -118,6 +118,7 @@ pub(crate) fn execute_kill_sequence(
 /// never waits on logind. A failure is logged and the sequence goes on
 /// without the inhibitor. One that is granted is never released: the
 /// sequence ends in power-off.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn block_sleep_in_background<T: 'static>(
     acquire: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) {
