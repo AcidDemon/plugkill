@@ -4127,6 +4127,7 @@ mod tests {
             ]
         );
         assert_eq!(protection_lowered(&old, &old.clone()), Vec::<String>::new());
+        assert_eq!(protection_lowered(&new, &new.clone()), Vec::<String>::new());
         assert_eq!(protection_lowered(&new, &old), Vec::<String>::new());
     }
 

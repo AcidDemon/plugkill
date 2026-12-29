@@ -1275,8 +1275,15 @@ fn handle_reload(
             "config reload requested by {} failed: {e}",
             peer_label(peer_uid)
         );
+        // The loader's message can quote a line of the file, which is
+        // normally readable by root alone.
+        let reason = if peer_uid == Some(0) {
+            e.to_string()
+        } else {
+            "the config file does not load, see the daemon log".to_string()
+        };
         return Response::err(format!(
-            "not reloaded, the running config is unchanged: {e}"
+            "not reloaded, the running config is unchanged: {reason}"
         ));
     }
     state.lock().unwrap().reload_pending = true;
@@ -3578,9 +3585,14 @@ mod tests {
             .unwrap();
     }
 
-    /// W10: a file that does not load is refused with the loader's message
-    /// before anything is scheduled, and the running config stays. Once the
-    /// file loads, the same request schedules the reload.
+    /// The answer to a reload of a file that does not load, for every caller
+    /// but root.
+    const SEE_THE_LOG: &str = "not reloaded, the running config is unchanged: the config file does not load, see the daemon log";
+
+    /// W10: a file that does not load is refused before anything is
+    /// scheduled, and the running config stays. Root reads the loader's
+    /// message, which can quote a line of the file; anyone else is sent to
+    /// the log. Once the file loads, the same request schedules the reload.
     #[test]
     fn test_a_reload_of_a_file_that_does_not_load_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -3599,12 +3611,24 @@ mod tests {
         let running = cfg.read().unwrap().clone();
         let fake = FakeAuthority::refusing();
 
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, ROOT, &fake, &load);
+
+        assert_eq!(
+            resp.error,
+            Some(format!(
+                "not reloaded, the running config is unchanged: {expected}"
+            ))
+        );
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        assert_eq!(*cfg.read().unwrap(), running);
+
         let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
 
-        assert!(!resp.ok, "a file that does not load was acknowledged");
-        let error = resp.error.expect("a refusal carries an error");
-        assert!(error.starts_with("not reloaded"), "{error}");
-        assert!(error.ends_with(&expected), "{error}");
+        assert_eq!(
+            resp.error.as_deref(),
+            Some(SEE_THE_LOG),
+            "no part of the loader's message may reach a caller other than root"
+        );
         assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
         assert_eq!(*cfg.read().unwrap(), running);
 
@@ -3617,7 +3641,9 @@ mod tests {
 
     /// The loader the daemon runs, on a file that does not parse. Run as root
     /// the parse fails, run as anyone else the owner check does. Either way
-    /// the client gets that error and nothing is scheduled.
+    /// a root caller gets that error, every other caller, one with no
+    /// readable uid too, only the pointer to the log, and nothing is
+    /// scheduled.
     #[test]
     fn test_reload_answers_with_the_error_of_the_daemons_loader() {
         let dir = tempfile::tempdir().unwrap();
@@ -3630,7 +3656,7 @@ mod tests {
         let (st, cfg, bl) = parts(false);
         let fake = FakeAuthority::refusing();
 
-        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, ROOT, &fake, &load);
 
         assert_eq!(
             resp.error,
@@ -3639,6 +3665,13 @@ mod tests {
             ))
         );
         assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+
+        for caller in [USER, None] {
+            let resp = handle_request(Request::Reload, &st, &cfg, &bl, caller, &fake, &load);
+
+            assert_eq!(resp.error.as_deref(), Some(SEE_THE_LOG), "{caller:?}");
+            assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        }
     }
 
     /// A3 and G10: the event buses have nothing to identify, so a command
