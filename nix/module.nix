@@ -211,6 +211,10 @@ in
           ++ lib.optional cfg.dryRun "--dry-run");
         Restart = "on-failure";
         RestartSec = 5;
+        # The daemon pings after every poll; a poll loop stuck for 30s is
+        # restarted instead of looking alive with nothing watching.
+        WatchdogSec = 30;
+        NotifyAccess = "main";
 
         # Must run as root for shutdown capability, sysfs access, and file shredding
         User = "root";

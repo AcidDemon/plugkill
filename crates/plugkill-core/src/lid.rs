@@ -1,8 +1,14 @@
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use log::warn;
 use std::fmt;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
+#[cfg(any(target_os = "linux", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "linux", test))]
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+#[cfg(any(target_os = "linux", test))]
+use std::time::{Duration, Instant};
 
 /// State of the laptop lid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,21 +47,150 @@ pub fn read_lid_state() -> LidState {
     }
 }
 
+/// How long one logind read may take before the caller gives up on it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often a read that keeps timing out is logged.
+#[cfg(any(target_os = "linux", test))]
+const TIMEOUT_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// A system bus connection whose method calls fail after `LOGIND_TIMEOUT`.
+/// zbus waits for a reply forever unless told otherwise.
+#[cfg(target_os = "linux")]
+pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
+    zbus::blocking::connection::Builder::system()?
+        .method_timeout(LOGIND_TIMEOUT)
+        .build()
+}
+
+/// Runs a read on a worker thread and waits for it at most `timeout`, so a
+/// read that never returns costs the poll loop one timeout and not the loop.
+///
+/// The method timeout on the connection bounds each call, but not the
+/// connect and auth handshake, and not a read made of several calls. This
+/// bounds the whole read. A read that has timed out and is still running
+/// makes later reads give up at once rather than pile up threads behind it.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) struct BoundedRead {
+    what: &'static str,
+    timeout: Duration,
+    /// The `finished` flag of a read that timed out, until it finishes.
+    stuck: Mutex<Option<Arc<AtomicBool>>>,
+    last_warn: Mutex<Option<Instant>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl BoundedRead {
+    pub(crate) const fn new(what: &'static str, timeout: Duration) -> Self {
+        Self {
+            what,
+            timeout,
+            stuck: Mutex::new(None),
+            last_warn: Mutex::new(None),
+        }
+    }
+
+    /// The read's result, or `None` if it did not finish within the timeout
+    /// or an earlier read that timed out is still running.
+    pub(crate) fn run<T: Send + 'static>(
+        &self,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        {
+            let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
+            if stuck.as_ref().is_some_and(|f| !f.load(Ordering::Acquire)) {
+                drop(stuck);
+                self.warn_limited("an earlier read is still waiting for an answer");
+                return None;
+            }
+            *stuck = None;
+        }
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = {
+            let finished = Arc::clone(&finished);
+            std::thread::Builder::new()
+                .name("plugkill-read".into())
+                .spawn(move || {
+                    let _done = SetOnDrop(finished);
+                    let _ = tx.send(read());
+                })
+        };
+        if let Err(e) = worker {
+            warn!("{}: cannot start a reader thread: {e}", self.what);
+            return None;
+        }
+
+        match rx.recv_timeout(self.timeout) {
+            Ok(value) => Some(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                *self.stuck.lock().unwrap_or_else(PoisonError::into_inner) = Some(finished);
+                self.warn_limited(&format!("no answer within {:?}", self.timeout));
+                None
+            }
+            // The read panicked; its panic message is already on stderr.
+            Err(mpsc::RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    fn warn_limited(&self, why: &str) {
+        let mut last = self
+            .last_warn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY) {
+            *last = Some(now);
+            warn!("{}: {why}, reading it as unknown", self.what);
+        }
+    }
+}
+
+/// Sets the flag when dropped, so a read that panics still counts as finished.
+#[cfg(any(target_os = "linux", test))]
+struct SetOnDrop(Arc<AtomicBool>);
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LID_DBUS: BoundedRead = BoundedRead::new("lid state from logind", LOGIND_TIMEOUT);
+
 #[cfg(target_os = "linux")]
 fn read_lid_state_linux() -> LidState {
-    if let Some(state) = read_lid_state_dbus() {
-        return state;
+    read_lid_state_within(
+        &LID_DBUS,
+        read_lid_state_dbus,
+        Path::new("/proc/acpi/button/lid/LID0/state"),
+    )
+}
+
+/// logind's answer if it gives one in time, else what procfs says. A logind
+/// that does not answer is handled like one that is not there.
+#[cfg(any(target_os = "linux", test))]
+fn read_lid_state_within(
+    bound: &BoundedRead,
+    dbus: impl FnOnce() -> Option<LidState> + Send + 'static,
+    proc_path: &Path,
+) -> LidState {
+    match bound.run(dbus).flatten() {
+        Some(state) => state,
+        None => read_lid_state_from_proc(proc_path),
     }
-    read_lid_state_from_proc(Path::new("/proc/acpi/button/lid/LID0/state"))
 }
 
 /// Read lid state from D-Bus logind.
 #[cfg(target_os = "linux")]
 fn read_lid_state_dbus() -> Option<LidState> {
-    use zbus::blocking::Connection;
     use zbus::zvariant::OwnedValue;
 
-    let conn = match Connection::system() {
+    let conn = match logind_connection() {
         Ok(c) => c,
         Err(e) => {
             warn!("failed to connect to system D-Bus for lid state: {e}");
@@ -123,10 +258,9 @@ pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
 #[cfg(target_os = "linux")]
 fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::OwnedFd;
-    use zbus::blocking::Connection;
     use zbus::zvariant::OwnedFd as ZbusFd;
 
-    let conn = match Connection::system() {
+    let conn = match logind_connection() {
         Ok(c) => c,
         Err(e) => {
             warn!("failed to connect to system D-Bus for sleep inhibitor: {e}");
@@ -305,6 +439,51 @@ mod tests {
         // D-Bus may be absent in CI; the only contract is "don't panic".
         let result = read_lid_state_dbus();
         assert!(result.is_none() || result.is_some());
+    }
+
+    /// A logind that never answers must cost one timeout and read as
+    /// unknown, and must not get a new thread stuck behind it on every poll.
+    #[test]
+    fn test_read_that_never_returns_reads_as_unknown() {
+        static BOUND: BoundedRead = BoundedRead::new("test lid", Duration::from_millis(200));
+        let no_proc = Path::new("/nonexistent/lid/state");
+        let (release, blocked) = mpsc::channel::<()>();
+
+        let start = Instant::now();
+        let state = read_lid_state_within(
+            &BOUND,
+            move || {
+                let _ = blocked.recv();
+                Some(LidState::Closed)
+            },
+            no_proc,
+        );
+        assert_eq!(state, LidState::Unknown);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "gave up after {:?}",
+            start.elapsed()
+        );
+
+        // Still stuck: the next read gives up at once without running.
+        let start = Instant::now();
+        let state = read_lid_state_within(&BOUND, || panic!("must not run"), no_proc);
+        assert_eq!(state, LidState::Unknown);
+        assert!(start.elapsed() < Duration::from_millis(100));
+
+        // Once the stuck read returns, reads run again.
+        drop(release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while read_lid_state_within(&BOUND, || Some(LidState::Open), no_proc) != LidState::Open {
+            assert!(Instant::now() < deadline, "reads never resumed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_bounded_read_returns_a_prompt_answer() {
+        static BOUND: BoundedRead = BoundedRead::new("test prompt", Duration::from_secs(2));
+        assert_eq!(BOUND.run(|| 7), Some(7));
     }
 
     #[test]

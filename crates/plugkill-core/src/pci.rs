@@ -113,20 +113,69 @@ mod linux {
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
-    use super::{Error, PciSnapshot, parse_pciconf};
+    use super::{Error, PciSnapshot, output_within, parse_pciconf};
     use std::process::Command;
+    use std::time::Duration;
+
+    /// By absolute path: the daemon runs as root and `PATH` is not its to trust.
+    const PCICONF: &str = "/usr/sbin/pciconf";
+    const PCICONF_TIMEOUT: Duration = Duration::from_secs(2);
 
     pub fn enumerate(ignore: &[String]) -> Result<PciSnapshot, Error> {
-        let out = Command::new("pciconf")
-            .arg("-l")
-            .output()
-            .map_err(|e| Error::Pci(format!("cannot run pciconf: {e}")))?;
-        if !out.status.success() {
-            return Err(Error::Pci(format!("pciconf exited: {}", out.status)));
+        let mut cmd = Command::new(PCICONF);
+        cmd.arg("-l");
+        let (status, stdout) = output_within(cmd, PCICONF_TIMEOUT)
+            .map_err(|e| Error::Pci(format!("cannot run {PCICONF}: {e}")))?;
+        if !status.success() {
+            return Err(Error::Pci(format!("pciconf exited: {status}")));
         }
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = String::from_utf8_lossy(&stdout);
         Ok(PciSnapshot::from_set(parse_pciconf(&text, ignore)))
     }
+}
+
+/// Run `cmd` and collect its exit status and stdout, killing it if it has not
+/// exited within `timeout`.
+#[cfg(any(target_os = "freebsd", test))]
+fn output_within(
+    mut cmd: std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    // Drained on its own thread so a full pipe cannot stall the child.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf).map(|_| buf)
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no exit within {timeout:?}, killed"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout = reader
+        .join()
+        .map_err(|_| std::io::Error::other("stdout reader panicked"))??;
+    Ok((status, stdout))
 }
 
 /// Parse `pciconf -l` output into the set of selectors, excluding ignored ones.
@@ -197,5 +246,29 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         assert!(!is_ignored("0000:02:00.0", &ig));
         // empty token never matches
         assert!(!is_ignored("0000:01:00.0", &[String::new()]));
+    }
+
+    #[test]
+    fn test_output_within_kills_a_command_that_hangs() {
+        use std::time::{Duration, Instant};
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let err = output_within(cmd, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "gave up after {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_output_within_returns_stdout() {
+        let mut cmd = std::process::Command::new("echo");
+        cmd.arg("nvme0@pci0:1:0:0:");
+        let (status, stdout) = output_within(cmd, std::time::Duration::from_secs(5)).unwrap();
+        assert!(status.success());
+        assert_eq!(stdout, b"nvme0@pci0:1:0:0:\n");
     }
 }
