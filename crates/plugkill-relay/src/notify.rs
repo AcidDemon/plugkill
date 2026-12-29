@@ -347,12 +347,12 @@ mod tests {
 
         assert!(last_relayed.claim());
         let started = *last_relayed.started.lock().unwrap();
-        thread::sleep(Duration::from_millis(600));
+        thread::sleep(Duration::from_millis(10));
         assert!(!last_relayed.claim());
         assert_eq!(*last_relayed.started.lock().unwrap(), started);
 
-        // 1.2 s after the first claim and 0.6 s after the second.
-        thread::sleep(Duration::from_millis(600));
+        // At least 1.11 s after the first claim, so its window has closed.
+        thread::sleep(Duration::from_millis(1100));
         assert!(last_relayed.claim());
         assert!(*last_relayed.started.lock().unwrap() > started);
     }

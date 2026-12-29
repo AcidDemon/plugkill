@@ -540,8 +540,8 @@ addresses = ["192.168.1.1:7654"]
     #[test]
     fn test_notify_socket_on_the_plugkill_socket_rejects() {
         let err = load_with_peer(
-            "notify_socket = \"/run/plugkill/plugkill.sock\"\n\
-             plugkill_socket = \"/run/plugkill/plugkill.sock\"",
+            "notify_socket = \"/run/x/control.sock\"\n\
+             plugkill_socket = \"/run/x/control.sock\"",
             "addresses = [\"10.0.0.1:7654\"]",
         )
         .unwrap_err();
