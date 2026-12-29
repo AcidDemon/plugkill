@@ -23,6 +23,10 @@ pub struct GeneralConfig {
     #[serde(default = "default_poll_interval_ms")]
     pub poll_interval_ms: u64,
     pub private_key_file: Option<PathBuf>,
+    #[serde(default = "default_notify_socket")]
+    pub notify_socket: PathBuf,
+    #[serde(default)]
+    pub listen_only: bool,
 }
 
 impl Default for GeneralConfig {
@@ -32,6 +36,8 @@ impl Default for GeneralConfig {
             plugkill_socket: default_plugkill_socket(),
             poll_interval_ms: default_poll_interval_ms(),
             private_key_file: None,
+            notify_socket: default_notify_socket(),
+            listen_only: false,
         }
     }
 }
@@ -44,6 +50,9 @@ fn default_plugkill_socket() -> PathBuf {
 }
 fn default_poll_interval_ms() -> u64 {
     250
+}
+fn default_notify_socket() -> PathBuf {
+    PathBuf::from(plugkill_core::relay_notify::DEFAULT_RELAY_SOCKET_PATH)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,6 +134,14 @@ fn validate(config: &Config) -> Result<(), String> {
         ));
     }
 
+    let notify_socket = &config.general.notify_socket;
+    if !notify_socket.is_absolute() {
+        return Err(format!(
+            "notify_socket must be an absolute path, got: {}",
+            notify_socket.display()
+        ));
+    }
+
     if config.general.poll_interval_ms < 50 {
         return Err("poll_interval_ms must be >= 50".into());
     }
@@ -149,21 +166,53 @@ fn validate(config: &Config) -> Result<(), String> {
         if peer.name.is_empty() {
             return Err("peer name must not be empty".into());
         }
+        if peer.name.chars().any(char::is_control) {
+            return Err(format!(
+                "peer name {:?} must not contain control characters",
+                peer.name
+            ));
+        }
         if !names.insert(&peer.name) {
             return Err(format!("duplicate peer name: '{}'", peer.name));
         }
         peer.decode_pubkey()?;
 
         for addr in &peer.addresses {
-            if !addr.contains(':') {
-                return Err(format!(
-                    "peer '{}': address '{}' must include a port (host:port)",
-                    peer.name, addr
-                ));
-            }
+            check_address(addr).map_err(|e| format!("peer '{}': address {e}", peer.name))?;
         }
     }
 
+    if !config.general.listen_only && config.peers.iter().all(|p| p.addresses.is_empty()) {
+        return Err(
+            "no peer has an address, so a kill on this node reaches no one. \
+             Add one, or set general.listen_only = true for a node that only receives"
+                .into(),
+        );
+    }
+
+    Ok(())
+}
+
+/// `host:port` with a port from 1 to 65535. The sockets are IPv4 only, so an
+/// IPv6 literal is refused.
+fn check_address(addr: &str) -> Result<(), String> {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return Err(format!("{addr:?} must be host:port"));
+    };
+    if host.starts_with('[') || host.contains(':') {
+        return Err(format!(
+            "{addr:?} is IPv6, which the relay does not support yet"
+        ));
+    }
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{addr:?} has no valid host"));
+    }
+    let port_ok = !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p != 0);
+    if !port_ok {
+        return Err(format!("{addr:?} needs a port from 1 to 65535"));
+    }
     Ok(())
 }
 
@@ -196,6 +245,15 @@ poll_interval_ms = 250
 
 # Path to this node's ed25519 private key (base64, 32 bytes)
 private_key_file = "/etc/plugkill-relay/key.priv"
+
+# Where plugkill tells the relay that a kill starts. Must match plugkill's
+# general.relay_socket. Omit to use the OS default:
+# /run/plugkill-relay on Linux, /var/run/plugkill-relay on FreeBSD.
+# notify_socket = "/run/plugkill-relay/notify.sock"
+
+# A node that only receives KILLs and sends none. Without it, at least one
+# peer needs an address.
+# listen_only = false
 
 [retry]
 # Time to wait for ACK before retrying (ms)
@@ -329,7 +387,7 @@ addresses = ["192.168.1.1"]
 "#
         ));
         let err = load(f.path()).unwrap_err();
-        assert!(err.contains("must include a port"));
+        assert!(err.contains("must be host:port"), "{err}");
     }
 
     #[test]
@@ -343,6 +401,7 @@ private_key_file = "/etc/key"
 [[peers]]
 name = "p"
 pubkey = "{pk}"
+addresses = ["192.168.1.1:7654"]
 "#
         ));
         let config = load(f.path()).unwrap();
@@ -350,6 +409,120 @@ pubkey = "{pk}"
         assert_eq!(config.retry.max_retries, 3);
         assert_eq!(config.retry.retry_deadline_secs, 30);
         assert_eq!(config.general.poll_interval_ms, 250);
+        assert!(!config.general.listen_only);
+        assert_eq!(
+            config.general.notify_socket,
+            Path::new(plugkill_core::relay_notify::DEFAULT_RELAY_SOCKET_PATH)
+        );
+    }
+
+    /// A config with one peer, `peer_lines` added to its table.
+    fn load_with_peer(general: &str, peer_lines: &str) -> Result<Config, String> {
+        let pk = valid_pubkey_b64();
+        let f = write_config(&format!(
+            "[general]\nprivate_key_file = \"/etc/key\"\n{general}\n\
+             [[peers]]\nname = \"p\"\npubkey = \"{pk}\"\n{peer_lines}\n"
+        ));
+        load(f.path())
+    }
+
+    #[test]
+    fn test_no_peers_rejects() {
+        let f = write_config("[general]\nprivate_key_file = \"/etc/key\"\n");
+        let err = load(f.path()).unwrap_err();
+        assert!(err.contains("no peer has an address"), "{err}");
+    }
+
+    #[test]
+    fn test_only_peers_without_an_address_rejects() {
+        let err = load_with_peer("", "").unwrap_err();
+        assert!(err.contains("no peer has an address"), "{err}");
+    }
+
+    #[test]
+    fn test_listen_only_without_peers_loads() {
+        let f = write_config("[general]\nprivate_key_file = \"/etc/key\"\nlisten_only = true\n");
+        let config = load(f.path()).unwrap();
+        assert!(config.general.listen_only);
+        assert!(config.peers.is_empty());
+    }
+
+    #[test]
+    fn test_listen_only_with_send_only_peers_loads() {
+        let config = load_with_peer("listen_only = true", "").unwrap();
+        assert!(config.peers[0].addresses.is_empty());
+    }
+
+    #[test]
+    fn test_port_out_of_range_rejects() {
+        for addr in [
+            "10.0.0.1:0",
+            "10.0.0.1:65536",
+            "10.0.0.1:",
+            "10.0.0.1:+80",
+            "ted:x",
+        ] {
+            let err = load_with_peer("", &format!("addresses = [\"{addr}\"]")).unwrap_err();
+            assert!(err.contains("port from 1 to 65535"), "{addr}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_port_bounds_accepted() {
+        load_with_peer("", "addresses = [\"10.0.0.1:1\", \"ted:65535\"]").unwrap();
+    }
+
+    #[test]
+    fn test_address_without_host_rejects() {
+        for addr in [":7654", "ted box:7654"] {
+            let err = load_with_peer("", &format!("addresses = [\"{addr}\"]")).unwrap_err();
+            assert!(err.contains("no valid host"), "{addr}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_ipv6_literal_rejects() {
+        for addr in ["[::1]:7654", "[2001:db8::1]:7654", "2001:db8::1:7654"] {
+            let err = load_with_peer("", &format!("addresses = [\"{addr}\"]")).unwrap_err();
+            assert!(err.contains("IPv6"), "{addr}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_control_character_in_peer_name_rejects() {
+        let pk = valid_pubkey_b64();
+        let f = write_config(&format!(
+            "[general]\nprivate_key_file = \"/etc/key\"\n\n\
+             [[peers]]\nname = \"a\\u0000b\"\npubkey = \"{pk}\"\naddresses = [\"10.0.0.1:7654\"]\n"
+        ));
+        let err = load(f.path()).unwrap_err();
+        assert!(err.contains("control characters"), "{err}");
+    }
+
+    #[test]
+    fn test_relative_notify_socket_rejects() {
+        let err = load_with_peer(
+            "notify_socket = \"notify.sock\"",
+            "addresses = [\"10.0.0.1:7654\"]",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("notify_socket must be an absolute path"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_notify_socket_is_read() {
+        let config = load_with_peer(
+            "notify_socket = \"/run/relay-test/notify.sock\"",
+            "addresses = [\"10.0.0.1:7654\"]",
+        )
+        .unwrap();
+        assert_eq!(
+            config.general.notify_socket,
+            Path::new("/run/relay-test/notify.sock")
+        );
     }
 
     #[test]
@@ -369,7 +542,11 @@ retry_deadline_secs = 3601
 
     #[test]
     fn test_default_config_template_loads_with_the_defaults() {
-        let f = write_config(default_config_toml());
+        let pk = valid_pubkey_b64();
+        let f = write_config(&format!(
+            "{}\n[[peers]]\nname = \"p\"\npubkey = \"{pk}\"\naddresses = [\"10.0.0.1:7654\"]\n",
+            default_config_toml()
+        ));
         let config = load(f.path()).unwrap();
         assert_eq!(config.retry.retry_deadline_secs, 30);
     }

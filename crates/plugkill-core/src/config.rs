@@ -751,7 +751,10 @@ watch_display = false
 # (opt-in, disabled by default; needs a polkit agent, root is always allowed)
 require_auth = false
 # plugkill-relay's notify socket. Set it when the relay runs on this machine,
-# so the peers hear about a kill before this machine powers off.
+# so the peers hear about a kill before this machine powers off. Use the
+# relay's general.notify_socket; its default is
+# /run/plugkill-relay/notify.sock on Linux and
+# /var/run/plugkill-relay/notify.sock on FreeBSD.
 # relay_socket = "/run/plugkill-relay/notify.sock"
 
 [whitelist]

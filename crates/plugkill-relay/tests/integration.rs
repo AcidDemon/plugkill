@@ -73,3 +73,82 @@ fn test_show_pubkey() {
     let shown_pub = String::from_utf8(show_output.stdout).unwrap();
     assert_eq!(shown_pub.trim(), pub_b64);
 }
+
+/// A key file and a config with `body` after the `[general]` key line.
+fn relay_config(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.priv");
+    std::fs::write(&key, BASE64_STANDARD.encode([7u8; 32])).unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[general]\nprivate_key_file = \"{}\"\n{body}",
+            key.display()
+        ),
+    )
+    .unwrap();
+    (dir, config)
+}
+
+fn peer_at(addr: std::net::SocketAddr) -> String {
+    format!(
+        "\n[retry]\nack_timeout_ms = 10\nmax_retries = 0\nretry_deadline_secs = 0\n\n\
+         [[peers]]\nname = \"p\"\npubkey = \"{}\"\naddresses = [\"{addr}\"]\n",
+        BASE64_STANDARD.encode([9u8; 32])
+    )
+}
+
+fn relay() -> assert_cmd::Command {
+    assert_cmd::Command::cargo_bin("plugkill-relay").unwrap()
+}
+
+#[test]
+fn trigger_with_no_peer_to_send_to_exits_non_zero() {
+    let (_dir, config) = relay_config("listen_only = true\n");
+    let out = relay()
+        .args(["--trigger", "test", "--config"])
+        .arg(&config)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("went to no one"), "{stderr}");
+    assert!(!stderr.contains("all peers acknowledged"), "{stderr}");
+}
+
+#[test]
+fn trigger_with_a_peerless_config_is_refused() {
+    let (_dir, config) = relay_config("");
+    let out = relay()
+        .args(["--trigger", "test", "--config"])
+        .arg(&config)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("no peer has an address"), "{stderr}");
+}
+
+#[test]
+fn dry_run_trigger_sends_nothing() {
+    let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+        .unwrap();
+    let (_dir, config) = relay_config(&peer_at(peer.local_addr().unwrap()));
+    let mut buf = [0u8; 2048];
+
+    relay()
+        .args(["--trigger", "test", "--dry-run", "--config"])
+        .arg(&config)
+        .assert()
+        .success();
+    assert!(peer.recv(&mut buf).is_err(), "a dry run sent a datagram");
+
+    // The same command without --dry-run reaches the peer, and exits
+    // non-zero because the peer never ACKs.
+    relay()
+        .args(["--trigger", "test", "--config"])
+        .arg(&config)
+        .assert()
+        .failure();
+    assert!(peer.recv(&mut buf).is_ok(), "the KILL did not arrive");
+}

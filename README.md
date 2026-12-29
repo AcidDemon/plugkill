@@ -470,6 +470,16 @@ sysctl hw.acpi.lid_switch_state=NONE
 
 Lid state comes from devd's event socket at `/var/run/devd.pipe`, and devd runs by default.
 
+## Relay
+
+`plugkill-relay` passes a kill on to other machines. When plugkill starts a kill, it tells the relay on `general.notify_socket`, and the relay sends a signed KILL over UDP to every peer in its config. A relay that gets a KILL from a peer starts the local kill and passes the KILL on. `plugkill-relay --default-config` prints a commented config. Set plugkill's `general.relay_socket` to the relay's `general.notify_socket`. The default is `/run/plugkill-relay/notify.sock` on Linux and `/var/run/plugkill-relay/notify.sock` on FreeBSD.
+
+The relay refuses to start unless at least one peer has an address. A node that only receives KILLs sets `general.listen_only = true`. An address is `host:port` with a port from 1 to 65535. IPv6 addresses are not supported yet. The relay looks up hostnames when it starts and again every minute, and a kill uses the last answer it got.
+
+Each peer has to reach this node's `listen_port` (UDP, default 7654). On NixOS set `services.plugkill-relay.openFirewall = true`, or open the port some other way. Without that, the default firewall drops every KILL. `ss -ulnp | grep 7654` on a peer shows whether its relay listens. To check that the KILLs get through, stop the relay service on every peer in this node's config and run `plugkill-relay --dry-run` there instead: a relay in dry-run mode answers a KILL but does not act on it. Then run `plugkill-relay --trigger test` on this node. It lists each peer as `ACKed` or `timed out`. `--trigger` sends to every peer in the config, and any peer that is not in dry-run mode powers off.
+
+`plugkill-relay --trigger REASON` sends a KILL to every peer and exits. A peer that does not answer gets the KILL again until it does or until `retry_deadline_secs` (default 30) have passed. The command waits that long, and then exits non-zero. It also exits non-zero when no peer has an address.
+
 ## How it works
 
 At startup plugkill takes a baseline snapshot of every device on every active bus. Every 250 ms by default it polls again and compares against that baseline plus your whitelists. An unauthorized change fires the kill sequence: mask signals, shred the configured files, run the configured commands, sync, wipe swap, delete itself, power off. In learning mode the violation is logged and counted instead. Learn mode covers locally detected violations only: the daemon logs a signature-verified `kill` from a relay peer and then refuses it, and the relay answers a refusal by powering the machine off itself, so learn mode is not a safe audit mode for a node inside a relay mesh.
