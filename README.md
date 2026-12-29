@@ -470,6 +470,26 @@ sysctl hw.acpi.lid_switch_state=NONE
 
 Lid state comes from devd's event socket at `/var/run/devd.pipe`, and devd runs by default.
 
+## Development
+
+`nix develop` opens a shell with the Rust toolchain, pkg-config, GTK 4 and gtk4-layer-shell.
+
+To evaluate the flake from a checkout or a git worktree, use the flake reference `.`:
+
+```sh
+nix eval .#packages.x86_64-linux.default.drvPath
+```
+
+To call `builtins.getFlake`, pass it a `git+file` reference and add `--impure`. In the command below the shell fills in `$PWD`, because the expression is in double quotes:
+
+```sh
+nix eval --impure --expr "(builtins.getFlake \"git+file://$PWD\").packages.x86_64-linux.default.drvPath"
+```
+
+Nix does not expand `$PWD` itself, so in a `.nix` file write `builtins.getFlake ("git+file://" + builtins.getEnv "PWD")` and evaluate it with `--impure`.
+
+All of these copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which is over 1.5 GiB after a build. Nix includes uncommitted edits to tracked files, but leaves a new file out until you `git add` it.
+
 ## How it works
 
 At startup plugkill takes a baseline snapshot of every device on every active bus. Every 250 ms by default it polls again and compares against that baseline plus your whitelists. An unauthorized change fires the kill sequence: mask signals, shred the configured files, run the configured commands, sync, wipe swap, delete itself, power off. In learning mode the violation is logged and counted instead. Learn mode covers locally detected violations only: the daemon logs a signature-verified `kill` from a relay peer and then refuses it, and the relay answers a refusal by powering the machine off itself, so learn mode is not a safe audit mode for a node inside a relay mesh.
