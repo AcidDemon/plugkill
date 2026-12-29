@@ -14,28 +14,53 @@ use std::time::{Duration, Instant};
 /// and stays in this machine's log.
 const WIRE_REASON: &str = "local_violation";
 
-/// How long after this relay passed a peer's KILL on a local kill notice is
-/// already covered by it. The daemon starts that kill within a poll or two of
-/// the relay asking for it.
+/// How long after this relay sent a KILL, its own or a peer's it passed on,
+/// it acts on no other KILL. A kill notice is answered `AlreadySent` and a
+/// peer's KILL is only ACKed. The daemon starts the kill within a poll or two
+/// of the relay asking for it.
 const RELAYED_COVERS: Duration = Duration::from_secs(60);
 
 /// How long one client may take to send its notice.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// When this relay last passed a peer's KILL on to the other peers.
-#[derive(Default)]
-pub struct LastRelayed(Mutex<Option<Instant>>);
+/// When this relay last sent a KILL, its own or a peer's it passed on, and
+/// how long that covers.
+pub struct LastRelayed {
+    started: Mutex<Option<Instant>>,
+    window: Duration,
+}
+
+impl Default for LastRelayed {
+    fn default() -> Self {
+        Self::with_window(RELAYED_COVERS)
+    }
+}
 
 impl LastRelayed {
-    pub fn mark(&self) {
-        *self.0.lock().unwrap() = Some(Instant::now());
+    pub(crate) fn with_window(window: Duration) -> Self {
+        LastRelayed {
+            started: Mutex::new(None),
+            window,
+        }
     }
 
+    /// Start a window and return true, unless one is running. Then return
+    /// false and leave its start alone.
+    pub fn claim(&self) -> bool {
+        let mut started = self.started.lock().unwrap();
+        if started.is_some_and(|t| t.elapsed() < self.window) {
+            return false;
+        }
+        *started = Some(Instant::now());
+        true
+    }
+
+    #[cfg(test)]
     pub(crate) fn covers_now(&self) -> bool {
-        self.0
+        self.started
             .lock()
             .unwrap()
-            .is_some_and(|t| t.elapsed() < RELAYED_COVERS)
+            .is_some_and(|t| t.elapsed() < self.window)
     }
 }
 
@@ -141,9 +166,9 @@ fn act(notice: &Notice, relay: &Relay) -> (Answer, Option<FanOut>) {
         );
         return (Answer::Logged, None);
     }
-    if relay.last_relayed.covers_now() {
+    if !relay.last_relayed.claim() {
         info!(
-            "plugkill started a kill ({}); the peers already have the KILL this relay passed on",
+            "plugkill started a kill ({}); the peers already have the KILL this relay sent",
             notice.reason
         );
         return (Answer::AlreadySent, None);
@@ -287,13 +312,49 @@ mod tests {
     #[test]
     fn kill_after_a_relayed_kill_is_not_sent_twice() {
         let last_relayed = Arc::new(LastRelayed::default());
-        last_relayed.mark();
+        assert!(last_relayed.claim());
         let m = mesh(false, last_relayed);
 
         let answer = notify_kill(&m.socket, "RELAY VIOLATION", false, NOTIFY_BUDGET);
 
         assert_eq!(answer, Ok(Answer::AlreadySent));
         assert!(receive(&m.peer, Duration::from_millis(500)).is_none());
+    }
+
+    /// The relay's own KILL opens the window: a second notice inside it
+    /// sends no KILL with a new nonce.
+    #[test]
+    fn own_kill_opens_the_window() {
+        let last_relayed = Arc::new(LastRelayed::default());
+        let m = mesh(false, last_relayed.clone());
+
+        let first = notify_kill(&m.socket, "usb", false, NOTIFY_BUDGET);
+        assert_eq!(first, Ok(Answer::Sent));
+        assert!(last_relayed.covers_now());
+        let datagram = receive(&m.peer, Duration::from_millis(500)).expect("the peer got no KILL");
+        let nonce = protocol::deserialize(&datagram).unwrap().0.nonce;
+
+        let second = notify_kill(&m.socket, "usb", false, NOTIFY_BUDGET);
+        assert_eq!(second, Ok(Answer::AlreadySent));
+        while let Some(datagram) = receive(&m.peer, Duration::from_millis(300)) {
+            assert_eq!(protocol::deserialize(&datagram).unwrap().0.nonce, nonce);
+        }
+    }
+
+    #[test]
+    fn claim_opens_one_window_and_keeps_its_start() {
+        let last_relayed = LastRelayed::with_window(Duration::from_secs(1));
+
+        assert!(last_relayed.claim());
+        let started = *last_relayed.started.lock().unwrap();
+        thread::sleep(Duration::from_millis(600));
+        assert!(!last_relayed.claim());
+        assert_eq!(*last_relayed.started.lock().unwrap(), started);
+
+        // 1.2 s after the first claim and 0.6 s after the second.
+        thread::sleep(Duration::from_millis(600));
+        assert!(last_relayed.claim());
+        assert!(*last_relayed.started.lock().unwrap() > started);
     }
 
     #[test]

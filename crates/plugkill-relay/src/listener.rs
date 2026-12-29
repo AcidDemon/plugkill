@@ -145,12 +145,16 @@ fn serve(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool, local_kill: &dy
 
                 if node.dry_run {
                     warn!("[DRY RUN] would trigger local kill and relay to peers, skipping");
-                } else {
-                    // Before the local kill: the daemon's notice of that kill
-                    // must find this KILL already passed on.
-                    node.last_relayed.mark();
+                } else if node.last_relayed.claim() {
+                    // Claimed before the local kill: the daemon's notice of
+                    // that kill must find this KILL already passed on.
                     local_kill(&packet.reason);
                     relay(node, &packet.reason, packet.sender_id);
+                } else {
+                    info!(
+                        "KILL from '{}' came after this relay sent one, only ACKed",
+                        peer.name
+                    );
                 }
             }
             PacketType::Ack => {}
@@ -422,6 +426,170 @@ mod tests {
 
         thread::sleep(Duration::from_millis(100));
         assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    /// Every node lists every other node with its address. The origin's
+    /// window is open, as after its notify path sent the KILL. One KILL from
+    /// it kills every other node once and the origin not at all.
+    fn one_kill_in_a_mesh(size: usize) {
+        let keys: Vec<_> = (0..size).map(|_| crypto::generate_keypair()).collect();
+        let sockets: Vec<_> = (0..size)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addrs: Vec<_> = sockets.iter().map(|s| s.local_addr().unwrap()).collect();
+        let peers_of = |i: usize| -> Vec<PeerConfig> {
+            (0..size)
+                .filter(|&j| j != i)
+                .map(|j| peer(&format!("node{j}"), &keys[j].1, Some(addrs[j])))
+                .collect()
+        };
+
+        let origin_window = Arc::new(LastRelayed::default());
+        assert!(origin_window.claim());
+        let kills: Vec<_> = (0..size).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let _nodes: Vec<_> = sockets
+            .into_iter()
+            .enumerate()
+            .map(|(i, socket)| {
+                let window = if i == 0 {
+                    origin_window.clone()
+                } else {
+                    Arc::default()
+                };
+                let counted = kills[i].clone();
+                listen(socket, config(peers_of(i)), keys[i].0, window, move |_| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+
+        let result = sender::fan_out(&config(peers_of(0)), &keys[0].0, &keys[0].1, "usb", None);
+        let mut acked = result.acked;
+        acked.sort();
+        let others: Vec<_> = (1..size).map(|j| format!("node{j}")).collect();
+        assert_eq!(acked, others);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while kills[1..].iter().any(|k| k.load(Ordering::SeqCst) == 0) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(500));
+
+        let counted: Vec<_> = kills.iter().map(|k| k.load(Ordering::SeqCst)).collect();
+        let mut expected = vec![1; size];
+        expected[0] = 0;
+        assert_eq!(counted, expected);
+    }
+
+    #[test]
+    fn one_kill_in_a_mesh_of_three_kills_each_node_once() {
+        one_kill_in_a_mesh(3);
+    }
+
+    #[test]
+    fn one_kill_in_a_mesh_of_four_kills_each_node_once() {
+        one_kill_in_a_mesh(4);
+    }
+
+    /// A node that knows the origin, without an address, and a third peer
+    /// that never answers.
+    struct Triangle {
+        origin: UdpSocket,
+        origin_key: [u8; 32],
+        origin_pub: [u8; 32],
+        node_addr: SocketAddr,
+        node_pub: [u8; 32],
+        third: UdpSocket,
+        kills: Arc<AtomicUsize>,
+        _node: Running,
+    }
+
+    fn triangle(window: Arc<LastRelayed>) -> Triangle {
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let (_, third_pub) = crypto::generate_keypair();
+        let third = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let kills = Arc::new(AtomicUsize::new(0));
+        let counted = kills.clone();
+        let node = listen(
+            socket,
+            config(vec![
+                peer("origin", &origin_pub, None),
+                peer("third", &third_pub, Some(third.local_addr().unwrap())),
+            ]),
+            node_key,
+            window,
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        Triangle {
+            origin: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            origin_key,
+            origin_pub,
+            node_addr,
+            node_pub,
+            third,
+            kills,
+            _node: node,
+        }
+    }
+
+    impl Triangle {
+        /// Send a KILL from the origin and wait for its ACK.
+        fn kill(&self, nonce: &[u8; 16]) {
+            let kill = kill_packet(&self.origin_key, &self.origin_pub, nonce, now_secs());
+            self.origin.send_to(&kill, self.node_addr).unwrap();
+            assert!(receive_ack(&self.origin, nonce, &self.node_pub), "no ACK");
+        }
+
+        /// The nonces of the KILLs the third peer got, until it hears
+        /// nothing for 300 ms.
+        fn third_heard(&self) -> Vec<[u8; 16]> {
+            self.third
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+            let mut nonces = Vec::new();
+            while let Ok(n) = self.third.recv(&mut buf) {
+                nonces.push(protocol::deserialize(&buf[..n]).unwrap().0.nonce);
+            }
+            nonces
+        }
+    }
+
+    #[test]
+    fn second_kill_inside_the_window_is_only_acked() {
+        let t = triangle(Arc::default());
+        let (first, second) = (crypto::random_nonce(), crypto::random_nonce());
+
+        t.kill(&first);
+        t.kill(&second);
+        // The ACK of this retry shows the node is done with the second KILL.
+        t.kill(&second);
+
+        assert_eq!(t.kills.load(Ordering::SeqCst), 1);
+        let heard = t.third_heard();
+        assert!(!heard.is_empty(), "the third peer got no KILL");
+        assert!(heard.iter().all(|n| *n == heard[0]), "{heard:?}");
+    }
+
+    #[test]
+    fn kill_after_the_relays_own_kill_is_only_acked() {
+        let window = Arc::new(LastRelayed::default());
+        assert!(window.claim());
+        let t = triangle(window);
+        let nonce = crypto::random_nonce();
+
+        t.kill(&nonce);
+        // The ACK of this retry shows the node is done with the KILL.
+        t.kill(&nonce);
+
+        assert_eq!(t.kills.load(Ordering::SeqCst), 0);
+        assert!(t.third_heard().is_empty());
     }
 
     #[test]
