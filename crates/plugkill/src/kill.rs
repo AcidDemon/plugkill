@@ -1,16 +1,26 @@
 use log::{debug, error, info, warn};
+use nix::sys::signal::{SigSet, SigmaskHow};
 use plugkill_core::config::Config;
 use plugkill_core::error::Error;
 use plugkill_core::relay_notify;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Maximum time to wait for a kill command to finish.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time to retry opening a file whose lease is being broken. The
+/// kernel's default lease-break-time is 45 s.
+const LEASE_BREAK_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Pause between two attempts to open a file under a lease.
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Buffer size for reading /dev/urandom (8 KiB).
 const SHRED_BUF_SIZE: usize = 8192;
@@ -18,26 +28,35 @@ const SHRED_BUF_SIZE: usize = 8192;
 /// Number of overwrite passes for file shredding.
 const SHRED_PASSES: u32 = 3;
 
-/// Execute the full kill sequence. Under normal operation this function
-/// does not return (the system shuts down). Returns Ok(()) only in dry_run mode.
+/// How long the power-off command may run before the escalation moves on.
+const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once a real (not dry-run) kill sequence has started. The panic hook
+/// reads it to choose between powering off and aborting.
+static KILL_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Execute the full kill sequence. Outside dry_run this function does not
+/// return: it ends in [`power_off`], which keeps trying until the machine is
+/// off.
 ///
 /// `config_path` is the `--config` path this config was loaded from; `melt_self`
-/// removes that directory rather than a hardcoded one.
-pub fn execute_kill_sequence(
+/// removes that directory rather than a hardcoded one. `power` is
+/// [`SystemPowerOff`] everywhere but in tests.
+pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
     reason: &str,
-) -> Result<(), Error> {
+    power: &dyn PowerOff,
+) {
     let dry_run = config.general.dry_run;
 
-    // Mask SIGINT and SIGTERM so the kill sequence cannot be interrupted.
-    // An adversary could send signals to abort the destruction process.
     if !dry_run {
-        // SAFETY: SIG_IGN is a valid signal disposition. These calls have no
-        // preconditions and cannot cause undefined behavior.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        KILL_STARTED.store(true, Ordering::SeqCst);
+
+        // Helper threads were started with every signal blocked, so once this
+        // thread blocks them too, no signal but SIGKILL can end the sequence.
+        if let Err(e) = block_all_signals() {
+            error!("cannot block signals for the kill sequence: {e}");
         }
     }
 
@@ -86,11 +105,11 @@ pub fn execute_kill_sequence(
 
     if dry_run {
         info!("[DRY RUN] would shut down the system now");
-        return Ok(());
+        return;
     }
 
     info!("shutting down system");
-    shutdown()
+    power_off(power)
 }
 
 /// Tell plugkill-relay that a kill is starting, so the peers hear of it before
@@ -196,6 +215,15 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
         return Ok(());
     }
 
+    // Opening a FIFO blocks until a reader appears, and writing to a device
+    // node overwrites the device. Only regular files are overwritten.
+    let file_type = metadata.file_type();
+    if !file_type.is_file() && !file_type.is_dir() {
+        fs::remove_file(path)
+            .map_err(|e| Error::Kill(format!("cannot remove {}: {e}", path.display())))?;
+        return Ok(());
+    }
+
     // Warn on hardlinked files
     {
         use std::os::unix::fs::MetadataExt;
@@ -221,7 +249,9 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     // One fd for every pass: reopening between passes would let the path be
     // swapped for another file under us.
-    let mut file = OpenOptions::new().write(true).open(path).map_err(|e| {
+    // If the path was swapped for a symlink or a FIFO since the stat above,
+    // fail instead of following it or blocking.
+    let mut file = open_for_shredding(path).map_err(|e| {
         Error::Kill(format!(
             "cannot open file for shredding {}: {e}",
             path.display()
@@ -265,7 +295,31 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
     Ok(())
 }
 
+/// Open `path` for writing without following a symlink or blocking on a FIFO.
+///
+/// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
+/// is being broken, where a blocking open would wait for the break. Retry
+/// until the lease is gone or `LEASE_BREAK_TIMEOUT` has passed.
+fn open_for_shredding(path: &Path) -> std::io::Result<File> {
+    let deadline = Instant::now() + LEASE_BREAK_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(LEASE_RETRY_INTERVAL);
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Recursively shred all files in a directory, then remove the directory tree.
+///
+/// If `path` itself is a symlink to a directory, the target is resolved once
+/// and walked. Below that, symlinks are removed and never followed.
 fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -281,34 +335,49 @@ fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     debug!("shredding directory: {}", path.display());
 
-    if path.is_dir() {
-        let entries = fs::read_dir(path)
-            .map_err(|e| Error::Kill(format!("cannot read directory {}: {e}", path.display())))?;
+    let dir = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) => return Ok(()),
+        },
+        Ok(_) => path.to_path_buf(),
+        Err(_) => return Ok(()),
+    };
 
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!("error reading directory entry in {}: {e}", path.display());
-                    continue;
-                }
-            };
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => shred_tree(&dir),
+        _ => Ok(()),
+    }
+}
 
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                if let Err(e) = shred_directory(&entry_path, dry_run) {
-                    error!("failed to shred subdirectory {}: {e}", entry_path.display());
-                }
-            } else if let Err(e) = shred_file(&entry_path, dry_run) {
-                error!("failed to shred file {}: {e}", entry_path.display());
+/// Shred everything below the directory `path`, then remove it.
+/// `DirEntry::file_type` does not follow symlinks, so a link is handed to
+/// `shred_file`, which removes it without touching the target.
+fn shred_tree(path: &Path) -> Result<(), Error> {
+    let entries = fs::read_dir(path)
+        .map_err(|e| Error::Kill(format!("cannot read directory {}: {e}", path.display())))?;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("error reading directory entry in {}: {e}", path.display());
+                continue;
             }
-        }
+        };
 
-        fs::remove_dir(path)
-            .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))?;
+        let entry_path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if let Err(e) = shred_tree(&entry_path) {
+                error!("failed to shred subdirectory {}: {e}", entry_path.display());
+            }
+        } else if let Err(e) = shred_file(&entry_path, false) {
+            error!("failed to shred file {}: {e}", entry_path.display());
+        }
     }
 
-    Ok(())
+    fs::remove_dir(path)
+        .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
 }
 
 /// Execute a command safely without shell interpolation.
@@ -456,44 +525,220 @@ fn melt_self(dry_run: bool, config_path: &Path) {
     }
 }
 
-/// Power off: reboot(2) syscall first (can't be blocked), command as fallback.
-fn shutdown() -> Result<(), Error> {
+/// One way of taking the machine down. [`METHODS`] lists them in the order
+/// [`power_off`] tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerOffMethod {
+    /// reboot(2) asking for power-off.
+    RebootPowerOff,
+    /// The platform power-off command, killed after [`POWEROFF_COMMAND_TIMEOUT`].
+    Command,
+    /// `o` written to /proc/sysrq-trigger.
     #[cfg(target_os = "linux")]
-    {
-        info!("calling reboot(RB_POWER_OFF)");
-        match nix::sys::reboot::reboot(nix::sys::reboot::RebootMode::RB_POWER_OFF) {
-            Ok(infallible) => match infallible {},
-            Err(e) => error!("reboot syscall failed: {e}, falling back to poweroff command"),
-        }
-        poweroff_command("poweroff", &["-f"])
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        info!("calling reboot(RB_POWEROFF)");
-        // SAFETY: reboot() takes one int flag and does not return on success.
-        unsafe { libc::reboot(libc::RB_POWEROFF) };
-        error!(
-            "reboot syscall returned ({}), falling back to shutdown -p",
-            std::io::Error::last_os_error()
-        );
-        poweroff_command("shutdown", &["-p", "now"])
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    {
-        poweroff_command("shutdown", &["-h", "now"])
+    Sysrq,
+    /// reboot(2) asking for a reboot: not a power-off, but the machine still
+    /// goes down.
+    RebootAutoboot,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::Command,
+    PowerOffMethod::Sysrq,
+    PowerOffMethod::RebootAutoboot,
+];
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) const METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::Command,
+    PowerOffMethod::RebootAutoboot,
+];
+
+/// What [`power_off`] calls into, so tests can stand in for reboot(2).
+pub(crate) trait PowerOff: Sync {
+    /// Try one method. Any return means the machine is still running.
+    fn attempt(&self, method: PowerOffMethod) -> Result<(), String>;
+
+    /// Wait between two rounds of [`METHODS`].
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// Run the platform power-off command as the syscall fallback.
-fn poweroff_command(cmd: &str, args: &[&str]) -> Result<(), Error> {
-    let status = Command::new(cmd)
-        .args(args)
-        .status()
-        .map_err(|e| Error::Kill(format!("{cmd} command failed: {e}")))?;
-    if !status.success() {
-        return Err(Error::Kill(format!("{cmd} exited with status: {status}")));
+/// The real power-off.
+pub(crate) struct SystemPowerOff;
+
+impl PowerOff for SystemPowerOff {
+    fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+        match method {
+            PowerOffMethod::RebootPowerOff => reboot_syscall(RebootTarget::PowerOff),
+            PowerOffMethod::Command => poweroff_command(),
+            #[cfg(target_os = "linux")]
+            PowerOffMethod::Sysrq => sysrq_power_off(Path::new("/proc/sysrq-trigger")),
+            PowerOffMethod::RebootAutoboot => reboot_syscall(RebootTarget::Autoboot),
+        }
     }
-    Ok(())
+}
+
+/// Take the machine down. Tries every method in [`METHODS`] in order, pauses,
+/// and starts again, for as long as the machine keeps running.
+pub(crate) fn power_off(power: &dyn PowerOff) -> ! {
+    loop {
+        for &method in METHODS {
+            info!("power-off: trying {method:?}");
+            match power.attempt(method) {
+                Ok(()) => error!("power-off: {method:?} returned and the system is still up"),
+                Err(e) => error!("power-off: {method:?} failed: {e}"),
+            }
+        }
+        power.pause();
+    }
+}
+
+enum RebootTarget {
+    PowerOff,
+    Autoboot,
+}
+
+#[cfg(target_os = "linux")]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    use nix::sys::reboot::{RebootMode, reboot};
+    let mode = match target {
+        RebootTarget::PowerOff => RebootMode::RB_POWER_OFF,
+        RebootTarget::Autoboot => RebootMode::RB_AUTOBOOT,
+    };
+    match reboot(mode) {
+        Ok(infallible) => match infallible {},
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    // From sys/reboot.h; the libc crate does not export it for FreeBSD.
+    const RB_AUTOBOOT: libc::c_int = 0;
+    let howto = match target {
+        RebootTarget::PowerOff => libc::RB_POWEROFF,
+        RebootTarget::Autoboot => RB_AUTOBOOT,
+    };
+    // SAFETY: reboot() takes one int flag and does not return on success.
+    unsafe { libc::reboot(howto) };
+    Err(std::io::Error::last_os_error().to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    let (RebootTarget::PowerOff | RebootTarget::Autoboot) = target;
+    Err("no reboot syscall on this platform".to_string())
+}
+
+/// Write `o` to the sysrq trigger. Opens without `O_CREAT`, so with /proc not
+/// mounted this fails rather than leaving a regular file at `trigger`.
+#[cfg(target_os = "linux")]
+fn sysrq_power_off(trigger: &Path) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .open(trigger)
+        .and_then(|mut f| f.write_all(b"o"))
+        .map_err(|e| e.to_string())
+}
+
+/// Run the platform power-off command, killing it if it outlives
+/// [`POWEROFF_COMMAND_TIMEOUT`].
+fn poweroff_command() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (cmd, args) = ("poweroff", ["-f"].as_slice());
+    #[cfg(target_os = "freebsd")]
+    let (cmd, args) = ("shutdown", ["-p", "now"].as_slice());
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let (cmd, args) = ("shutdown", ["-h", "now"].as_slice());
+
+    let mut child = Command::new(cmd)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    match child.wait_timeout(POWEROFF_COMMAND_TIMEOUT) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(format!("{cmd} exited with status: {status}")),
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!(
+                "{cmd} timed out after {POWEROFF_COMMAND_TIMEOUT:?}"
+            ))
+        }
+        Err(e) => Err(format!("error waiting for {cmd}: {e}")),
+    }
+}
+
+/// Install the daemon's panic hook. A panic once a kill has started powers
+/// off through `power`. Any other panic logs and aborts, so the service
+/// manager restarts the daemon.
+pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
+    std::panic::set_hook(Box::new(move |info| {
+        if KILL_STARTED.load(Ordering::SeqCst) {
+            error!("panic during the kill sequence, powering off: {info}");
+            power_off(power);
+        }
+        error!("panic, aborting: {info}");
+        std::process::abort();
+    }));
+}
+
+/// Block every blockable signal on the calling thread and return the mask it
+/// had before. Threads spawned afterwards start with the same mask. Does not
+/// allocate, so a forked child may call it.
+pub(crate) fn block_all_signals() -> nix::Result<SigSet> {
+    SigSet::all().thread_swap_mask(SigmaskHow::SIG_SETMASK)
+}
+
+/// Blocks every signal on the creating thread until dropped. A thread spawned
+/// while it lives keeps every signal blocked for its whole life, so a signal
+/// sent to the process can only be delivered to the main thread, and the kill
+/// sequence blocking signals there is enough to hold them all off.
+#[must_use]
+pub(crate) struct SignalsBlocked(Option<SigSet>);
+
+impl SignalsBlocked {
+    pub(crate) fn new() -> Self {
+        match block_all_signals() {
+            Ok(old) => Self(Some(old)),
+            Err(e) => {
+                error!("cannot block signals before starting helper threads: {e}");
+                Self(None)
+            }
+        }
+    }
+
+    /// Sleep with the mask this guard replaced, then block every signal
+    /// again. A thread holding the guard takes signals only while it sleeps
+    /// here, and any thread it starts, a library's included, gets the full
+    /// mask.
+    pub(crate) fn sleep_unblocked(&self, duration: Duration) {
+        let Some(old) = self.0 else {
+            std::thread::sleep(duration);
+            return;
+        };
+        if let Err(e) = old.thread_set_mask() {
+            error!("cannot restore the signal mask: {e}");
+        }
+        std::thread::sleep(duration);
+        if let Err(e) = block_all_signals() {
+            error!("cannot block signals again after sleeping: {e}");
+        }
+    }
+}
+
+impl Drop for SignalsBlocked {
+    fn drop(&mut self) {
+        if let Some(old) = self.0
+            && let Err(e) = old.thread_set_mask()
+        {
+            error!("cannot restore the signal mask: {e}");
+        }
+    }
 }
 
 /// Trait extension for Child to add wait_timeout.
@@ -592,6 +837,159 @@ mod tests {
         let result = shred_directory(&target, false);
         assert!(result.is_ok());
         assert!(!target.exists());
+    }
+
+    /// Run `shred_directory` on a thread and give up after one second, so a
+    /// walk that loops or blocks fails the test instead of hanging it.
+    fn shred_directory_within_one_second(
+        path: &Path,
+    ) -> Result<Result<(), Error>, std::sync::mpsc::RecvTimeoutError> {
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(shred_directory(&path, false));
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+    }
+
+    #[test]
+    fn test_shred_directory_does_not_follow_symlink_to_outside_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("secret.txt"), "secret").unwrap();
+        let link = target.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        shred_directory(&target, false).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(fs::symlink_metadata(&target).is_err());
+    }
+
+    #[test]
+    fn test_shred_directory_symlink_cycle_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cycle = dir.path().join("cycle");
+        fs::create_dir(&cycle).unwrap();
+        std::os::unix::fs::symlink(".", cycle.join("a")).unwrap();
+        std::os::unix::fs::symlink(".", cycle.join("b")).unwrap();
+        fs::set_permissions(&cycle, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&cycle, target.join("link")).unwrap();
+
+        let result = shred_directory_within_one_second(&target);
+
+        fs::set_permissions(&cycle, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        result
+            .expect("shred_directory did not return within one second")
+            .unwrap();
+        assert!(fs::symlink_metadata(&target).is_err());
+        assert!(fs::symlink_metadata(cycle.join("a")).is_ok());
+        assert!(fs::symlink_metadata(cycle.join("b")).is_ok());
+    }
+
+    #[test]
+    fn test_shred_directory_configured_path_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        fs::create_dir(real.join("sub")).unwrap();
+        fs::write(real.join("sub").join("secret2.txt"), "secret2").unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("link")).unwrap();
+
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_directory(&configured, false).unwrap();
+
+        assert!(fs::symlink_metadata(&real).is_err());
+        assert!(fs::symlink_metadata(&configured).is_ok());
+        assert!(!real.join("secret.txt").exists());
+        assert!(!real.join("sub").exists());
+        assert!(fs::symlink_metadata(real.join("link")).is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+    }
+
+    #[test]
+    fn test_shred_directory_removes_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        let fifo = target.join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        shred_directory_within_one_second(&target)
+            .expect("shred_directory did not return within one second")
+            .unwrap();
+
+        assert!(fs::symlink_metadata(&fifo).is_err());
+        assert!(fs::symlink_metadata(&target).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_shred_file_waits_for_lease_break() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased.txt");
+        fs::write(&path, "secret").unwrap();
+
+        // The kernel sends SIGIO to the lease holder when the lease is broken.
+        // SAFETY: SIG_IGN is a valid disposition for SIGIO.
+        unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+        let holder = File::open(&path).unwrap();
+        // SAFETY: `holder` stays open for the whole call.
+        if unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } != 0 {
+            eprintln!(
+                "skipping: lease refused here: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shred_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shred_file(&shred_path, false));
+        });
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            rx.try_recv().is_err(),
+            "shred_file returned while the lease was still held"
+        );
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) },
+            0
+        );
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("shred_file did not return after the lease was released")
+            .unwrap();
+        assert!(fs::symlink_metadata(&path).is_err());
     }
 
     #[test]
@@ -740,5 +1138,306 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
+    struct StopEscalation;
+
+    /// Every method fails, except the command, which "succeeds" without the
+    /// machine going down. Stops the loop after `rounds` rounds.
+    struct FailingPowerOff {
+        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
+        pauses: std::sync::atomic::AtomicUsize,
+        rounds: usize,
+    }
+
+    impl PowerOff for FailingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            self.calls.lock().unwrap().push(method);
+            match method {
+                PowerOffMethod::Command => Ok(()),
+                _ => Err("refused".to_string()),
+            }
+        }
+
+        fn pause(&self) {
+            if self.pauses.fetch_add(1, Ordering::SeqCst) + 1 == self.rounds {
+                std::panic::resume_unwind(Box::new(StopEscalation));
+            }
+        }
+    }
+
+    #[test]
+    fn test_power_off_tries_every_method_in_order_and_keeps_going() {
+        let fake = FailingPowerOff {
+            calls: std::sync::Mutex::new(Vec::new()),
+            pauses: std::sync::atomic::AtomicUsize::new(0),
+            rounds: 3,
+        };
+        let out: std::thread::Result<()> =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| power_off(&fake)));
+        // power_off returns `!`: the only way out is the fake's unwind.
+        assert!(out.unwrap_err().downcast::<StopEscalation>().is_ok());
+
+        let expected: Vec<_> = METHODS
+            .iter()
+            .copied()
+            .cycle()
+            .take(3 * METHODS.len())
+            .collect();
+        assert_eq!(*fake.calls.lock().unwrap(), expected);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            METHODS,
+            [
+                PowerOffMethod::RebootPowerOff,
+                PowerOffMethod::Command,
+                PowerOffMethod::Sysrq,
+                PowerOffMethod::RebootAutoboot,
+            ]
+        );
+    }
+
+    /// Environment variable naming the test a re-run of this binary is for.
+    const CHILD_TEST: &str = "PLUGKILL_KILL_TEST_CHILD";
+
+    /// Exit status of a child whose fake power-off was called.
+    const POWERED_OFF: i32 = 42;
+
+    /// Stands in for the real power-off in a child process: the "machine
+    /// goes down" by exiting with [`POWERED_OFF`].
+    struct ExitingPowerOff;
+
+    impl PowerOff for ExitingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            println!("fake power-off: {method:?}");
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// Directory a child works in, set by [`run_child`] when given one.
+    const CHILD_DIR: &str = "PLUGKILL_KILL_TEST_DIR";
+
+    /// Run `test` alone in a fresh copy of this test binary with
+    /// [`CHILD_TEST`] set, so a panic hook is only installed there.
+    fn run_child(test: &str, dir: Option<&Path>) -> std::process::Output {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test);
+        if let Some(dir) = dir {
+            cmd.env(CHILD_DIR, dir);
+        }
+        cmd.output().unwrap()
+    }
+
+    fn is_child(test: &str) -> bool {
+        std::env::var(CHILD_TEST).is_ok_and(|t| t == test)
+    }
+
+    /// Reports what the kill sequence had done by the time it reached
+    /// power-off, then "powers off" by exiting with [`POWERED_OFF`].
+    struct CheckingPowerOff;
+
+    impl PowerOff for CheckingPowerOff {
+        fn attempt(&self, _: PowerOffMethod) -> Result<(), String> {
+            use nix::sys::signal::Signal;
+            let mask = SigSet::thread_get_mask().unwrap();
+            println!(
+                "kill started: {}, SIGHUP blocked: {}, SIGTERM blocked: {}",
+                KILL_STARTED.load(Ordering::SeqCst),
+                mask.contains(Signal::SIGHUP),
+                mask.contains(Signal::SIGTERM),
+            );
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    #[test]
+    fn test_the_kill_sequence_sets_the_flag_and_blocks_signals() {
+        const NAME: &str = "kill::tests::test_the_kill_sequence_sets_the_flag_and_blocks_signals";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.do_sync = false;
+            // Nothing to destroy: the defaults name no files, folders or
+            // commands, and leave melt_self off.
+            assert!(config.destruction.files_to_remove.is_empty());
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &CheckingPowerOff,
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("kill started: true, SIGHUP blocked: true, SIGTERM blocked: true"),
+            "{stdout}"
+        );
+        let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
+        assert!(log.contains("KILL: test violation"), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sysrq_power_off_does_not_create_the_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = dir.path().join("sysrq-trigger");
+        assert!(sysrq_power_off(&trigger).is_err());
+        assert!(!trigger.exists(), "sysrq power-off created {trigger:?}");
+    }
+
+    fn fake_destruction_step() {
+        panic!("fake destruction step failed");
+    }
+
+    #[test]
+    fn test_a_panic_once_the_kill_started_powers_off() {
+        const NAME: &str = "kill::tests::test_a_panic_once_the_kill_started_powers_off";
+        if is_child(NAME) {
+            install_panic_hook(&ExitingPowerOff);
+            KILL_STARTED.store(true, Ordering::SeqCst);
+            fake_destruction_step();
+            unreachable!();
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn test_a_panic_outside_a_kill_aborts_without_powering_off() {
+        use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "kill::tests::test_a_panic_outside_a_kill_aborts_without_powering_off";
+        if is_child(NAME) {
+            install_panic_hook(&ExitingPowerOff);
+            fake_destruction_step();
+            unreachable!();
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "child: {out:?}");
+        assert!(!stdout.contains("fake power-off"), "{stdout}");
+    }
+
+    /// Fork a child that optionally blocks every signal, sends itself
+    /// SIGHUP, SIGQUIT and SIGUSR1 (or only SIGHUP when nothing is
+    /// blocked, to keep a core dump out of the control case), and exits 0 if
+    /// it is still alive. Returns the raw wait status.
+    fn signal_self_in_forked_child(block: bool) -> libc::c_int {
+        // SAFETY: the child makes only async-signal-safe calls (sigprocmask
+        // via pthread_sigmask, getpid, kill, _exit) and never returns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let signals: &[libc::c_int] = if block {
+                if block_all_signals().is_err() {
+                    // SAFETY: _exit is async-signal-safe and ends the child.
+                    unsafe { libc::_exit(2) };
+                }
+                &[libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1]
+            } else {
+                &[libc::SIGHUP]
+            };
+            for &sig in signals {
+                // SAFETY: getpid and kill are async-signal-safe.
+                unsafe { libc::kill(libc::getpid(), sig) };
+            }
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: pid is our own child and status a valid out pointer.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        status
+    }
+
+    #[test]
+    fn test_blocked_signals_do_not_terminate() {
+        let status = signal_self_in_forked_child(true);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child did not survive: status {status:#x}"
+        );
+
+        // Control: the same SIGHUP without the mask ends the child.
+        let status = signal_self_in_forked_child(false);
+        assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGHUP);
+    }
+
+    #[test]
+    fn test_threads_spawned_under_signals_blocked_keep_every_signal_blocked() {
+        use nix::sys::signal::Signal;
+        let before = SigSet::thread_get_mask().unwrap();
+        let helper_mask = {
+            let _blocked = SignalsBlocked::new();
+            std::thread::spawn(|| SigSet::thread_get_mask().unwrap())
+                .join()
+                .unwrap()
+        };
+        for sig in [
+            Signal::SIGHUP,
+            Signal::SIGINT,
+            Signal::SIGQUIT,
+            Signal::SIGTERM,
+            Signal::SIGUSR1,
+            Signal::SIGUSR2,
+        ] {
+            assert!(helper_mask.contains(sig), "{sig} not blocked in helper");
+        }
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+    }
+
+    /// Whether the thread `tid` of this process blocks `sig`, from its
+    /// `SigBlk` line in /proc.
+    #[cfg(target_os = "linux")]
+    fn thread_blocks(tid: nix::unistd::Pid, sig: libc::c_int) -> bool {
+        let status = fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+        let mask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigBlk:"))
+            .unwrap()
+            .trim();
+        u64::from_str_radix(mask, 16).unwrap() & (1 << (sig - 1)) != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sleep_unblocked_opens_the_mask_only_while_sleeping() {
+        use nix::sys::signal::Signal;
+        let before = SigSet::thread_get_mask().unwrap();
+        assert!(!before.contains(Signal::SIGTERM) && !before.contains(Signal::SIGHUP));
+        let tid = nix::unistd::gettid();
+
+        let signals = SignalsBlocked::new();
+        let observer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            [libc::SIGHUP, libc::SIGTERM].map(|sig| thread_blocks(tid, sig))
+        });
+        signals.sleep_unblocked(Duration::from_millis(500));
+        assert_eq!(observer.join().unwrap(), [false, false], "blocked in sleep");
+
+        let after = SigSet::thread_get_mask().unwrap();
+        assert!(after.contains(Signal::SIGHUP) && after.contains(Signal::SIGTERM));
+        drop(signals);
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
     }
 }

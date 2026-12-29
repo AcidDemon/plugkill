@@ -411,6 +411,10 @@ Type=simple
 ExecStart=/usr/local/bin/plugkill --config /etc/plugkill/config.toml --socket-group plugkill
 Restart=on-failure
 RestartSec=5
+WatchdogSec=30
+NotifyAccess=main
+WatchdogSignal=SIGKILL
+LimitCORE=0
 RuntimeDirectory=plugkill
 RuntimeDirectoryMode=0755
 Environment=RUST_LOG=info
@@ -474,7 +478,9 @@ Lid state comes from devd's event socket at `/var/run/devd.pipe`, and devd runs 
 
 At startup plugkill takes a baseline snapshot of every device on every active bus. Every 250 ms by default it polls again and compares against that baseline plus your whitelists. An unauthorized change fires the kill sequence: mask signals, shred the configured files, run the configured commands, sync, wipe swap, delete itself, power off. In learning mode the violation is logged and counted instead. Learn mode covers locally detected violations only: the daemon logs a signature-verified `kill` from a relay peer and then refuses it, and the relay answers a refusal by powering the machine off itself, so learn mode is not a safe audit mode for a node inside a relay mesh.
 
-Once a bus has a baseline, plugkill treats USB, Thunderbolt or SD card enumeration failure as tampering; PCI enumeration failure only logs a warning. A baseline that fails to capture is a separate case: a USB failure at startup exits, while a USB failure on reload or re-arm, and a Thunderbolt, SD card or PCI failure on a bus that is present, log a warning and leave that bus unmonitored until the next re-baseline (`--arm`, disarm timeout expiry, or `--reload`) -- `--status` keeps reporting the bus as watched, because that field reads the config flag. Buses whose hardware is absent (no Thunderbolt controller, no MMC bus) are skipped with an info line naming the bus, not a warning: missing hardware is not a failure.
+Once a bus has a baseline, plugkill treats USB, Thunderbolt or SD card enumeration failure as tampering; PCI enumeration failure only logs a warning. A Thunderbolt or MMC bus directory that disappears is not an enumeration failure: it reads as a bus with no devices, so it is a violation if the baseline had devices and nothing if the baseline was empty. A baseline that fails to capture is a separate case: a USB failure at startup exits, while a USB failure on reload or re-arm, and a Thunderbolt, SD card or PCI failure, leave that bus unmonitored and retry it on every poll until it captures, with a warning at most once a minute meanwhile. A Thunderbolt or MMC bus directory that does not exist at baseline time (no controller yet, or its module loads later) is an empty baseline, with one warning: that bus is still checked every poll, so a controller or device that appears later is a violation. If your Thunderbolt controller only shows up when a device is plugged in, the first plug is a violation until its host router is on `[thunderbolt_whitelist]`. To get the host router's `unique_id`, plug a device in while plugkill is disarmed, then run `plugkill --list-devices`. Otherwise turn `watch_thunderbolt` off.
+
+`--status` prints the buses that are switched on but not enforced, and `--status --json` reports each bus under `bus_states` as `watching`, `monitor_only` (switched on with policy `monitor`: changes are logged, never killed for), `no_baseline` (waiting for a baseline that failed to capture) or `off`. The `*_watching` fields only read the config flag. Power, network, lid, PCI and display default to policy `monitor`, and the daemon warns at startup and on reload for every bus switched on that way.
 
 Power monitoring tracks AC and battery transitions, with a grace period and optional session lock detection through logind. Network monitoring watches operstate on physical NICs for link-down. Lid monitoring takes a sleep inhibitor so it has a window to act before the machine suspends.
 
