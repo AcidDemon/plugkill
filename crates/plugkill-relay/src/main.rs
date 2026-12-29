@@ -24,9 +24,10 @@ const BANNER: &str = concat!(
     ": kill signal relay mesh for plugkill"
 );
 
-/// How long `--trigger` waits for peer hostnames before it sends. A lookup
-/// thread that failed retries after `resolve::FIRST_RETRY`, which is 1 second,
-/// so a longer wait gains nothing and a shorter one misses that retry.
+/// How long `--trigger` waits for peer hostnames before it sends. This
+/// covers the first lookup of each hostname. A lookup that failed tries
+/// again only after `resolve::FIRST_RETRY` (1 second), so the answer of that
+/// second lookup comes after the wait.
 const TRIGGER_HOSTNAME_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug)]
