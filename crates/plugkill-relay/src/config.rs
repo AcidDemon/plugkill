@@ -53,6 +53,8 @@ pub struct RetryConfig {
     pub ack_timeout_ms: u64,
     #[serde(default = "default_max_retries")]
     pub max_retries: u32,
+    #[serde(default = "default_retry_deadline_secs")]
+    pub retry_deadline_secs: u64,
 }
 
 impl Default for RetryConfig {
@@ -60,6 +62,7 @@ impl Default for RetryConfig {
         Self {
             ack_timeout_ms: default_ack_timeout_ms(),
             max_retries: default_max_retries(),
+            retry_deadline_secs: default_retry_deadline_secs(),
         }
     }
 }
@@ -69,6 +72,9 @@ fn default_ack_timeout_ms() -> u64 {
 }
 fn default_max_retries() -> u32 {
     3
+}
+fn default_retry_deadline_secs() -> u64 {
+    30
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -104,6 +110,8 @@ pub fn load(path: &Path) -> Result<Config, String> {
     Ok(config)
 }
 
+const MAX_RETRY_DEADLINE_SECS: u64 = 3600;
+
 fn validate(config: &Config) -> Result<(), String> {
     if config.general.private_key_file.is_none() {
         return Err("general.private_key_file is required".into());
@@ -129,6 +137,11 @@ fn validate(config: &Config) -> Result<(), String> {
     }
     if config.retry.max_retries > 10 {
         return Err("max_retries must be <= 10".into());
+    }
+    if config.retry.retry_deadline_secs > MAX_RETRY_DEADLINE_SECS {
+        return Err(format!(
+            "retry_deadline_secs must be <= {MAX_RETRY_DEADLINE_SECS}"
+        ));
     }
 
     let mut names = std::collections::HashSet::new();
@@ -190,6 +203,10 @@ ack_timeout_ms = 50
 
 # Maximum retry attempts per peer
 max_retries = 3
+
+# After those retries, keep resending (50 ms doubling to 1 s) until the
+# peer ACKs or this many seconds have passed since the first send. Max 3600.
+retry_deadline_secs = 30
 
 # [[peers]]
 # name = "ted"
@@ -331,7 +348,30 @@ pubkey = "{pk}"
         let config = load(f.path()).unwrap();
         assert_eq!(config.retry.ack_timeout_ms, 50);
         assert_eq!(config.retry.max_retries, 3);
+        assert_eq!(config.retry.retry_deadline_secs, 30);
         assert_eq!(config.general.poll_interval_ms, 250);
+    }
+
+    #[test]
+    fn test_retry_deadline_over_an_hour_rejects() {
+        let f = write_config(
+            r#"
+[general]
+private_key_file = "/etc/key"
+
+[retry]
+retry_deadline_secs = 3601
+"#,
+        );
+        let err = load(f.path()).unwrap_err();
+        assert!(err.contains("retry_deadline_secs must be <= 3600"), "{err}");
+    }
+
+    #[test]
+    fn test_default_config_template_loads_with_the_defaults() {
+        let f = write_config(default_config_toml());
+        let config = load(f.path()).unwrap();
+        assert_eq!(config.retry.retry_deadline_secs, 30);
     }
 
     #[test]

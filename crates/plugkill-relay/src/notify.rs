@@ -31,7 +31,7 @@ impl LastRelayed {
         *self.0.lock().unwrap() = Some(Instant::now());
     }
 
-    fn covers_now(&self) -> bool {
+    pub(crate) fn covers_now(&self) -> bool {
         self.0
             .lock()
             .unwrap()
@@ -210,6 +210,7 @@ mod tests {
             retry: RetryConfig {
                 ack_timeout_ms: 20,
                 max_retries: 1,
+                retry_deadline_secs: 0,
             },
             peers: vec![PeerConfig {
                 name: "peer".to_string(),
