@@ -107,7 +107,7 @@ fn relay() -> assert_cmd::Command {
 fn trigger_with_no_peer_to_send_to_exits_non_zero() {
     let (_dir, config) = relay_config("listen_only = true\n");
     let out = relay()
-        .args(["--trigger", "test", "--config"])
+        .args(["--trigger", "test", "--peers-only", "--config"])
         .arg(&config)
         .assert()
         .failure();
@@ -120,7 +120,7 @@ fn trigger_with_no_peer_to_send_to_exits_non_zero() {
 fn trigger_with_a_peerless_config_is_refused() {
     let (_dir, config) = relay_config("");
     let out = relay()
-        .args(["--trigger", "test", "--config"])
+        .args(["--trigger", "test", "--peers-only", "--config"])
         .arg(&config)
         .assert()
         .failure();
@@ -137,7 +137,7 @@ fn dry_run_trigger_sends_nothing() {
     let mut buf = [0u8; 2048];
 
     relay()
-        .args(["--trigger", "test", "--dry-run", "--config"])
+        .args(["--trigger", "test", "--peers-only", "--dry-run", "--config"])
         .arg(&config)
         .assert()
         .success();
@@ -146,11 +146,19 @@ fn dry_run_trigger_sends_nothing() {
     // The same command without --dry-run reaches the peer, and exits
     // non-zero because the peer never ACKs.
     relay()
-        .args(["--trigger", "test", "--config"])
+        .args(["--trigger", "test", "--peers-only", "--config"])
         .arg(&config)
         .assert()
         .failure();
     assert!(peer.recv(&mut buf).is_ok(), "the KILL did not arrive");
+}
+
+#[test]
+fn peers_only_without_trigger_is_a_usage_error() {
+    let out = relay().arg("--peers-only").assert().failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("--peers-only"), "{stderr}");
+    assert!(stderr.contains("--trigger"), "{stderr}");
 }
 
 /// A serving relay's settings: `port`, and its sockets in `sockets`.

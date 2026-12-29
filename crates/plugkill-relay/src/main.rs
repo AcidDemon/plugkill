@@ -39,9 +39,13 @@ struct Cli {
     #[arg(long, value_name = "PATH")]
     show_pubkey: Option<PathBuf>,
 
-    /// Send a KILL signal to all configured peers and exit
+    /// Send a KILL signal to all configured peers and start the kill on this machine, then exit
     #[arg(long, value_name = "REASON")]
     trigger: Option<String>,
+
+    /// With --trigger, send the KILL to peers only and leave this machine alone
+    #[arg(long, requires = "trigger")]
+    peers_only: bool,
 
     /// Dry-run mode: log actions without triggering kills
     #[arg(long)]
@@ -109,33 +113,18 @@ fn main() {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
     let our_pubkey = signing_key.verifying_key().to_bytes();
 
-    // Handle --trigger (send-only, no daemon)
+    // Handle --trigger (no daemon)
     if let Some(reason) = &cli.trigger {
-        if cli.dry_run {
-            info!("[DRY RUN] would send KILL to all peers: reason={reason}");
-            return;
-        }
-        resolve::start(&cfg.peers);
-        info!("sending KILL to all peers: reason={}", reason);
-        let result = sender::fan_out(&cfg, &private_key, &our_pubkey, reason, None);
-        for name in &result.acked {
-            info!("  {}: ACKed", name);
-        }
-        for name in &result.timed_out {
-            error!("  {}: timed out", name);
-        }
-        if result.acked.is_empty() && result.timed_out.is_empty() {
-            error!("no peer has an address, the KILL went to no one");
-            std::process::exit(1);
-        }
-        if result.timed_out.is_empty() {
-            info!("all peers acknowledged");
-        } else {
-            error!(
-                "{}/{} peers timed out",
-                result.timed_out.len(),
-                result.acked.len() + result.timed_out.len()
-            );
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            reason,
+            cli.dry_run,
+            cli.peers_only,
+            &trigger::force_poweroff,
+        );
+        if !ok {
             std::process::exit(1);
         }
         return;
@@ -255,6 +244,58 @@ fn main() {
     }
 }
 
+/// Send the KILL to the peers and, unless `peers_only` is set, start the kill
+/// on this machine too. Returns whether the command succeeded.
+fn run_trigger(
+    cfg: &config::Config,
+    private_key: &[u8; 32],
+    our_pubkey: &[u8; 32],
+    reason: &str,
+    dry_run: bool,
+    peers_only: bool,
+    power_off: &dyn Fn(),
+) -> bool {
+    if dry_run {
+        if peers_only {
+            info!("[DRY RUN] would send KILL to all peers only: reason={reason}");
+        } else {
+            info!(
+                "[DRY RUN] would send KILL to all peers and start the local kill: reason={reason}"
+            );
+        }
+        return true;
+    }
+
+    resolve::start(&cfg.peers);
+    info!("sending KILL to all peers: reason={reason}");
+    let fan = sender::FanOut::start(cfg, private_key, our_pubkey, reason, None);
+    if !peers_only {
+        trigger::trigger_local_kill(&cfg.general.plugkill_socket, reason, power_off);
+    }
+    let result = fan.finish();
+    for name in &result.acked {
+        info!("  {}: ACKed", name);
+    }
+    for name in &result.timed_out {
+        error!("  {}: timed out", name);
+    }
+    if result.acked.is_empty() && result.timed_out.is_empty() {
+        error!("no peer has an address, the KILL went to no one");
+        return false;
+    }
+    if result.timed_out.is_empty() {
+        info!("all peers acknowledged");
+        true
+    } else {
+        error!(
+            "{}/{} peers timed out",
+            result.timed_out.len(),
+            result.acked.len() + result.timed_out.len()
+        );
+        false
+    }
+}
+
 /// Log `why`, remove the notify socket this relay bound, and exit non-zero.
 fn exit_removing(notify_path: &Path, why: &str) -> ! {
     error!("{why}");
@@ -292,6 +333,267 @@ fn start_notify(
 mod tests {
     use super::*;
     use plugkill_core::relay_notify::{Answer, NOTIFY_BUDGET, notify_kill};
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    fn trigger_config(
+        peer: Option<std::net::SocketAddr>,
+        plugkill_socket: PathBuf,
+        listen_only: bool,
+    ) -> (config::Config, [u8; 32], [u8; 32]) {
+        let private_key = [7u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
+        let our_pubkey = signing_key.verifying_key().to_bytes();
+        let peers = peer
+            .map(|addr| config::PeerConfig {
+                name: "p".to_string(),
+                pubkey: BASE64_STANDARD.encode([9u8; 32]),
+                addresses: vec![addr.to_string()],
+            })
+            .into_iter()
+            .collect();
+        let cfg = config::Config {
+            general: config::GeneralConfig {
+                listen_only,
+                plugkill_socket,
+                ..Default::default()
+            },
+            retry: config::RetryConfig {
+                ack_timeout_ms: 10,
+                max_retries: 0,
+                retry_deadline_secs: 0,
+            },
+            peers,
+        };
+        (cfg, private_key, our_pubkey)
+    }
+
+    struct FakePlugkill {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        connections: Arc<AtomicUsize>,
+        kills: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl FakePlugkill {
+        fn start() -> FakePlugkill {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("plugkill.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let accepted = connections.clone();
+            let kills = Arc::new(Mutex::new(Vec::new()));
+            let seen_kills = kills.clone();
+            let handle = thread::spawn(move || {
+                while !stopped.load(Ordering::Relaxed) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                    stream.set_nonblocking(false).unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let answer = match serde_json::from_str::<serde_json::Value>(&line).ok() {
+                        Some(req) if req["command"] == "kill" => {
+                            seen_kills
+                                .lock()
+                                .unwrap()
+                                .push(req["reason"].as_str().unwrap_or_default().to_string());
+                            serde_json::json!({"ok": true, "data": {}})
+                        }
+                        Some(req) if req["command"] == "status" => serde_json::json!({
+                            "ok": true,
+                            "data": {"kill_started": true, "dry_run": false},
+                        }),
+                        _ => serde_json::json!({"ok": false, "error": "unknown"}),
+                    };
+                    let _ = writeln!(&stream, "{answer}");
+                }
+            });
+            FakePlugkill {
+                _dir: dir,
+                path,
+                connections,
+                kills,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn connections(&self) -> usize {
+            self.connections.load(Ordering::SeqCst)
+        }
+
+        fn kills(&self) -> Vec<String> {
+            self.kills.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakePlugkill {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn trigger_without_peers_only_powers_off_when_plugkill_is_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let (cfg, private_key, our_pubkey) = trigger_config(
+            Some(peer.local_addr().unwrap()),
+            dir.path().join("missing.sock"),
+            false,
+        );
+        let calls = AtomicUsize::new(0);
+        let peer_had_kill = AtomicBool::new(false);
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            false,
+            false,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = peer
+                    .recv(&mut buf)
+                    .expect("the peer did not have the KILL when the power-off ran");
+                let (packet, _, _) = protocol::deserialize(&buf[..n]).unwrap();
+                assert_eq!(packet.packet_type, protocol::PacketType::Kill);
+                assert_eq!(packet.reason, "test");
+                peer_had_kill.store(true, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(peer_had_kill.load(Ordering::SeqCst));
+        assert!(!ok);
+    }
+
+    #[test]
+    fn trigger_sends_the_reason_to_plugkill_and_does_not_power_off() {
+        let daemon = FakePlugkill::start();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (cfg, private_key, our_pubkey) =
+            trigger_config(Some(peer.local_addr().unwrap()), daemon.path.clone(), false);
+        let calls = AtomicUsize::new(0);
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "inv-350",
+            false,
+            false,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.kills(), vec!["inv-350".to_string()]);
+        assert!(!ok);
+    }
+
+    #[test]
+    fn peers_only_sends_the_kill_and_never_asks_plugkill() {
+        let daemon = FakePlugkill::start();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let (cfg, private_key, our_pubkey) =
+            trigger_config(Some(peer.local_addr().unwrap()), daemon.path.clone(), false);
+        let calls = AtomicUsize::new(0);
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            false,
+            true,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert!(!ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.connections(), 0);
+        assert!(daemon.kills().is_empty());
+        let mut buf = [0u8; 2048];
+        let n = peer.recv(&mut buf).expect("the peer got no KILL");
+        let (packet, _, _) = protocol::deserialize(&buf[..n]).unwrap();
+        assert_eq!(packet.packet_type, protocol::PacketType::Kill);
+        assert_eq!(packet.reason, "test");
+    }
+
+    #[test]
+    fn trigger_without_a_peer_runs_the_local_kill_and_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, private_key, our_pubkey) =
+            trigger_config(None, dir.path().join("missing.sock"), true);
+        let calls = AtomicUsize::new(0);
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            false,
+            false,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!ok);
+    }
+
+    #[test]
+    fn dry_run_without_peers_only_sends_nothing_and_never_asks_plugkill() {
+        let daemon = FakePlugkill::start();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let (cfg, private_key, our_pubkey) =
+            trigger_config(Some(peer.local_addr().unwrap()), daemon.path.clone(), false);
+        let calls = AtomicUsize::new(0);
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            true,
+            false,
+            &|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        assert!(ok);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(daemon.connections(), 0);
+        assert!(daemon.kills().is_empty());
+        let mut buf = [0u8; 2048];
+        assert!(peer.recv(&mut buf).is_err(), "a dry run sent a datagram");
+    }
 
     #[test]
     fn notify_thread_answers_a_notice() {
