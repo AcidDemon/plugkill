@@ -8,6 +8,8 @@ use std::fmt;
 #[cfg(any(target_os = "linux", test))]
 use std::fs;
 #[cfg(any(target_os = "linux", test))]
+use std::io::ErrorKind;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 /// A unique identifier for a Thunderbolt device (by unique_id UUID).
@@ -161,17 +163,26 @@ pub fn enumerate_thunderbolt_devices() -> Result<ThunderboltSnapshot, Error> {
 }
 
 /// Enumerate Thunderbolt devices from a custom sysfs root (for testing).
+///
+/// A missing directory is a bus with no devices: no controller, or the module
+/// is not loaded yet. Any other read error is an error.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn enumerate_thunderbolt_devices_from(
-    sysfs_root: &Path,
-) -> Result<ThunderboltSnapshot, Error> {
-    let entries = fs::read_dir(sysfs_root).map_err(|e| {
-        Error::Thunderbolt(format!(
-            "cannot read Thunderbolt sysfs directory {}: {}",
-            sysfs_root.display(),
-            e
-        ))
-    })?;
+pub fn enumerate_thunderbolt_devices_from(sysfs_root: &Path) -> Result<ThunderboltSnapshot, Error> {
+    let entries = match fs::read_dir(sysfs_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(ThunderboltSnapshot {
+                devices: HashSet::new(),
+            });
+        }
+        Err(e) => {
+            return Err(Error::Thunderbolt(format!(
+                "cannot read Thunderbolt sysfs directory {}: {}",
+                sysfs_root.display(),
+                e
+            )));
+        }
+    };
 
     let mut devices: HashSet<ThunderboltDeviceId> = HashSet::new();
 
@@ -255,13 +266,17 @@ mod freebsd {
 pub(crate) fn enumerate_thunderbolt_devices_detailed_from(
     sysfs_root: &Path,
 ) -> Result<Vec<ThunderboltDeviceInfo>, Error> {
-    let entries = fs::read_dir(sysfs_root).map_err(|e| {
-        Error::Thunderbolt(format!(
-            "cannot read Thunderbolt sysfs directory {}: {}",
-            sysfs_root.display(),
-            e
-        ))
-    })?;
+    let entries = match fs::read_dir(sysfs_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(Error::Thunderbolt(format!(
+                "cannot read Thunderbolt sysfs directory {}: {}",
+                sysfs_root.display(),
+                e
+            )));
+        }
+    };
 
     let mut devices = Vec::new();
 
@@ -526,7 +541,22 @@ mod tests {
 
     #[test]
     fn test_enumerate_nonexistent_dir() {
-        let result = enumerate_thunderbolt_devices_from(Path::new("/nonexistent/sysfs/path"));
-        assert!(result.is_err());
+        let missing = Path::new("/nonexistent/sysfs/path");
+        let result = enumerate_thunderbolt_devices_from(missing).expect("a missing bus is empty");
+        assert!(result.is_empty());
+        let detailed = enumerate_thunderbolt_devices_detailed_from(missing).unwrap();
+        assert!(detailed.is_empty());
+    }
+
+    /// Only a missing directory reads as empty. A path that is there but
+    /// cannot be listed is still an error, or a bus that is present and
+    /// unreadable would pass as a bus with nothing on it.
+    #[test]
+    fn test_enumerate_unreadable_dir_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("devices");
+        fs::write(&not_a_dir, "").unwrap();
+        assert!(enumerate_thunderbolt_devices_from(&not_a_dir).is_err());
+        assert!(enumerate_thunderbolt_devices_detailed_from(&not_a_dir).is_err());
     }
 }

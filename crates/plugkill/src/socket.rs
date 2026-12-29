@@ -4,8 +4,10 @@ use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
     ACTION_ALLOW, ACTION_DISARM, ACTION_LEARN, ACTION_RELOAD, Authority, Authorization, Caller,
 };
-use plugkill_core::config::{Config, LidPolicy, NetworkPolicy, PowerPolicy};
-use plugkill_core::ipc::{AUTH_REQUIRED_ERROR, Request, Response, format_duration};
+use plugkill_core::config::{
+    Config, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
+};
+use plugkill_core::ipc::{self, AUTH_REQUIRED_ERROR, BusState, Request, Response, format_duration};
 use plugkill_core::lid::{self, LidState};
 use plugkill_core::network::{self, LinkState};
 use plugkill_core::power::{self, PowerState};
@@ -463,6 +465,80 @@ fn links_down(
     })
 }
 
+/// For each bus in `ipc::BUSES` order: whether the config switches it on, and
+/// whether its policy is `monitor`. USB, Thunderbolt and SD card have no
+/// policy: a change there is always a violation.
+fn bus_flags(cfg: &Config) -> [(bool, bool); ipc::BUSES.len()] {
+    let g = &cfg.general;
+    [
+        (g.watch_usb, false),
+        (g.watch_thunderbolt, false),
+        (g.watch_sdcard, false),
+        (g.watch_power, cfg.power.policy == PowerPolicy::Monitor),
+        (
+            g.watch_network,
+            cfg.network.policy == NetworkPolicy::Monitor,
+        ),
+        (g.watch_lid, cfg.lid.policy == LidPolicy::Monitor),
+        (g.watch_pci, cfg.pci.policy == PciPolicy::Monitor),
+        (
+            g.watch_display,
+            cfg.display.policy == DisplayPolicy::Monitor,
+        ),
+    ]
+}
+
+/// What each bus in `ipc::BUSES` order is doing. A bus with no baseline is
+/// compared against nothing, whatever its policy, so that wins over
+/// `monitor_only`.
+pub(crate) fn bus_states(cfg: &Config, bl: &Baselines) -> [BusState; ipc::BUSES.len()] {
+    let baselined = [
+        bl.usb.is_some(),
+        bl.thunderbolt.is_some(),
+        bl.sdcard.is_some(),
+        bl.power.is_some(),
+        bl.network.is_some(),
+        bl.lid.is_some(),
+        bl.pci.is_some(),
+        bl.display.is_some(),
+    ];
+    let mut states = [BusState::Off; ipc::BUSES.len()];
+    for (i, (on, monitor)) in bus_flags(cfg).into_iter().enumerate() {
+        states[i] = match (on, baselined[i], monitor) {
+            (false, _, _) => BusState::Off,
+            (true, false, _) => BusState::NoBaseline,
+            (true, true, true) => BusState::MonitorOnly,
+            (true, true, false) => BusState::Watching,
+        };
+    }
+    states
+}
+
+/// `bus_states` as the `status` response carries it.
+pub(crate) fn bus_states_json(cfg: &Config, bl: &Baselines) -> serde_json::Value {
+    ipc::BUSES
+        .iter()
+        .zip(bus_states(cfg, bl))
+        .map(|((key, _), state)| {
+            (
+                ipc::bus_state_key(key).to_string(),
+                serde_json::Value::from(state.as_str()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The buses the config switches on with policy `monitor`, by label.
+pub(crate) fn monitor_only_buses(cfg: &Config) -> Vec<&'static str> {
+    ipc::BUSES
+        .iter()
+        .zip(bus_flags(cfg))
+        .filter(|&(_, (on, monitor))| on && monitor)
+        .map(|((_, label), _)| *label)
+        .collect()
+}
+
 fn handle_status(
     state: &Arc<Mutex<DaemonState>>,
     config: &Arc<RwLock<Config>>,
@@ -538,6 +614,7 @@ fn handle_status(
         "lid_watching": cfg.general.watch_lid,
         "pci_watching": cfg.general.watch_pci,
         "display_watching": cfg.general.watch_display,
+        "bus_states": bus_states_json(&cfg, &bl),
         "violations_logged": st.violations_logged,
         "last_poll_ms_ago": last_poll_ms_ago,
         "dry_run": cfg.general.dry_run,
@@ -1395,6 +1472,63 @@ mod tests {
                 "status response is missing a boolean {key} for {label}: {data}"
             );
         }
+    }
+
+    /// `bus_states` names all eight buses over the socket. The default
+    /// config switches USB, Thunderbolt and SD card on, and the test listener
+    /// has no baselines, so those three have none.
+    #[test]
+    fn test_status_reports_a_state_for_every_bus() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+        let states = &resp["data"]["bus_states"];
+        let expected = serde_json::json!({
+            "usb": "no_baseline", "thunderbolt": "no_baseline", "sdcard": "no_baseline",
+            "power": "off", "network": "off", "lid": "off", "pci": "off", "display": "off",
+        });
+        assert_eq!(states, &expected);
+    }
+
+    /// One bus in each state. `*_watching` follows the config flag alone, so
+    /// it reads true for every bus that is on, whether or not anything is
+    /// compared; `bus_states` tells them apart.
+    #[test]
+    fn test_bus_states_tell_watching_from_monitor_only_and_off() {
+        let mut cfg = nothing_watched();
+        cfg.general.watch_usb = true;
+        cfg.general.watch_sdcard = true;
+        cfg.general.watch_power = true;
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.general.watch_pci = true;
+        cfg.general.watch_display = true;
+        cfg.display.policy = DisplayPolicy::Kill;
+        let mut bl = empty_baselines();
+        bl.usb = Some(usb::DeviceSnapshot::from_map(Default::default()));
+        bl.power = Some(PowerState::Ac);
+        let no_nics = tempfile::tempdir().unwrap();
+        bl.network = Some(network::enumerate_interfaces_from(no_nics.path(), &[]));
+        bl.lid = Some(LidState::Open);
+        bl.pci = Some(pci::PciSnapshot::from_set(Default::default()));
+
+        let states = bus_states_json(&cfg, &bl);
+
+        assert_eq!(
+            states,
+            serde_json::json!({
+                "usb": "watching",
+                "thunderbolt": "off",
+                "sdcard": "no_baseline",
+                "power": "monitor_only",
+                "network": "watching",
+                "lid": "watching",
+                "pci": "monitor_only",
+                "display": "no_baseline",
+            })
+        );
+        assert_eq!(monitor_only_buses(&cfg), ["Power supply", "PCI"]);
     }
 
     /// The eight bus keys a `devices` response carries. The order here is the
