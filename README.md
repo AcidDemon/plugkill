@@ -427,6 +427,7 @@ ProtectSystem=strict
 ReadWritePaths=/var/log/plugkill /run/plugkill
 # One line per entry in files_to_remove, folders_to_remove and swap_device.
 # Keep the "-": without it the unit does not start once one of them is gone.
+# No paths under /tmp or /var/tmp: PrivateTmp gives the daemon its own empty copy.
 #ReadWritePaths=-/home/user/secrets.tar.gpg
 PrivateTmp=true
 NoNewPrivileges=true
