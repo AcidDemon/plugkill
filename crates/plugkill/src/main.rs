@@ -373,6 +373,8 @@ fn main() {
         std::process::exit(1);
     }
 
+    kill::install_panic_hook(&kill::SystemPowerOff);
+
     let mut cfg = match config::load(&cli.config) {
         Ok(c) => c,
         Err(e) => {
@@ -453,16 +455,18 @@ fn main() {
         }
     );
 
-    // Set up signal handling for clean exit
-    let running = Arc::new(AtomicBool::new(true));
-
-    for &sig in &[signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        let r = running.clone();
-        if let Err(e) = signal_hook::flag::register_conditional_default(sig, r) {
-            error!("failed to register signal handler for {sig}: {e}");
+    let stopping = match register_stop_signals() {
+        Ok(stopping) => stopping,
+        Err(e) => {
+            error!("failed to register signal handlers: {e}");
             std::process::exit(1);
         }
-    }
+    };
+
+    // Every thread started from here to the patrol loop (the socket listener,
+    // the FreeBSD devd listeners) keeps every signal blocked. A signal sent
+    // during startup stays pending until the mask is restored below.
+    let startup_signals = kill::SignalsBlocked::new();
 
     let initial_mode = if cli.learn_mode {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
@@ -671,8 +675,10 @@ fn main() {
         initial_mode,
     );
 
+    drop(startup_signals);
+
     // Main polling loop
-    while running.load(Ordering::Relaxed) {
+    while !stopping.load(Ordering::Relaxed) {
         // One lock acquisition for everything this iteration reads off the
         // shared state: the disarm-expiry re-arm, the re-baseline flag, the
         // armed flag, and any kill a relay peer queued. handle_arm sets armed,
@@ -774,6 +780,8 @@ fn main() {
                         // accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
                         let mut bl = baselines.write().unwrap();
+                        // A newly enabled bus can start a listener thread.
+                        let _blocked = kill::SignalsBlocked::new();
                         capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
                     }
                     Err(e) => {
@@ -826,16 +834,7 @@ fn main() {
             let description = violation.description.clone();
             daemon_state.lock().unwrap().record_violation(violation);
             if handle_violation(&daemon_state, &description, &config_arc.read().unwrap()) {
-                if let Err(e) = kill::execute_kill_sequence(
-                    &config_arc.read().unwrap(),
-                    &cli.config,
-                    &description,
-                ) {
-                    error!("kill sequence error: {e}");
-                    if !config_arc.read().unwrap().general.dry_run {
-                        std::process::exit(1);
-                    }
-                }
+                kill::execute_kill_sequence(&config_arc.read().unwrap(), &cli.config, &description);
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
                 }
@@ -855,8 +854,32 @@ fn main() {
         thread::sleep(sleep_duration);
     }
 
-    info!("received exit signal, shutting down gracefully");
-    socket::cleanup_socket(&cli.socket);
+    stop_patrol(&cli.socket, &daemon_state);
+}
+
+/// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
+/// the patrol loop; a second takes the default action, for a shutdown that
+/// hangs.
+fn register_stop_signals() -> std::io::Result<Arc<AtomicBool>> {
+    let stopping = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        // Registered before the flag, so the first signal finds it unset.
+        signal_hook::flag::register_conditional_default(sig, Arc::clone(&stopping))?;
+        signal_hook::flag::register(sig, Arc::clone(&stopping))?;
+    }
+    Ok(stopping)
+}
+
+/// What the daemon does once the patrol loop has ended on a signal.
+fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
+    if state.lock().unwrap().armed {
+        warn!(
+            "received exit signal, stopping while armed: nothing is monitored until plugkill runs again"
+        );
+    } else {
+        info!("received exit signal, shutting down gracefully");
+    }
+    socket::cleanup_socket(socket_path);
 }
 
 /// How far ahead of an allowance expiry the daemon warns. Spec C2.
@@ -2973,5 +2996,135 @@ mod tests {
             Some(sentinel_display_baseline()),
             "monitor mode must rearm the baseline to the fresh capture"
         );
+    }
+
+    // --- stopping on a signal ----------------------------------------------
+
+    /// Environment variables a re-run of this binary gets: the test it is
+    /// for, and the directory it works in.
+    const CHILD_TEST: &str = "PLUGKILL_MAIN_TEST_CHILD";
+    const CHILD_DIR: &str = "PLUGKILL_MAIN_TEST_DIR";
+
+    /// Run `test` alone in a fresh copy of this test binary, so the signal
+    /// handlers it registers live and die with that process.
+    fn spawn_child(test: &str, dir: &std::path::Path) -> ChildProcess {
+        ChildProcess(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_TEST, test)
+                .env(CHILD_DIR, dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// Killed when dropped, so a failing test does not leave a child behind
+    /// holding the test harness's output pipe open.
+    struct ChildProcess(std::process::Child);
+
+    impl ChildProcess {
+        fn send(&self, sig: nix::sys::signal::Signal) {
+            let pid = nix::unistd::Pid::from_raw(self.0.id() as i32);
+            nix::sys::signal::kill(pid, sig).unwrap();
+        }
+
+        fn wait(&mut self) -> std::process::ExitStatus {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "child did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for ChildProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn child_dir(test: &str) -> Option<PathBuf> {
+        (std::env::var(CHILD_TEST).ok()? == test)
+            .then(|| PathBuf::from(std::env::var_os(CHILD_DIR).unwrap()))
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_one_sigterm_ends_the_loop_and_removes_the_socket() {
+        const NAME: &str = "tests::test_one_sigterm_ends_the_loop_and_removes_the_socket";
+        if let Some(dir) = child_dir(NAME) {
+            let socket_path = dir.join("plugkill.sock");
+            let stopping = register_stop_signals().unwrap();
+            let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+            {
+                let _blocked = kill::SignalsBlocked::new();
+                socket::start_socket_listener(
+                    socket_path.clone(),
+                    None,
+                    Arc::clone(&state),
+                    Arc::new(RwLock::new(config::Config::default())),
+                    Arc::new(RwLock::new(empty_baselines())),
+                    Arc::new(plugkill_core::authz::PolkitAuthority),
+                )
+                .unwrap();
+            }
+            while !stopping.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            stop_patrol(&socket_path, &state);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("plugkill.sock");
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the socket", || socket_path.exists());
+
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        let status = child.wait();
+
+        assert!(status.success(), "child: {status}");
+        assert!(!socket_path.exists(), "socket file left behind");
+    }
+
+    #[test]
+    fn test_a_second_sigterm_takes_the_default_action() {
+        use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "tests::test_a_second_sigterm_takes_the_default_action";
+        if let Some(dir) = child_dir(NAME) {
+            let stopping = register_stop_signals().unwrap();
+            std::fs::write(dir.join("ready"), "").unwrap();
+            while !stopping.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(dir.join("stopping"), "").unwrap();
+            // A shutdown that hangs.
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the child to start", || dir.path().join("ready").exists());
+
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        wait_for("the first SIGTERM", || dir.path().join("stopping").exists());
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        let status = child.wait();
+
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "child: {status}");
     }
 }

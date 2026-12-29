@@ -1,4 +1,5 @@
 use log::{debug, error, info, warn};
+use nix::sys::signal::{SigSet, SigmaskHow};
 use plugkill_core::config::Config;
 use plugkill_core::error::Error;
 use std::ffi::OsStr;
@@ -6,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Maximum time to wait for a kill command to finish.
@@ -17,26 +19,29 @@ const SHRED_BUF_SIZE: usize = 8192;
 /// Number of overwrite passes for file shredding.
 const SHRED_PASSES: u32 = 3;
 
-/// Execute the full kill sequence. Under normal operation this function
-/// does not return (the system shuts down). Returns Ok(()) only in dry_run mode.
+/// How long the power-off command may run before the escalation moves on.
+const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Set once a real (not dry-run) kill sequence has started. The panic hook
+/// reads it to choose between powering off and aborting.
+static KILL_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Execute the full kill sequence. Outside dry_run this function does not
+/// return: it ends in [`power_off`], which keeps trying until the machine is
+/// off.
 ///
 /// `config_path` is the `--config` path this config was loaded from; `melt_self`
 /// removes that directory rather than a hardcoded one.
-pub fn execute_kill_sequence(
-    config: &Config,
-    config_path: &Path,
-    reason: &str,
-) -> Result<(), Error> {
+pub fn execute_kill_sequence(config: &Config, config_path: &Path, reason: &str) {
     let dry_run = config.general.dry_run;
 
-    // Mask SIGINT and SIGTERM so the kill sequence cannot be interrupted.
-    // An adversary could send signals to abort the destruction process.
     if !dry_run {
-        // SAFETY: SIG_IGN is a valid signal disposition. These calls have no
-        // preconditions and cannot cause undefined behavior.
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_IGN);
-            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        KILL_STARTED.store(true, Ordering::SeqCst);
+
+        // Helper threads were started with every signal blocked, so once this
+        // thread blocks them too, no signal but SIGKILL can end the sequence.
+        if let Err(e) = block_all_signals() {
+            error!("cannot block signals for the kill sequence: {e}");
         }
     }
 
@@ -83,11 +88,11 @@ pub fn execute_kill_sequence(
 
     if dry_run {
         info!("[DRY RUN] would shut down the system now");
-        return Ok(());
+        return;
     }
 
     info!("shutting down system");
-    shutdown()
+    power_off(&SystemPowerOff)
 }
 
 /// Write kill event to log file.
@@ -435,44 +440,193 @@ fn melt_self(dry_run: bool, config_path: &Path) {
     }
 }
 
-/// Power off: reboot(2) syscall first (can't be blocked), command as fallback.
-fn shutdown() -> Result<(), Error> {
+/// One way of taking the machine down. [`METHODS`] lists them in the order
+/// [`power_off`] tries them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PowerOffMethod {
+    /// reboot(2) asking for power-off.
+    RebootPowerOff,
+    /// The platform power-off command, killed after [`POWEROFF_COMMAND_TIMEOUT`].
+    Command,
+    /// `o` written to /proc/sysrq-trigger.
     #[cfg(target_os = "linux")]
-    {
-        info!("calling reboot(RB_POWER_OFF)");
-        match nix::sys::reboot::reboot(nix::sys::reboot::RebootMode::RB_POWER_OFF) {
-            Ok(infallible) => match infallible {},
-            Err(e) => error!("reboot syscall failed: {e}, falling back to poweroff command"),
-        }
-        poweroff_command("poweroff", &["-f"])
-    }
-    #[cfg(target_os = "freebsd")]
-    {
-        info!("calling reboot(RB_POWEROFF)");
-        // SAFETY: reboot() takes one int flag and does not return on success.
-        unsafe { libc::reboot(libc::RB_POWEROFF) };
-        error!(
-            "reboot syscall returned ({}), falling back to shutdown -p",
-            std::io::Error::last_os_error()
-        );
-        poweroff_command("shutdown", &["-p", "now"])
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-    {
-        poweroff_command("shutdown", &["-h", "now"])
+    Sysrq,
+    /// reboot(2) asking for a reboot: not a power-off, but the machine still
+    /// goes down.
+    RebootAutoboot,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::Command,
+    PowerOffMethod::Sysrq,
+    PowerOffMethod::RebootAutoboot,
+];
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) const METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::Command,
+    PowerOffMethod::RebootAutoboot,
+];
+
+/// What [`power_off`] calls into, so tests can stand in for reboot(2).
+pub(crate) trait PowerOff: Sync {
+    /// Try one method. Any return means the machine is still running.
+    fn attempt(&self, method: PowerOffMethod) -> Result<(), String>;
+
+    /// Wait between two rounds of [`METHODS`].
+    fn pause(&self) {
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 
-/// Run the platform power-off command as the syscall fallback.
-fn poweroff_command(cmd: &str, args: &[&str]) -> Result<(), Error> {
-    let status = Command::new(cmd)
-        .args(args)
-        .status()
-        .map_err(|e| Error::Kill(format!("{cmd} command failed: {e}")))?;
-    if !status.success() {
-        return Err(Error::Kill(format!("{cmd} exited with status: {status}")));
+/// The real power-off.
+pub(crate) struct SystemPowerOff;
+
+impl PowerOff for SystemPowerOff {
+    fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+        match method {
+            PowerOffMethod::RebootPowerOff => reboot_syscall(RebootTarget::PowerOff),
+            PowerOffMethod::Command => poweroff_command(),
+            #[cfg(target_os = "linux")]
+            PowerOffMethod::Sysrq => {
+                fs::write("/proc/sysrq-trigger", b"o").map_err(|e| e.to_string())
+            }
+            PowerOffMethod::RebootAutoboot => reboot_syscall(RebootTarget::Autoboot),
+        }
     }
-    Ok(())
+}
+
+/// Take the machine down. Tries every method in [`METHODS`] in order, pauses,
+/// and starts again, for as long as the machine keeps running.
+pub(crate) fn power_off(power: &dyn PowerOff) -> ! {
+    loop {
+        for &method in METHODS {
+            info!("power-off: trying {method:?}");
+            match power.attempt(method) {
+                Ok(()) => error!("power-off: {method:?} returned and the system is still up"),
+                Err(e) => error!("power-off: {method:?} failed: {e}"),
+            }
+        }
+        power.pause();
+    }
+}
+
+enum RebootTarget {
+    PowerOff,
+    Autoboot,
+}
+
+#[cfg(target_os = "linux")]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    use nix::sys::reboot::{RebootMode, reboot};
+    let mode = match target {
+        RebootTarget::PowerOff => RebootMode::RB_POWER_OFF,
+        RebootTarget::Autoboot => RebootMode::RB_AUTOBOOT,
+    };
+    match reboot(mode) {
+        Ok(infallible) => match infallible {},
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    // From sys/reboot.h; the libc crate does not export it for FreeBSD.
+    const RB_AUTOBOOT: libc::c_int = 0;
+    let howto = match target {
+        RebootTarget::PowerOff => libc::RB_POWEROFF,
+        RebootTarget::Autoboot => RB_AUTOBOOT,
+    };
+    // SAFETY: reboot() takes one int flag and does not return on success.
+    unsafe { libc::reboot(howto) };
+    Err(std::io::Error::last_os_error().to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
+    let (RebootTarget::PowerOff | RebootTarget::Autoboot) = target;
+    Err("no reboot syscall on this platform".to_string())
+}
+
+/// Run the platform power-off command, killing it if it outlives
+/// [`POWEROFF_COMMAND_TIMEOUT`].
+fn poweroff_command() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let (cmd, args) = ("poweroff", ["-f"].as_slice());
+    #[cfg(target_os = "freebsd")]
+    let (cmd, args) = ("shutdown", ["-p", "now"].as_slice());
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    let (cmd, args) = ("shutdown", ["-h", "now"].as_slice());
+
+    let mut child = Command::new(cmd)
+        .args(args)
+        .spawn()
+        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
+    match child.wait_timeout(POWEROFF_COMMAND_TIMEOUT) {
+        Ok(Some(status)) if status.success() => Ok(()),
+        Ok(Some(status)) => Err(format!("{cmd} exited with status: {status}")),
+        Ok(None) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!(
+                "{cmd} timed out after {POWEROFF_COMMAND_TIMEOUT:?}"
+            ))
+        }
+        Err(e) => Err(format!("error waiting for {cmd}: {e}")),
+    }
+}
+
+/// Install the daemon's panic hook. A panic once a kill has started powers
+/// off through `power`. Any other panic logs and aborts, so the service
+/// manager restarts the daemon.
+pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
+    std::panic::set_hook(Box::new(move |info| {
+        if KILL_STARTED.load(Ordering::SeqCst) {
+            error!("panic during the kill sequence, powering off: {info}");
+            power_off(power);
+        }
+        error!("panic, aborting: {info}");
+        std::process::abort();
+    }));
+}
+
+/// Block every blockable signal on the calling thread and return the mask it
+/// had before. Threads spawned afterwards start with the same mask. Does not
+/// allocate, so a forked child may call it.
+pub(crate) fn block_all_signals() -> nix::Result<SigSet> {
+    SigSet::all().thread_swap_mask(SigmaskHow::SIG_SETMASK)
+}
+
+/// Blocks every signal on the creating thread until dropped. A thread spawned
+/// while it lives keeps every signal blocked for its whole life, so a signal
+/// sent to the process can only be delivered to the main thread, and the kill
+/// sequence blocking signals there is enough to hold them all off.
+#[must_use]
+pub(crate) struct SignalsBlocked(Option<SigSet>);
+
+impl SignalsBlocked {
+    pub(crate) fn new() -> Self {
+        match block_all_signals() {
+            Ok(old) => Self(Some(old)),
+            Err(e) => {
+                error!("cannot block signals before starting helper threads: {e}");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for SignalsBlocked {
+    fn drop(&mut self) {
+        if let Some(old) = self.0
+            && let Err(e) = old.thread_set_mask()
+        {
+            error!("cannot restore the signal mask: {e}");
+        }
+    }
 }
 
 /// Trait extension for Child to add wait_timeout.
@@ -656,5 +810,202 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
+    struct StopEscalation;
+
+    /// Every method fails, except the command, which "succeeds" without the
+    /// machine going down. Stops the loop after `rounds` rounds.
+    struct FailingPowerOff {
+        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
+        pauses: std::sync::atomic::AtomicUsize,
+        rounds: usize,
+    }
+
+    impl PowerOff for FailingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            self.calls.lock().unwrap().push(method);
+            match method {
+                PowerOffMethod::Command => Ok(()),
+                _ => Err("refused".to_string()),
+            }
+        }
+
+        fn pause(&self) {
+            if self.pauses.fetch_add(1, Ordering::SeqCst) + 1 == self.rounds {
+                std::panic::resume_unwind(Box::new(StopEscalation));
+            }
+        }
+    }
+
+    #[test]
+    fn test_power_off_tries_every_method_in_order_and_keeps_going() {
+        let fake = FailingPowerOff {
+            calls: std::sync::Mutex::new(Vec::new()),
+            pauses: std::sync::atomic::AtomicUsize::new(0),
+            rounds: 3,
+        };
+        let out: std::thread::Result<()> =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| power_off(&fake)));
+        // power_off returns `!`: the only way out is the fake's unwind.
+        assert!(out.unwrap_err().downcast::<StopEscalation>().is_ok());
+
+        let expected: Vec<_> = METHODS
+            .iter()
+            .copied()
+            .cycle()
+            .take(3 * METHODS.len())
+            .collect();
+        assert_eq!(*fake.calls.lock().unwrap(), expected);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            METHODS,
+            [
+                PowerOffMethod::RebootPowerOff,
+                PowerOffMethod::Command,
+                PowerOffMethod::Sysrq,
+                PowerOffMethod::RebootAutoboot,
+            ]
+        );
+    }
+
+    /// Environment variable naming the test a re-run of this binary is for.
+    const CHILD_TEST: &str = "PLUGKILL_KILL_TEST_CHILD";
+
+    /// Exit status of a child whose fake power-off was called.
+    const POWERED_OFF: i32 = 42;
+
+    /// Stands in for the real power-off in a child process: the "machine
+    /// goes down" by exiting with [`POWERED_OFF`].
+    struct ExitingPowerOff;
+
+    impl PowerOff for ExitingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            println!("fake power-off: {method:?}");
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// Run `test` alone in a fresh copy of this test binary with
+    /// [`CHILD_TEST`] set, so a panic hook is only installed there.
+    fn run_child(test: &str) -> std::process::Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test)
+            .output()
+            .unwrap()
+    }
+
+    fn is_child(test: &str) -> bool {
+        std::env::var(CHILD_TEST).is_ok_and(|t| t == test)
+    }
+
+    fn fake_destruction_step() {
+        panic!("fake destruction step failed");
+    }
+
+    #[test]
+    fn test_a_panic_once_the_kill_started_powers_off() {
+        const NAME: &str = "kill::tests::test_a_panic_once_the_kill_started_powers_off";
+        if is_child(NAME) {
+            install_panic_hook(&ExitingPowerOff);
+            KILL_STARTED.store(true, Ordering::SeqCst);
+            fake_destruction_step();
+            unreachable!();
+        }
+
+        let out = run_child(NAME);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
+    }
+
+    #[test]
+    fn test_a_panic_outside_a_kill_aborts_without_powering_off() {
+        use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "kill::tests::test_a_panic_outside_a_kill_aborts_without_powering_off";
+        if is_child(NAME) {
+            install_panic_hook(&ExitingPowerOff);
+            fake_destruction_step();
+            unreachable!();
+        }
+
+        let out = run_child(NAME);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "child: {out:?}");
+        assert!(!stdout.contains("fake power-off"), "{stdout}");
+    }
+
+    /// Fork a child that optionally blocks every signal, sends itself
+    /// SIGHUP, SIGQUIT and SIGUSR1 (or only SIGHUP when nothing is
+    /// blocked, to keep a core dump out of the control case), and exits 0 if
+    /// it is still alive. Returns the raw wait status.
+    fn signal_self_in_forked_child(block: bool) -> libc::c_int {
+        // SAFETY: the child makes only async-signal-safe calls (sigprocmask
+        // via pthread_sigmask, getpid, kill, _exit) and never returns.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let signals: &[libc::c_int] = if block {
+                if block_all_signals().is_err() {
+                    // SAFETY: _exit is async-signal-safe and ends the child.
+                    unsafe { libc::_exit(2) };
+                }
+                &[libc::SIGHUP, libc::SIGQUIT, libc::SIGUSR1]
+            } else {
+                &[libc::SIGHUP]
+            };
+            for &sig in signals {
+                // SAFETY: getpid and kill are async-signal-safe.
+                unsafe { libc::kill(libc::getpid(), sig) };
+            }
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: pid is our own child and status a valid out pointer.
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        status
+    }
+
+    #[test]
+    fn test_blocked_signals_do_not_terminate() {
+        let status = signal_self_in_forked_child(true);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child did not survive: status {status:#x}"
+        );
+
+        // Control: the same SIGHUP without the mask ends the child.
+        let status = signal_self_in_forked_child(false);
+        assert!(libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGHUP);
+    }
+
+    #[test]
+    fn test_threads_spawned_under_signals_blocked_keep_every_signal_blocked() {
+        use nix::sys::signal::Signal;
+        let before = SigSet::thread_get_mask().unwrap();
+        let helper_mask = {
+            let _blocked = SignalsBlocked::new();
+            std::thread::spawn(|| SigSet::thread_get_mask().unwrap())
+                .join()
+                .unwrap()
+        };
+        for sig in [
+            Signal::SIGHUP,
+            Signal::SIGINT,
+            Signal::SIGQUIT,
+            Signal::SIGTERM,
+            Signal::SIGUSR1,
+            Signal::SIGUSR2,
+        ] {
+            assert!(helper_mask.contains(sig), "{sig} not blocked in helper");
+        }
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
     }
 }
