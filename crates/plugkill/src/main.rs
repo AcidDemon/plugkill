@@ -1103,38 +1103,47 @@ fn detect_violations(
         return Some(violation);
     }
 
-    // SD card check
-    if cfg.general.watch_sdcard
-        && let Some(ref sd_base) = bl.sdcard
+    if let Some(violation) =
+        check_sdcard_with(sdcard::enumerate_sdcard_devices, &cfg, &bl, &allowed)
     {
-        match sdcard::enumerate_sdcard_devices() {
-            Ok(current) => {
-                if let Some(change) =
-                    current.detect_changes(sd_base, &build_sdcard_whitelist(&cfg, &allowed))
-                {
-                    let appeared = matches!(change, SdCardChange::Added(_));
-                    let id = change.device_id().clone();
-                    let name = bl.names.sdcard.get(&id.serial).cloned();
-                    return Some(Violation::device(
-                        format!("SD CARD VIOLATION: {change}{}", shown(&name)),
-                        DeviceRef::SdCard(id),
-                        name,
-                        appeared,
-                    ));
-                }
-            }
-            Err(e) => {
-                return Some(Violation::event(
-                    "sdcard",
-                    format!("SD CARD VIOLATION: enumeration failure (possible tampering): {e}"),
-                ));
-            }
-        }
+        return Some(violation);
     }
 
     // Power check is handled separately in check_power_violation() because
     // it needs mutable access to DaemonState for grace period tracking.
     None
+}
+
+/// The SD card part of `detect_violations`, with the enumeration passed in so
+/// a test can change what the bus holds.
+fn check_sdcard_with(
+    enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
+    cfg: &config::Config,
+    bl: &Baselines,
+    allowed: &HashSet<DeviceRef>,
+) -> Option<Violation> {
+    if !cfg.general.watch_sdcard {
+        return None;
+    }
+    let sd_base = bl.sdcard.as_ref()?;
+    match enumerate() {
+        Ok(current) => {
+            let change = current.detect_changes(sd_base, &build_sdcard_whitelist(cfg, allowed))?;
+            let appeared = matches!(change, SdCardChange::Added(_));
+            let id = change.device_id().clone();
+            let name = bl.names.sdcard.get(&id.serial).cloned();
+            Some(Violation::device(
+                format!("SD CARD VIOLATION: {change}{}", shown(&name)),
+                DeviceRef::SdCard(id),
+                name,
+                appeared,
+            ))
+        }
+        Err(e) => Some(Violation::event(
+            "sdcard",
+            format!("SD CARD VIOLATION: enumeration failure (possible tampering): {e}"),
+        )),
+    }
 }
 
 /// The Thunderbolt part of `detect_violations`, with the enumeration passed
@@ -1236,16 +1245,19 @@ fn hide_allowed_displays(
 /// makes it read as newly appeared on the next poll. PCI is absent here
 /// because it is filtered at enumeration by `pci_ignore`. Spec C3, F3.
 ///
-/// `usb_captured` says whether this call re-enumerated the USB bus. USB is the
-/// one bus that counts instances, so a standing baseline taken before the
-/// allowance existed already accounts for the device: stripping it there as
-/// well would leave the live count one above what the baseline and the
-/// whitelist allow between them, which is a kill with no hardware change.
-fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: bool) {
+/// Only the buses in `captured` are stripped. A standing baseline taken
+/// before the allowance existed already accounts for the device: on USB,
+/// which counts instances, stripping it again would leave the live count one
+/// above what the baseline and the whitelist allow between them, a kill with
+/// no hardware change. On the other buses it would make the end of the
+/// allowance a kill for a device that was there when the bus was armed.
+fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, captured: Captured) {
     if allowed.is_empty() {
         return;
     }
-    if usb_captured && let Some(usb) = bl.usb.take() {
+    if captured.usb
+        && let Some(usb) = bl.usb.take()
+    {
         bl.usb = Some(DeviceSnapshot::from_map(
             usb.devices()
                 .iter()
@@ -1263,7 +1275,9 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(tb) = bl.thunderbolt.take() {
+    if captured.thunderbolt
+        && let Some(tb) = bl.thunderbolt.take()
+    {
         bl.thunderbolt = Some(ThunderboltSnapshot::from_set(
             tb.devices()
                 .iter()
@@ -1272,7 +1286,9 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(sd) = bl.sdcard.take() {
+    if captured.sdcard
+        && let Some(sd) = bl.sdcard.take()
+    {
         bl.sdcard = Some(SdCardSnapshot::from_set(
             sd.devices()
                 .iter()
@@ -1281,9 +1297,21 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(dp) = bl.display.take() {
+    if captured.display
+        && let Some(dp) = bl.display.take()
+    {
         bl.display = Some(hide_allowed_displays(&dp, allowed));
     }
+}
+
+/// The buses whose baseline one `capture_baselines` call re-enumerated, out
+/// of those `skip_allowed` strips.
+#[derive(Clone, Copy, Default)]
+struct Captured {
+    usb: bool,
+    thunderbolt: bool,
+    sdcard: bool,
+    display: bool,
 }
 
 /// Check for PCI add/remove violations, carrying the selector of the device
@@ -1881,8 +1909,24 @@ fn capture_thunderbolt_baseline_with(
 fn capture_sdcard_baseline(
     cfg: &config::Config,
 ) -> Result<(SdCardSnapshot, HashMap<String, String>), Error> {
-    let snapshot = sdcard::enumerate_sdcard_devices()?;
-    let names = sdcard::enumerate_sdcard_devices_detailed()
+    capture_sdcard_baseline_with(
+        sdcard::enumerate_sdcard_devices,
+        sdcard::enumerate_sdcard_devices_detailed,
+        "/sys/bus/mmc",
+        cfg,
+    )
+}
+
+/// `capture_sdcard_baseline` with the enumeration and the bus root passed in,
+/// so a test can point it at a fake bus.
+fn capture_sdcard_baseline_with(
+    enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
+    enumerate_detailed: impl FnOnce() -> Result<Vec<sdcard::SdCardDeviceInfo>, Error>,
+    bus_root: &str,
+    cfg: &config::Config,
+) -> Result<(SdCardSnapshot, HashMap<String, String>), Error> {
+    let snapshot = enumerate()?;
+    let names = enumerate_detailed()
         .map(|devices| {
             devices
                 .into_iter()
@@ -1891,9 +1935,9 @@ fn capture_sdcard_baseline(
         })
         .unwrap_or_default();
 
-    if snapshot.is_empty() && !bus_root_exists("/sys/bus/mmc") {
+    if snapshot.is_empty() && !bus_root_exists(bus_root) {
         warn!(
-            "no MMC bus at /sys/bus/mmc, the SD card baseline is empty: \
+            "no MMC bus at {bus_root}, the SD card baseline is empty: \
              a card that appears later is a violation"
         );
         if !cfg.sdcard_whitelist.devices.is_empty() {
@@ -1985,8 +2029,9 @@ fn capture_baselines_with(
         bl.display = None;
     }
 
-    let usb_captured = cfg.general.watch_usb && !(only_missing && bl.usb.is_some());
-    if usb_captured {
+    let mut captured = Captured::default();
+    if cfg.general.watch_usb && !(only_missing && bl.usb.is_some()) {
+        captured.usb = true;
         match capture_usb() {
             Ok((snapshot, names)) => {
                 bl.usb = Some(snapshot);
@@ -2001,6 +2046,7 @@ fn capture_baselines_with(
         }
     }
     if cfg.general.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()) {
+        captured.thunderbolt = true;
         match capture_thunderbolt_baseline(cfg) {
             Ok((snapshot, names)) => {
                 bl.thunderbolt = Some(snapshot);
@@ -2013,6 +2059,7 @@ fn capture_baselines_with(
         }
     }
     if cfg.general.watch_sdcard && !(only_missing && bl.sdcard.is_some()) {
+        captured.sdcard = true;
         match capture_sdcard_baseline(cfg) {
             Ok((snapshot, names)) => {
                 bl.sdcard = Some(snapshot);
@@ -2066,6 +2113,7 @@ fn capture_baselines_with(
         }
     }
     if cfg.general.watch_display && !(only_missing && bl.display.is_some()) {
+        captured.display = true;
         let snapshot = display::display_snapshot(&cfg.display.ignore);
         info!(
             "display baseline captured: {} connector(s)",
@@ -2074,7 +2122,7 @@ fn capture_baselines_with(
         bl.display = Some(snapshot);
     }
 
-    skip_allowed(bl, &allowed, usb_captured);
+    skip_allowed(bl, &allowed, captured);
     failed
 }
 
@@ -2279,6 +2327,13 @@ mod tests {
         }
     }
 
+    const ALL_CAPTURED: Captured = Captured {
+        usb: true,
+        thunderbolt: true,
+        sdcard: true,
+        display: true,
+    };
+
     fn granted(state: &Arc<Mutex<DaemonState>>, id: DeviceRef) {
         state.lock().unwrap().allowances.add(Allowance::new(
             id,
@@ -2327,7 +2382,11 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&hub, 1), (&stick, 1)]));
 
-        skip_allowed(&mut bl, &allowed([DeviceRef::Usb(stick.clone())]), true);
+        skip_allowed(
+            &mut bl,
+            &allowed([DeviceRef::Usb(stick.clone())]),
+            ALL_CAPTURED,
+        );
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2351,7 +2410,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&hub, 2)]));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2409,24 +2468,29 @@ mod tests {
     /// permanent baseline promotion.
     #[test]
     fn test_capture_baselines_strips_allowed_devices_and_keeps_the_table() {
-        let dock = tb_id("dock-0001");
-        let cable = tb_id("cable-0002");
-        let cfg = thunderbolt_only_config();
+        let stick = usb_id("0781", "5583");
+        let hub = usb_id("1d6b", "0002");
+        let cfg = usb_only_config();
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        granted(&state, DeviceRef::Thunderbolt(dock.clone()));
+        granted(&state, DeviceRef::Usb(stick.clone()));
         let mut bl = empty_baselines();
-        bl.thunderbolt = Some(ThunderboltSnapshot::from_set(
-            [dock.clone(), cable.clone()].into_iter().collect(),
-        ));
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines_with(
+            || Ok((snapshot_of(&[(&stick, 1), (&hub, 1)]), UsbNames::new())),
+            &cfg,
+            &mut bl,
+            &state,
+            false,
+            Instant::now(),
+        );
 
-        let captured = bl.thunderbolt.expect("the baseline is still there");
-        assert!(
-            !captured.devices().contains(&dock),
+        let captured = bl.usb.expect("the baseline is there");
+        assert_eq!(
+            captured.count_of(&stick),
+            0,
             "an allowed device in the baseline makes revoking a no-op"
         );
-        assert!(captured.devices().contains(&cable), "the rest is untouched");
+        assert_eq!(captured.count_of(&hub), 1, "the rest is untouched");
         assert_eq!(
             state.lock().unwrap().allowances.len(),
             1,
@@ -2444,7 +2508,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.thunderbolt = Some(ThunderboltSnapshot::from_set([dock.clone()].into()));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.thunderbolt.expect("the baseline is still there");
         let current = ThunderboltSnapshot::from_set([dock.clone()].into());
 
@@ -2474,7 +2538,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.sdcard = Some(SdCardSnapshot::from_set([card.clone()].into()));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.sdcard.expect("the baseline is still there");
         let current = SdCardSnapshot::from_set([card.clone()].into());
 
@@ -2612,7 +2676,7 @@ mod tests {
 
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&stick, 1)]));
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.usb.expect("the usb baseline is still there");
         let current = snapshot_of(&[(&stick, 1)]);
 
@@ -3361,6 +3425,126 @@ mod tests {
             &mut failures,
             t3,
         );
+    }
+
+    /// The retry for a bus with no baseline strips allowances only out of
+    /// what it captured. Stripping the standing baseline of another bus would
+    /// make an ending allowance kill or not depending on an unrelated bus.
+    #[test]
+    fn test_a_retry_leaves_the_baseline_of_another_bus_unchanged() {
+        let mut cfg = usb_only_config();
+        cfg.general.watch_thunderbolt = true;
+        let config = Arc::new(RwLock::new(cfg));
+        let dock = tb_id("dock-0001");
+        let mut bl = empty_baselines();
+        bl.thunderbolt = Some(ThunderboltSnapshot::from_set([dock.clone()].into()));
+        let baselines = Arc::new(RwLock::new(bl));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        granted(&state, DeviceRef::Thunderbolt(dock.clone()));
+        let mut retried = false;
+
+        poll_baselines(
+            || {
+                retried = true;
+                Err(Error::Usb("cannot open the USB bus".to_string()))
+            },
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut BaselineFailures::default(),
+            Instant::now(),
+        );
+
+        assert!(retried, "the USB bus has no baseline and is retried");
+        assert_eq!(
+            baselines.read().unwrap().thunderbolt,
+            Some(ThunderboltSnapshot::from_set([dock].into())),
+            "the Thunderbolt baseline was not captured by this poll"
+        );
+    }
+
+    /// A Thunderbolt bus directory that disappears reads as a bus with no
+    /// devices and not as an enumeration failure: a violation against a
+    /// baseline that had a device, nothing against an empty one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_thunderbolt_bus_directory_that_disappears_reads_as_no_devices() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let devices = sysfs.path().join("thunderbolt").join("devices");
+        let dock = devices.join("0-1");
+        std::fs::create_dir_all(&dock).unwrap();
+        std::fs::write(dock.join("unique_id"), "dock-0001\n").unwrap();
+        let cfg = thunderbolt_only_config();
+        let enumerate = || thunderbolt::enumerate_thunderbolt_devices_from(&devices);
+        let nothing_allowed = HashSet::new();
+        let mut with_dock = empty_baselines();
+        with_dock.thunderbolt = Some(enumerate().unwrap());
+        let mut empty = empty_baselines();
+        empty.thunderbolt = Some(ThunderboltSnapshot::from_set(HashSet::new()));
+
+        std::fs::remove_dir_all(&devices).unwrap();
+
+        let violation = check_thunderbolt_with(enumerate, &cfg, &with_dock, &nothing_allowed)
+            .expect("the dock in the baseline is gone");
+        assert!(!violation.appeared, "a removal, not an enumeration failure");
+        assert_eq!(
+            violation.id,
+            Some(DeviceRef::Thunderbolt(tb_id("dock-0001")))
+        );
+        assert!(check_thunderbolt_with(enumerate, &cfg, &empty, &nothing_allowed).is_none());
+    }
+
+    /// The SD card counterpart of the late Thunderbolt bus: no MMC bus at
+    /// baseline time is an empty baseline, and a card that appears later is
+    /// a violation.
+    #[test]
+    fn test_an_sdcard_on_a_bus_that_appears_late_is_a_violation() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_usb = false;
+        cfg.general.watch_thunderbolt = false;
+        let sysfs = tempfile::tempdir().unwrap();
+        let missing_root = sysfs.path().join("mmc");
+        let card = sd_id("0x0000ba5e");
+
+        let (snapshot, names) = capture_sdcard_baseline_with(
+            || Ok(SdCardSnapshot::from_set(HashSet::new())),
+            || Ok(Vec::new()),
+            missing_root.to_str().unwrap(),
+            &cfg,
+        )
+        .expect("a missing bus is an empty baseline, not a failure");
+        assert!(snapshot.is_empty());
+        let mut bl = empty_baselines();
+        bl.sdcard = Some(snapshot);
+        bl.names.sdcard = names;
+        let nothing_allowed = HashSet::new();
+
+        assert!(
+            check_sdcard_with(
+                || Ok(SdCardSnapshot::from_set(HashSet::new())),
+                &cfg,
+                &bl,
+                &nothing_allowed
+            )
+            .is_none(),
+            "still no bus, so nothing changed"
+        );
+
+        let violation = check_sdcard_with(
+            || Ok(SdCardSnapshot::from_set([card.clone()].into())),
+            &cfg,
+            &bl,
+            &nothing_allowed,
+        )
+        .expect("a card on a bus that appeared after the baseline is a violation");
+        assert!(
+            violation.description.starts_with("SD CARD VIOLATION"),
+            "{}",
+            violation.description
+        );
+        assert!(violation.appeared);
+        assert_eq!(violation.id, Some(DeviceRef::SdCard(card)));
     }
 
     /// `detect_changes` plus the `DisplayChange` formatter for a monitor

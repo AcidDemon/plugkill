@@ -162,7 +162,7 @@ fn parse_mmcsd_pnpinfo(pnpinfo: &str) -> Option<String> {
 /// A missing directory is a bus with no cards: no MMC controller, or its
 /// driver is not loaded yet. Any other read error is an error.
 #[cfg(any(target_os = "linux", test))]
-pub fn enumerate_sdcard_devices_from(sysfs_root: &Path) -> Result<SdCardSnapshot, Error> {
+pub(crate) fn enumerate_sdcard_devices_from(sysfs_root: &Path) -> Result<SdCardSnapshot, Error> {
     let entries = match fs::read_dir(sysfs_root) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -584,6 +584,34 @@ mod tests {
         assert!(result.is_empty());
         let detailed = enumerate_sdcard_devices_detailed_from(missing).unwrap();
         assert!(detailed.is_empty());
+    }
+
+    /// A bus directory that disappears reads as a bus with no cards and not
+    /// as an enumeration failure: a violation against a baseline that had a
+    /// card, nothing against an empty one.
+    #[test]
+    fn test_a_bus_directory_that_disappears_reads_as_no_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = dir.path().join("devices");
+        let card = bus.join("mmc0:0001");
+        fs::create_dir_all(&card).unwrap();
+        fs::write(card.join("type"), "SD\n").unwrap();
+        fs::write(card.join("serial"), "0x12345678\n").unwrap();
+        let with_card = enumerate_sdcard_devices_from(&bus).unwrap();
+        assert_eq!(with_card, sd_snapshot(&["0x12345678"]));
+
+        fs::remove_dir_all(&bus).unwrap();
+        let current = enumerate_sdcard_devices_from(&bus).expect("a missing bus is not an error");
+        let whitelist = SdCardSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&with_card, &whitelist),
+            Some(SdCardChange::Removed(sd_id("0x12345678")))
+        );
+        assert_eq!(
+            current.detect_changes(&SdCardSnapshot::new(), &whitelist),
+            None
+        );
     }
 
     /// Only a missing directory reads as empty; one that cannot be listed is
