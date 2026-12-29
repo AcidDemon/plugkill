@@ -18,17 +18,29 @@ use plugkill_core::state::{Baselines, DaemonMode};
 use plugkill_core::thunderbolt::{self, ThunderboltDeviceInfo};
 use plugkill_core::usb::{self, UsbDeviceInfo};
 use plugkill_core::{display, pci};
+use std::collections::{HashMap, hash_map};
+use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Connections served at once. Each holds a thread and two descriptors, and a
 /// kill that finds the descriptors used up cannot open what it should shred.
 const MAX_CONNECTIONS: usize = 32;
+
+/// Places only root may take. The relay and `sudo plugkill --kill` run as
+/// root, so a kill gets a place however many other clients hold theirs open.
+const KEPT_FOR_ROOT: usize = 4;
+
+/// What all peers other than root may hold together.
+const MAX_NOT_ROOT: usize = MAX_CONNECTIONS - KEPT_FOR_ROOT;
+
+/// What one user other than root may hold, so one desktop user cannot keep
+/// another user's tray out.
+const MAX_PER_USER: usize = 8;
 
 /// Every request is one short JSON object.
 const MAX_REQUEST_LINE: usize = 4096;
@@ -82,7 +94,29 @@ pub fn start_socket_listener(
 
     info!("control socket listening on {}", socket_path.display());
 
-    let open = Arc::new(AtomicUsize::new(0));
+    accept_connections(
+        listener,
+        peer_uid,
+        state,
+        config,
+        baselines,
+        authority,
+        load_config,
+    )
+}
+
+/// The accept loop, on a thread of its own. `uid_of` says who connected, which
+/// decides whether the connection gets a place.
+fn accept_connections(
+    listener: UnixListener,
+    mut uid_of: impl FnMut(&UnixStream) -> Option<u32> + Send + 'static,
+    state: Arc<Mutex<DaemonState>>,
+    config: Arc<RwLock<Config>>,
+    baselines: Arc<RwLock<Baselines>>,
+    authority: Arc<dyn Authority>,
+    load_config: Arc<LoadConfig>,
+) -> std::io::Result<()> {
+    let places = Arc::new(Mutex::new(Places::default()));
     std::thread::Builder::new()
         .name("socket-listener".into())
         .spawn(move || {
@@ -92,15 +126,23 @@ pub fn start_socket_listener(
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
-                        let Some(slot) = Slot::take(&open) else {
-                            if !refusing {
-                                warn!(
-                                    "control socket has {MAX_CONNECTIONS} connections open, refusing more"
-                                );
-                                refusing = true;
+                        let uid = uid_of(&stream);
+                        let slot = match Slot::take(&places, uid) {
+                            Ok(slot) => slot,
+                            Err(full) => {
+                                if !refusing {
+                                    // No passwd lookup here: it can wait on
+                                    // the network, and this loop must not.
+                                    let who = uid.map_or_else(
+                                        || "an unidentified peer".to_string(),
+                                        |uid| format!("uid {uid}"),
+                                    );
+                                    warn!("control socket refusing connections ({who}): {full}");
+                                    refusing = true;
+                                }
+                                refuse(&stream, full);
+                                continue;
                             }
-                            refuse(&stream);
-                            continue;
                         };
                         refusing = false;
                         let state = Arc::clone(&state);
@@ -139,35 +181,109 @@ pub fn start_socket_listener(
     Ok(())
 }
 
+/// Why a connection gets no place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Full {
+    All,
+    NotRoot,
+    User,
+}
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (limit, whose) = match self {
+            Full::All => (MAX_CONNECTIONS, ""),
+            Full::NotRoot => (MAX_NOT_ROOT, " for users other than root"),
+            Full::User => (MAX_PER_USER, " for one user"),
+        };
+        write!(f, "too many connections, at most {limit} at a time{whose}")
+    }
+}
+
+/// Who holds the `MAX_CONNECTIONS` places.
+#[derive(Debug, Default)]
+struct Places {
+    taken: usize,
+    not_root: usize,
+    /// The places each user other than root holds. `None` stands for every
+    /// peer whose uid cannot be read, counted as one such user. A user with
+    /// no connection left has no entry.
+    per_user: HashMap<Option<u32>, usize>,
+}
+
+impl Places {
+    /// Take a place for a peer, or say why there is none. Root may take any
+    /// place, every other peer one not kept for root and no more than its
+    /// user's share.
+    fn take(&mut self, uid: Option<u32>) -> Result<(), Full> {
+        if uid != Some(0) {
+            if self
+                .per_user
+                .get(&uid)
+                .is_some_and(|&held| held >= MAX_PER_USER)
+            {
+                return Err(Full::User);
+            }
+            if self.not_root >= MAX_NOT_ROOT {
+                return Err(Full::NotRoot);
+            }
+        }
+        if self.taken >= MAX_CONNECTIONS {
+            return Err(Full::All);
+        }
+        self.taken += 1;
+        if uid != Some(0) {
+            self.not_root += 1;
+            *self.per_user.entry(uid).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    fn give_back(&mut self, uid: Option<u32>) {
+        // Saturating: a panic here, in a handler that is already unwinding,
+        // would abort the daemon.
+        self.taken = self.taken.saturating_sub(1);
+        if uid == Some(0) {
+            return;
+        }
+        self.not_root = self.not_root.saturating_sub(1);
+        if let hash_map::Entry::Occupied(mut held) = self.per_user.entry(uid) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
 /// One of the `MAX_CONNECTIONS` places. The handler thread owns it, so it is
 /// given back when the handler ends, whether it returns or panics.
-struct Slot(Arc<AtomicUsize>);
+struct Slot {
+    places: Arc<Mutex<Places>>,
+    uid: Option<u32>,
+}
 
 impl Slot {
-    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        let before = open.fetch_add(1, Ordering::AcqRel);
-        let slot = Self(Arc::clone(open));
-        // Over the cap the slot is dropped here, which gives the place back.
-        (before < MAX_CONNECTIONS).then_some(slot)
+    fn take(places: &Arc<Mutex<Places>>, uid: Option<u32>) -> Result<Self, Full> {
+        places.lock().unwrap().take(uid)?;
+        Ok(Self {
+            places: Arc::clone(places),
+            uid,
+        })
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.places.lock().unwrap().give_back(self.uid);
     }
 }
 
 /// Turn a connection away with one error line. Non-blocking, so a client
 /// that does not read cannot stall the accept loop; it only loses the line.
-fn refuse(stream: &UnixStream) {
+fn refuse(stream: &UnixStream, full: Full) {
     let _ = stream.set_nonblocking(true);
-    let _ = write_response(
-        stream,
-        &Response::err(format!(
-            "too many connections, at most {MAX_CONNECTIONS} at a time"
-        )),
-    );
+    let _ = write_response(stream, &Response::err(full.to_string()));
 }
 
 fn write_response(mut stream: &UnixStream, response: &Response) -> io::Result<()> {
@@ -307,6 +423,12 @@ fn peer_creds<'fd>(stream: &UnixStream, pidfd: Option<BorrowedFd<'fd>>) -> Optio
         let _ = (stream, pidfd);
         None
     }
+}
+
+/// The uid alone, for the accept loop to give a place by. One sockopt that
+/// reads what the kernel stored at connect, so it does not wait on anything.
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    peer_creds(stream, None).map(|c| c.uid)
 }
 
 /// The peer's process as a handle, for polkit to name the subject by.
@@ -2076,11 +2198,18 @@ mod tests {
 
     /// W9: connections are capped, so clients holding them open cannot use
     /// up the descriptors a kill needs. The one over the cap is told why and
-    /// closed at once, and a place that frees up is taken again.
+    /// closed at once, and a place that frees up is taken again. Every
+    /// connection here comes from the user the tests run as, whose cap is
+    /// every place for root and one user's share for anyone else.
     #[test]
     fn test_the_connection_over_the_cap_is_refused_until_one_closes() {
         let (_dir, socket_path, _state) = start_test_listener();
-        let mut held: Vec<UnixStream> = (0..MAX_CONNECTIONS)
+        let cap = if nix::unistd::geteuid().is_root() {
+            MAX_CONNECTIONS
+        } else {
+            MAX_PER_USER
+        };
+        let mut held: Vec<UnixStream> = (0..cap)
             .map(|_| UnixStream::connect(&socket_path).unwrap())
             .collect();
 
@@ -2119,6 +2248,154 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// With every place open to them held by users other than root, root
+    /// still gets its answer and one more user is refused. The listener is
+    /// told who connected in the order the connections are made, which is
+    /// the order it accepts them in.
+    #[test]
+    fn test_root_is_answered_while_other_users_hold_every_place_open_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("plugkill.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let mut uids = (0..MAX_NOT_ROOT)
+            .map(|n| 1000 + (n / MAX_PER_USER) as u32)
+            .chain([0, 2000]);
+        let (st, cfg, bl) = parts(false);
+        accept_connections(
+            listener,
+            move |_: &UnixStream| uids.next(),
+            st,
+            cfg,
+            bl,
+            Arc::new(FakeAuthority::refusing()),
+            Arc::new(file_loads),
+        )
+        .unwrap();
+        let _held: Vec<UnixStream> = (0..MAX_NOT_ROOT)
+            .map(|_| UnixStream::connect(&socket_path).unwrap())
+            .collect();
+
+        let status = send(&socket_path, serde_json::json!({"command": "status"}));
+        assert!(status.get("data").is_some(), "{status}");
+
+        let over = UnixStream::connect(&socket_path).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&over);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["error"], Full::NotRoot.to_string(), "{refused}");
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "closed at once");
+    }
+
+    /// One user other than root cannot hold every place: its ninth
+    /// connection is refused, and another user still gets one.
+    #[test]
+    fn test_one_user_holds_no_more_than_its_share_of_the_places() {
+        let mut places = Places::default();
+        for _ in 0..MAX_PER_USER {
+            places.take(Some(1000)).unwrap();
+        }
+
+        assert_eq!(places.take(Some(1000)), Err(Full::User));
+        assert_eq!(places.take(Some(1001)), Ok(()));
+    }
+
+    /// With every place not kept for root held by other users, a user who
+    /// holds none is refused, root gets each place kept for it, and with all
+    /// places taken root is refused too.
+    #[test]
+    fn test_the_places_kept_for_root_go_to_root_alone() {
+        let mut places = Places::default();
+        for n in 0..MAX_NOT_ROOT {
+            places.take(Some(1000 + (n / MAX_PER_USER) as u32)).unwrap();
+        }
+
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
+        for _ in 0..KEPT_FOR_ROOT {
+            assert_eq!(places.take(Some(0)), Ok(()));
+        }
+        assert_eq!(places.take(Some(0)), Err(Full::All));
+    }
+
+    /// Root has no share of one user to run out of.
+    #[test]
+    fn test_root_may_take_every_place() {
+        let mut places = Places::default();
+        for _ in 0..MAX_CONNECTIONS {
+            assert_eq!(places.take(Some(0)), Ok(()));
+        }
+
+        assert_eq!(places.take(Some(0)), Err(Full::All));
+        assert_eq!(places.take(Some(1000)), Err(Full::All));
+    }
+
+    /// A peer whose uid cannot be read may be anyone but root: all such
+    /// peers share the places of one user, and those kept for root are not
+    /// theirs either.
+    #[test]
+    fn test_a_peer_without_a_readable_uid_counts_as_one_user_other_than_root() {
+        let mut places = Places::default();
+        for _ in 0..MAX_PER_USER {
+            places.take(None).unwrap();
+        }
+        assert_eq!(places.take(None), Err(Full::User));
+
+        for n in MAX_PER_USER..MAX_NOT_ROOT {
+            places.take(Some(1000 + (n / MAX_PER_USER) as u32)).unwrap();
+        }
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
+    }
+
+    /// A place goes back with the slot that holds it, from a handler that
+    /// panics too, and the count of its user goes back with it: a user at its
+    /// share gets a place again once one connection ends, and once every
+    /// slot is gone no user has a count left.
+    #[test]
+    fn test_every_place_given_back_leaves_no_count_behind() {
+        let places = Arc::new(Mutex::new(Places::default()));
+        let mut slots: Vec<Slot> = (0..MAX_PER_USER)
+            .map(|_| Slot::take(&places, Some(1000)).unwrap())
+            .collect();
+        assert!(Slot::take(&places, Some(1000)).is_err());
+        drop(slots.pop());
+        slots.push(Slot::take(&places, Some(1000)).expect("the place went back to its user"));
+        slots.extend((0..KEPT_FOR_ROOT).map(|_| Slot::take(&places, Some(0)).unwrap()));
+        slots.extend((0..3).map(|_| Slot::take(&places, None).unwrap()));
+        let in_handler = Slot::take(&places, Some(1001)).unwrap();
+        let handler = std::thread::spawn(move || {
+            let _slot = in_handler;
+            panic!("a handler that panics still gives its place back");
+        });
+        assert!(handler.join().is_err());
+
+        drop(slots);
+
+        let left = places.lock().unwrap();
+        assert_eq!((left.taken, left.not_root), (0, 0), "{left:?}");
+        assert!(left.per_user.is_empty(), "{left:?}");
+    }
+
+    /// Every refusal starts with the same words, whichever limit it hit, and
+    /// then names that limit.
+    #[test]
+    fn test_every_refusal_says_too_many_connections_and_names_its_limit() {
+        assert_eq!(
+            Full::User.to_string(),
+            "too many connections, at most 8 at a time for one user"
+        );
+        assert_eq!(
+            Full::NotRoot.to_string(),
+            "too many connections, at most 28 at a time for users other than root"
+        );
+        assert_eq!(
+            Full::All.to_string(),
+            "too many connections, at most 32 at a time"
+        );
     }
 
     /// W9: bytes with no newline grew the daemon's heap until it was killed.
@@ -2336,6 +2613,11 @@ mod tests {
             creds.uid,
             nix::unistd::geteuid().as_raw(),
             "peer credentials must be readable, or the kill gate denies everyone"
+        );
+        assert_eq!(
+            peer_uid(&server_side),
+            Some(creds.uid),
+            "the accept loop must read the uid too, or root loses its places"
         );
         // The client is this process, so its pid is ours.
         #[cfg(any(target_os = "linux", target_os = "android"))]
