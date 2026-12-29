@@ -1,5 +1,6 @@
 pub mod allowances;
 pub mod authz;
+pub mod clock;
 pub mod config;
 pub mod display;
 pub mod edid;

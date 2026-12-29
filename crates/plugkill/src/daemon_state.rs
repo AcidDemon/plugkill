@@ -1,4 +1,5 @@
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
+use plugkill_core::clock::BootInstant;
 use plugkill_core::state::DaemonMode;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ const HISTORY_LEN: usize = 50;
 /// violation in learn mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grace {
-    pub until: Instant,
+    pub until: BootInstant,
     pub reason: String,
 }
 
@@ -22,7 +23,7 @@ pub struct Grace {
 /// sequence. `ttl` is the `--for` expiry to hand whatever it admits. Spec B1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingWindow {
-    pub until: Instant,
+    pub until: BootInstant,
     pub ttl: Option<Duration>,
 }
 
@@ -80,7 +81,7 @@ impl Violation {
 pub struct DaemonState {
     pub armed: bool,
     pub mode: DaemonMode,
-    pub disarm_until: Option<Instant>,
+    pub disarm_until: Option<BootInstant>,
     pub started_at: Instant,
     pub violations_logged: u64,
     pub last_poll: Option<Instant>,
@@ -93,13 +94,13 @@ pub struct DaemonState {
     /// socket thread.
     pub kill_pending: Option<String>,
     /// When power went from AC to Battery (for grace period tracking).
-    pub power_unplug_at: Option<Instant>,
+    pub power_unplug_at: Option<BootInstant>,
     /// Whether the trigger-once policy has already fired and needs re-arm.
     pub power_trigger_once_fired: bool,
     /// When network link went down (for grace period tracking).
-    pub network_link_down_at: Option<Instant>,
+    pub network_link_down_at: Option<BootInstant>,
     /// When lid was closed (for grace period tracking).
-    pub lid_close_at: Option<Instant>,
+    pub lid_close_at: Option<BootInstant>,
     /// Set only while the power checker holds back a violation for
     /// `grace_secs`. Cleared when AC returns, when the grace runs out and the
     /// violation fires, while `require_locked` is unmet, and on re-baseline.
@@ -190,10 +191,11 @@ impl DaemonState {
         self.violations.iter()
     }
 
-    /// Returns true if the disarm timeout has expired and the daemon should re-arm.
-    pub fn is_disarm_expired(&self) -> bool {
+    /// Returns true if the disarm timeout has expired at `now` and the daemon
+    /// should re-arm.
+    pub fn is_disarm_expired(&self, now: BootInstant) -> bool {
         match self.disarm_until {
-            Some(deadline) => Instant::now() >= deadline,
+            Some(deadline) => now >= deadline,
             None => false,
         }
     }
@@ -209,7 +211,7 @@ impl DaemonState {
         &mut self,
         id: DeviceRef,
         name: Option<String>,
-        now: Instant,
+        now: BootInstant,
         has_identity: bool,
     ) -> bool {
         let Some(window) = self.pairing.filter(|w| w.until > now) else {
@@ -220,8 +222,11 @@ impl DaemonState {
             return false;
         }
         let selector = id.selector();
-        self.allowances
-            .add(Allowance::new(id, Grant::Paired, now, window.ttl).with_name(name.clone()));
+        let Some(allowance) = Allowance::new(id, Grant::Paired, now, window.ttl) else {
+            log::warn!("not admitting {selector}: its expiry does not fit on the clock");
+            return false;
+        };
+        self.allowances.add(allowance.with_name(name.clone()));
         self.pairing = None;
         log::info!(
             "paired {selector}{}, pairing window closed",
@@ -252,11 +257,15 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn grace_at(now: Instant, secs: u64, reason: &str) -> Grace {
+    fn grace_at(now: BootInstant, secs: u64, reason: &str) -> Grace {
         Grace {
-            until: now + Duration::from_secs(secs),
+            until: after(now, secs),
             reason: reason.to_string(),
         }
+    }
+
+    fn after(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
     }
 
     fn stick(product: &str) -> DeviceRef {
@@ -266,9 +275,9 @@ mod tests {
         })
     }
 
-    fn window_open(st: &mut DaemonState, now: Instant, secs: u64) {
+    fn window_open(st: &mut DaemonState, now: BootInstant, secs: u64) {
         st.pairing = Some(PairingWindow {
-            until: now + Duration::from_secs(secs),
+            until: after(now, secs),
             ttl: None,
         });
     }
@@ -277,7 +286,7 @@ mod tests {
     /// everything plugged in over the next minute.
     #[test]
     fn test_a_pairing_window_admits_one_device_then_closes() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         window_open(&mut st, now, 60);
 
@@ -299,7 +308,7 @@ mod tests {
     /// open for a device this platform can identify.
     #[test]
     fn test_a_window_does_not_admit_a_display_without_connector_data() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         window_open(&mut st, now, 60);
         let display: DeviceRef = "display:SAM:772d:811021873".parse().unwrap();
@@ -313,16 +322,30 @@ mod tests {
     /// G4. A window that runs out admits nothing.
     #[test]
     fn test_a_pairing_window_that_times_out_leaves_no_allowance() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         window_open(&mut st, now, 60);
 
-        assert!(!st.admit_paired(stick("5583"), None, now + Duration::from_secs(61), true));
+        assert!(!st.admit_paired(stick("5583"), None, after(now, 61), true));
 
         assert!(
             st.allowances.is_empty(),
             "a window that runs out admits nothing"
         );
+    }
+
+    #[test]
+    fn test_disarm_expires_at_its_deadline_and_not_before() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        assert!(
+            !st.is_disarm_expired(now),
+            "an armed daemon has no deadline"
+        );
+
+        st.disarm_until = Some(after(now, 3600));
+        assert!(!st.is_disarm_expired(after(now, 3599)));
+        assert!(st.is_disarm_expired(after(now, 3600)));
     }
 
     /// I3. The history is bounded and the oldest entry is the one that goes.
@@ -386,7 +409,7 @@ mod tests {
 
     #[test]
     fn test_soonest_grace_picks_the_earliest_deadline() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(grace_at(now, 40, "AC power removed"));
         st.lid_grace = Some(grace_at(now, 12, "lid closed"));
@@ -399,7 +422,7 @@ mod tests {
 
     #[test]
     fn test_soonest_grace_skips_buses_the_filter_rejects() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(grace_at(now, 40, "AC power removed"));
         st.lid_grace = Some(grace_at(now, 12, "lid closed"));

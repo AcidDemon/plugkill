@@ -6,6 +6,7 @@ use clap::Parser;
 use daemon_state::{DaemonState, Grace, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
+use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{
     self, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
 };
@@ -23,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BANNER: &str = concat!(
     "Plugkill ",
@@ -681,10 +682,10 @@ fn main() {
         // still pending and run one detection pass against the pre-disarm
         // baseline. The guard drops here: capture_baselines below re-locks
         // daemon_state for the power, network and lid baselines.
-        let now = Instant::now();
+        let now = BootInstant::now();
         let (needs_rebaseline, is_armed, remote_kill) = {
             let mut st = daemon_state.lock().unwrap();
-            if !st.armed && st.is_disarm_expired() {
+            if !st.armed && st.is_disarm_expired(now) {
                 info!("disarm timeout expired, re-arming");
                 st.armed = true;
                 st.disarm_until = None;
@@ -900,7 +901,7 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
 fn admit_or_keep(
     state: &Arc<Mutex<DaemonState>>,
     violation: Violation,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     if !violation.appeared {
         return Some(violation);
@@ -927,7 +928,7 @@ fn detect_violations(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     let bl = baselines.read().unwrap();
@@ -1040,7 +1041,7 @@ fn shown(name: &Option<String>) -> String {
 /// The identities of every allowance that has not expired at `now`, lifted out
 /// of the state lock so the bus checkers can consult them without holding it.
 /// Expired entries are already invisible here, before any sweep runs.
-fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: Instant) -> HashSet<DeviceRef> {
+fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: BootInstant) -> HashSet<DeviceRef> {
     daemon_state
         .lock()
         .unwrap()
@@ -1157,7 +1158,7 @@ fn check_pci_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_pci {
@@ -1204,7 +1205,7 @@ fn check_display_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_display {
@@ -1269,6 +1270,7 @@ fn check_power_violation(
         config_arc,
         baselines,
         daemon_state,
+        BootInstant::now,
     )
 }
 
@@ -1281,6 +1283,7 @@ fn check_power_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_power {
@@ -1336,7 +1339,7 @@ fn check_power_violation_with(
                 // not a theft. The time is still recorded: if the session
                 // locks later, the countdown runs from when it came out.
                 if st.power_unplug_at.is_none() {
-                    st.power_unplug_at = Some(Instant::now());
+                    st.power_unplug_at = Some(clock());
                 }
                 // No countdown runs while the lock requirement is unmet.
                 st.power_grace = None;
@@ -1351,7 +1354,7 @@ fn check_power_violation_with(
     }
 
     if cfg.power.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.power.grace_secs);
         match st.power_unplug_at {
             None => {
@@ -1360,18 +1363,20 @@ fn check_power_violation_with(
                     cfg.power.grace_secs
                 );
                 st.power_unplug_at = Some(now);
-                st.power_grace = Some(Grace {
-                    until: now + grace,
-                    reason: "AC power removed".to_string(),
-                });
-                return None;
+                if let Some(until) = grace_until(now, grace, now) {
+                    st.power_grace = Some(Grace {
+                        until,
+                        reason: "AC power removed".to_string(),
+                    });
+                    return None;
+                }
             }
             Some(unplug_time) => {
-                if now.duration_since(unplug_time) < grace {
+                if let Some(until) = grace_until(unplug_time, grace, now) {
                     // Still within grace period. Set rather than keep: a
                     // session that just locked starts its countdown here.
                     st.power_grace = Some(Grace {
-                        until: unplug_time + grace,
+                        until,
                         reason: "AC power removed".to_string(),
                     });
                     return None;
@@ -1382,7 +1387,7 @@ fn check_power_violation_with(
         }
     } else if st.power_unplug_at.is_none() {
         // Nothing is waited out, so the time is only for the log.
-        st.power_unplug_at = Some(Instant::now());
+        st.power_unplug_at = Some(clock());
     }
     st.power_grace = None;
 
@@ -1408,6 +1413,7 @@ fn check_network_violation(
         config_arc,
         baselines,
         daemon_state,
+        BootInstant::now,
     )
 }
 
@@ -1419,6 +1425,7 @@ fn check_network_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_network {
@@ -1460,7 +1467,7 @@ fn check_network_violation_with(
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.network.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.network.grace_secs);
         let reason = format!("link down on {}", change.interface);
         match st.network_link_down_at {
@@ -1470,24 +1477,20 @@ fn check_network_violation_with(
                     change.interface, cfg.network.grace_secs
                 );
                 st.network_link_down_at = Some(now);
-                st.network_grace = Some(Grace {
-                    until: now + grace,
-                    reason,
-                });
-                return None;
+                if let Some(until) = grace_until(now, grace, now) {
+                    st.network_grace = Some(Grace { until, reason });
+                    return None;
+                }
             }
             Some(down_time) => {
-                if now.duration_since(down_time) < grace {
-                    st.network_grace = Some(Grace {
-                        until: down_time + grace,
-                        reason,
-                    });
+                if let Some(until) = grace_until(down_time, grace, now) {
+                    st.network_grace = Some(Grace { until, reason });
                     return None;
                 }
             }
         }
     } else if st.network_link_down_at.is_none() {
-        st.network_link_down_at = Some(Instant::now());
+        st.network_link_down_at = Some(clock());
     }
     st.network_grace = None;
 
@@ -1501,7 +1504,13 @@ fn check_lid_violation(
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
 ) -> Option<String> {
-    check_lid_violation_with(lid::read_lid_state, config_arc, baselines, daemon_state)
+    check_lid_violation_with(
+        lid::read_lid_state,
+        config_arc,
+        baselines,
+        daemon_state,
+        BootInstant::now,
+    )
 }
 
 /// The decision behind `check_lid_violation`, with the logind read handed in
@@ -1512,6 +1521,7 @@ fn check_lid_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_lid {
@@ -1552,22 +1562,24 @@ fn check_lid_violation_with(
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.lid.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.lid.grace_secs);
         match st.lid_close_at {
             None => {
                 info!("lid closed, grace period started ({}s)", cfg.lid.grace_secs);
                 st.lid_close_at = Some(now);
-                st.lid_grace = Some(Grace {
-                    until: now + grace,
-                    reason: "lid closed".to_string(),
-                });
-                return None;
+                if let Some(until) = grace_until(now, grace, now) {
+                    st.lid_grace = Some(Grace {
+                        until,
+                        reason: "lid closed".to_string(),
+                    });
+                    return None;
+                }
             }
             Some(close_time) => {
-                if now.duration_since(close_time) < grace {
+                if let Some(until) = grace_until(close_time, grace, now) {
                     st.lid_grace = Some(Grace {
-                        until: close_time + grace,
+                        until,
                         reason: "lid closed".to_string(),
                     });
                     return None;
@@ -1575,11 +1587,18 @@ fn check_lid_violation_with(
             }
         }
     } else if st.lid_close_at.is_none() {
-        st.lid_close_at = Some(Instant::now());
+        st.lid_close_at = Some(clock());
     }
     st.lid_grace = None;
 
     Some("LID VIOLATION: laptop lid closed".to_string())
+}
+
+/// The deadline of a grace that started at `start`, while it still runs at
+/// `now`. None once it has run out, and also when the deadline does not fit
+/// on the clock, so the violation fires rather than wait forever.
+fn grace_until(start: BootInstant, grace: Duration, now: BootInstant) -> Option<BootInstant> {
+    start.checked_add(grace).filter(|&until| now < until)
 }
 
 /// Handle a violation according to the current daemon mode.
@@ -1784,7 +1803,7 @@ fn capture_baselines(
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
     only_missing: bool,
-    now: Instant,
+    now: BootInstant,
 ) {
     // The poll's own clock reading, so the sweep, this capture and the
     // detection that follows all agree on which allowances are still active.
@@ -2025,20 +2044,20 @@ mod tests {
     }
 
     fn granted(state: &Arc<Mutex<DaemonState>>, id: DeviceRef) {
-        state.lock().unwrap().allowances.add(Allowance::new(
-            id,
-            Grant::Promoted,
-            Instant::now(),
-            None,
-        ));
+        let allowance = Allowance::new(id, Grant::Promoted, BootInstant::now(), None).unwrap();
+        state.lock().unwrap().allowances.add(allowance);
+    }
+
+    fn after(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
     }
 
     /// A state with an open pairing window, which is what `admit_or_keep` is
     /// deciding against.
-    fn window_state(now: Instant, left: Duration) -> Arc<Mutex<DaemonState>> {
+    fn window_state(now: BootInstant, left: Duration) -> Arc<Mutex<DaemonState>> {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.pairing = Some(daemon_state::PairingWindow {
-            until: now + left,
+            until: now.checked_add(left).unwrap(),
             ttl: None,
         });
         Arc::new(Mutex::new(st))
@@ -2132,7 +2151,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&dongle, 1)]));
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2164,7 +2183,7 @@ mod tests {
             [dock.clone(), cable.clone()].into_iter().collect(),
         ));
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         let captured = bl.thunderbolt.expect("the baseline is still there");
         assert!(
@@ -2242,7 +2261,7 @@ mod tests {
     /// not fire on the yank.
     #[test]
     fn test_a_window_admits_only_an_identified_appearance() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let stick = DeviceRef::Usb(usb_id("0781", "5583"));
         let seen = |appeared| {
             Violation::device("USB VIOLATION".to_string(), stick.clone(), None, appeared)
@@ -2315,7 +2334,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_a_pairing_window_allows_the_monitor_a_swap_brought_in() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mine = monitor("SAM", 0x772d, 811_021_873);
         let current =
             display::DisplaySnapshot::from_connectors(vec![attached("DP-1", Some(mine.clone()))]);
@@ -2378,10 +2397,10 @@ mod tests {
     fn test_an_expired_allowance_is_dropped_and_the_device_becomes_a_violation() {
         let cfg = config::Config::default();
         let stick = usb_id("0781", "5583");
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.pairing = Some(daemon_state::PairingWindow {
-            until: now + Duration::from_secs(60),
+            until: after(now, 60),
             ttl: Some(Duration::from_secs(30)),
         });
         assert!(st.admit_paired(DeviceRef::Usb(stick.clone()), None, now, true));
@@ -2394,7 +2413,7 @@ mod tests {
             None
         );
 
-        let later = now + Duration::from_secs(31);
+        let later = after(now, 31);
         assert_eq!(st.allowances.sweep(later).len(), 1, "the expiry drops it");
         let gone: HashSet<_> = st.allowances.active(later).map(|a| a.id.clone()).collect();
         assert_eq!(
@@ -2479,7 +2498,7 @@ mod tests {
     fn running_grace(state: &Arc<Mutex<DaemonState>>, reason: &str) {
         let mut st = state.lock().unwrap();
         st.power_grace = Some(Grace {
-            until: Instant::now() + Duration::from_secs(60),
+            until: after(BootInstant::now(), 60),
             reason: reason.to_string(),
         });
         st.network_grace = st.power_grace.clone();
@@ -2540,6 +2559,7 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
         );
         assert_eq!(fired, None, "the grace period must hold the kill back");
         assert!(
@@ -2547,8 +2567,14 @@ mod tests {
             "unplugging must start a countdown the status can report"
         );
 
-        let fired =
-            check_power_violation_with(|| PowerState::Ac, || None, &config, &baselines, &state);
+        let fired = check_power_violation_with(
+            || PowerState::Ac,
+            || None,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.power_grace.is_none(), "AC restored must clear the grace");
@@ -2570,6 +2596,7 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
         );
 
         assert_eq!(fired, None);
@@ -2596,6 +2623,7 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
         );
 
         assert_eq!(fired, None, "an unlocked session is a present user");
@@ -2616,7 +2644,8 @@ mod tests {
                 bl.power = Some(PowerState::Ac)
             });
         running_grace(&state, "AC power removed");
-        state.lock().unwrap().power_unplug_at = Some(Instant::now() - Duration::from_secs(61));
+        let t0 = BootInstant::now();
+        state.lock().unwrap().power_unplug_at = Some(t0);
 
         let fired = check_power_violation_with(
             || PowerState::Battery,
@@ -2624,6 +2653,7 @@ mod tests {
             &config,
             &baselines,
             &state,
+            move || after(t0, 61),
         );
 
         assert!(
@@ -2644,13 +2674,23 @@ mod tests {
         let (config, baselines, state) =
             grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().network_grace.is_some());
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "up")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "up")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.network_grace.is_none(), "a restored link clears it");
@@ -2659,8 +2699,13 @@ mod tests {
 
         config.write().unwrap().network.policy = NetworkPolicy::Monitor;
         running_grace(&state, "link down on eth0");
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None);
         assert!(
             state.lock().unwrap().network_grace.is_none(),
@@ -2678,10 +2723,16 @@ mod tests {
         let (config, baselines, state) =
             grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
         running_grace(&state, "link down on eth0");
-        state.lock().unwrap().network_link_down_at = Some(Instant::now() - Duration::from_secs(61));
+        let t0 = BootInstant::now();
+        state.lock().unwrap().network_link_down_at = Some(t0);
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 61),
+        );
 
         assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
         assert!(state.lock().unwrap().network_grace.is_none());
@@ -2697,11 +2748,23 @@ mod tests {
         cfg.lid.grace_secs = 60;
         let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
 
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().lid_grace.is_some());
 
-        let fired = check_lid_violation_with(|| LidState::Open, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Open,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.lid_grace.is_none(), "reopening clears the countdown");
@@ -2710,7 +2773,13 @@ mod tests {
 
         config.write().unwrap().lid.policy = LidPolicy::Monitor;
         running_grace(&state, "lid closed");
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+        );
         assert_eq!(fired, None);
         assert!(
             state.lock().unwrap().lid_grace.is_none(),
@@ -2720,10 +2789,55 @@ mod tests {
         config.write().unwrap().lid.policy = LidPolicy::Kill;
         baselines.write().unwrap().lid = Some(LidState::Open);
         running_grace(&state, "lid closed");
-        state.lock().unwrap().lid_close_at = Some(Instant::now() - Duration::from_secs(61));
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let t0 = BootInstant::now();
+        state.lock().unwrap().lid_close_at = Some(t0);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 61),
+        );
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
         assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// The lid shuts, the machine suspends, and it resumes an hour later with
+    /// the lid still shut. The monotonic clock stood still, the boot clock
+    /// did not, and the grace is over on the first poll after resume.
+    #[test]
+    fn test_a_lid_grace_runs_out_across_a_suspend() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 60;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
+        let mono_before = std::time::Instant::now();
+        let t0 = BootInstant::now();
+
+        let fired =
+            check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state, || t0);
+        assert_eq!(fired, None, "the grace period holds the kill back");
+
+        let resumed = after(t0, 3600);
+        let fired =
+            check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state, || resumed);
+        assert!(mono_before.elapsed() < Duration::from_secs(60));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    #[test]
+    fn test_a_grace_whose_deadline_overflows_is_over() {
+        let t0 = BootInstant::now();
+        assert_eq!(grace_until(t0, Duration::MAX, t0), None);
+        assert_eq!(
+            grace_until(t0, Duration::from_secs(60), t0),
+            Some(after(t0, 60))
+        );
+        assert_eq!(
+            grace_until(t0, Duration::from_secs(60), after(t0, 60)),
+            None
+        );
     }
 
     #[test]
@@ -2732,7 +2846,7 @@ mod tests {
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
         let mut bl = empty_baselines();
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         assert!(
             bl.display.is_some(),
@@ -2748,7 +2862,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.display = Some(sentinel_display_baseline());
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         assert_eq!(
             bl.display,
@@ -2765,14 +2879,14 @@ mod tests {
         bl.display = Some(sentinel_display_baseline());
 
         cfg.general.watch_display = false;
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
         assert_eq!(
             bl.display, None,
             "a bus switched off by reload must lose its baseline"
         );
 
         cfg.general.watch_display = true;
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
         assert!(
             bl.display.is_some(),
             "switching a bus back on must capture a baseline"
@@ -2875,7 +2989,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.display = Some(sentinel_display_baseline());
 
-        capture_baselines(&cfg, &mut bl, &state, false, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, false, BootInstant::now());
 
         assert_ne!(bl.display, Some(sentinel_display_baseline()));
     }
@@ -2932,7 +3046,7 @@ mod tests {
         let baselines = Arc::new(RwLock::new(bl));
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        let result = check_display_violation(&config_arc, &baselines, &state, Instant::now());
+        let result = check_display_violation(&config_arc, &baselines, &state, BootInstant::now());
 
         let v = result.expect("sentinel baseline must never match a real capture");
         assert_eq!(
@@ -2962,7 +3076,7 @@ mod tests {
         let baselines = Arc::new(RwLock::new(bl));
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        let result = check_display_violation(&config_arc, &baselines, &state, Instant::now());
+        let result = check_display_violation(&config_arc, &baselines, &state, BootInstant::now());
 
         assert!(
             result.is_none(),

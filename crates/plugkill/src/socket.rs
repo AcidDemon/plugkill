@@ -4,6 +4,7 @@ use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
     ACTION_ALLOW, ACTION_DISARM, ACTION_LEARN, ACTION_RELOAD, Authority, Authorization, Caller,
 };
+use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{Config, LidPolicy, NetworkPolicy, PowerPolicy};
 use plugkill_core::ipc::{AUTH_REQUIRED_ERROR, Request, Response, format_duration};
 use plugkill_core::lid::{self, LidState};
@@ -19,7 +20,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Spawn a background thread that accepts connections on the Unix domain socket
 /// and dispatches commands.
@@ -419,7 +420,7 @@ fn lid_state_key(state: LidState) -> &'static str {
 /// A disarmed daemon reports none, because its poll loop is not counting. A
 /// bus a reload switched off, or to the monitor policy, reports none either,
 /// so a grace its checker will never finish cannot show up as a countdown.
-fn pending_violation_json(st: &DaemonState, cfg: &Config, now: Instant) -> serde_json::Value {
+fn pending_violation_json(st: &DaemonState, cfg: &Config, now: BootInstant) -> serde_json::Value {
     if !st.armed {
         return serde_json::Value::Null;
     }
@@ -494,14 +495,10 @@ fn handle_status(
     let st = state.lock().unwrap();
 
     let uptime_secs = st.started_at.elapsed().as_secs();
-    let disarm_remaining_secs = st.disarm_until.map(|deadline| {
-        let now = Instant::now();
-        if deadline > now {
-            (deadline - now).as_secs()
-        } else {
-            0
-        }
-    });
+    let now = BootInstant::now();
+    let disarm_remaining_secs = st
+        .disarm_until
+        .map(|deadline| deadline.saturating_duration_since(now).as_secs());
 
     let usb_devices = bl.usb.as_ref().map(|s| s.len()).unwrap_or(0);
     let thunderbolt_devices = bl.thunderbolt.as_ref().map(|s| s.len()).unwrap_or(0);
@@ -513,7 +510,6 @@ fn handle_status(
         .map(|now| links_down(now, bl.network.as_ref()));
 
     let last_poll_ms_ago = st.last_poll.map(|t| t.elapsed().as_millis() as u64);
-    let now = Instant::now();
     let pending_violation = pending_violation_json(&st, &cfg, now);
     let allowances = allowances_json(&st.allowances, now);
     let pairing_window_secs_left = st
@@ -841,9 +837,12 @@ fn handle_disarm(
         ));
     }
 
+    let Some(until) = BootInstant::now().checked_add(Duration::from_secs(timeout_secs)) else {
+        return Response::err("timeout_secs does not fit on the clock");
+    };
     let mut st = state.lock().unwrap();
     st.armed = false;
-    st.disarm_until = Some(Instant::now() + Duration::from_secs(timeout_secs));
+    st.disarm_until = Some(until);
     info!(
         "daemon disarmed for {} by {}",
         format_duration(timeout_secs),
@@ -950,7 +949,7 @@ fn named(name: &Option<String>) -> String {
 }
 
 /// The active allowances as `status` reports them (D2).
-fn allowances_json(table: &AllowanceTable, now: Instant) -> serde_json::Value {
+fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Value {
     table
         .active(now)
         .map(|a| {
@@ -995,10 +994,15 @@ fn handle_pair(
         }));
     }
 
-    st.pairing = Some(PairingWindow {
-        until: Instant::now() + Duration::from_secs(window_secs),
-        ttl,
-    });
+    let Some(until) = BootInstant::now().checked_add(Duration::from_secs(window_secs)) else {
+        return Response::err("window_secs does not fit on the clock");
+    };
+    // A device admitted at the last moment of the window must still get an
+    // expiry, so refuse here rather than at admission.
+    if ttl.is_some_and(|d| until.checked_add(d).is_none()) {
+        return Response::err("for_secs does not fit on the clock");
+    }
+    st.pairing = Some(PairingWindow { until, ttl });
     info!(
         "pairing window open for {} by {}",
         format_duration(window_secs),
@@ -1041,9 +1045,10 @@ fn handle_allow_last(
     }
 
     let selector = id.selector();
-    let allowance =
-        Allowance::new(id, Grant::Promoted, Instant::now(), ttl).with_name(last.name.clone());
-    st.allowances.add(allowance);
+    let Some(allowance) = Allowance::new(id, Grant::Promoted, BootInstant::now(), ttl) else {
+        return Response::err("for_secs does not fit on the clock");
+    };
+    st.allowances.add(allowance.with_name(last.name.clone()));
     info!(
         "allowed {selector}{} promoted from the last violation, asked for by {}",
         named(&last.name),
@@ -2192,6 +2197,57 @@ mod tests {
         assert_eq!(data["disarm_until_secs"], 90);
     }
 
+    /// An hour's disarm, then the lid shut for two hours. The monotonic clock
+    /// did not move during the suspend, the boot clock did, and the daemon
+    /// re-arms on the boot clock.
+    #[test]
+    fn test_a_disarm_runs_out_across_a_suspend() {
+        let st = state();
+        let mono_before = std::time::Instant::now();
+        assert!(handle_disarm(&st, 3600, Some(1000)).ok);
+
+        let resumed = BootInstant::now()
+            .checked_add(Duration::from_secs(7200))
+            .unwrap();
+        assert!(mono_before.elapsed() < Duration::from_secs(3600));
+        assert!(st.lock().unwrap().is_disarm_expired(resumed));
+    }
+
+    #[test]
+    fn test_a_pairing_window_runs_out_across_a_suspend() {
+        let st = state();
+        let mono_before = std::time::Instant::now();
+        assert!(handle_pair(&st, 60, None, Some(1000)).ok);
+
+        let resumed = BootInstant::now()
+            .checked_add(Duration::from_secs(120))
+            .unwrap();
+        assert!(mono_before.elapsed() < Duration::from_secs(60));
+        let mut guard = st.lock().unwrap();
+        assert!(!guard.admit_paired(usb_ref(), None, resumed, true));
+        assert!(guard.allowances.is_empty());
+    }
+
+    /// An expiry past the end of the clock is refused with an error. It used
+    /// to panic on the socket thread while it held the state lock.
+    #[test]
+    fn test_an_expiry_that_overflows_the_clock_is_refused() {
+        let st = state();
+        seen(&st, usb_ref(), "Kingston DataTraveler");
+
+        let pair = handle_pair(&st, 60, Some(u64::MAX), Some(1000));
+        assert!(!pair.ok);
+        assert!(pair.error.unwrap().contains("for_secs"));
+
+        let allow = handle_allow_last(&st, Some(u64::MAX), Some(1000), true);
+        assert!(!allow.ok);
+        assert!(allow.error.unwrap().contains("for_secs"));
+
+        let guard = st.lock().expect("the state lock is not poisoned");
+        assert!(guard.pairing.is_none());
+        assert!(guard.allowances.is_empty());
+    }
+
     /// Power, network and lid watched under policies that can fire.
     fn kill_policies_watched() -> Config {
         let mut cfg = Config::default();
@@ -2204,9 +2260,9 @@ mod tests {
         cfg
     }
 
-    fn grace_at(now: Instant, secs: u64, reason: &str) -> Grace {
+    fn grace_at(now: BootInstant, secs: u64, reason: &str) -> Grace {
         Grace {
-            until: now + Duration::from_secs(secs),
+            until: now.checked_add(Duration::from_secs(secs)).unwrap(),
             reason: reason.to_string(),
         }
     }
@@ -2214,13 +2270,13 @@ mod tests {
     #[test]
     fn test_pending_violation_is_null_without_a_grace() {
         let st = DaemonState::new_for_test(DaemonMode::Enforce);
-        let value = pending_violation_json(&st, &kill_policies_watched(), Instant::now());
+        let value = pending_violation_json(&st, &kill_policies_watched(), BootInstant::now());
         assert!(value.is_null(), "{value}");
     }
 
     #[test]
     fn test_pending_violation_reports_the_soonest_grace() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.network_grace = Some(grace_at(now, 40, "link down on eth0"));
         st.lid_grace = Some(grace_at(now, 12, "lid closed"));
@@ -2235,7 +2291,7 @@ mod tests {
 
     #[test]
     fn test_pending_violation_is_null_while_disarmed() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(grace_at(now, 30, "AC power removed"));
         st.armed = false;
@@ -2250,7 +2306,7 @@ mod tests {
 
     #[test]
     fn test_pending_violation_ignores_an_unwatched_or_monitor_bus() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.lid_grace = Some(grace_at(now, 5, "lid closed"));
         st.network_grace = Some(grace_at(now, 8, "link down on eth0"));
@@ -2266,10 +2322,10 @@ mod tests {
 
     #[test]
     fn test_pending_violation_rounds_seconds_up() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(Grace {
-            until: now + Duration::from_millis(1500),
+            until: now.checked_add(Duration::from_millis(1500)).unwrap(),
             reason: "AC power removed".to_string(),
         });
 
