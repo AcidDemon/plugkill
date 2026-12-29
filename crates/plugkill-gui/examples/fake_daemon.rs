@@ -208,7 +208,7 @@ impl Fake {
         fn bus(watched: bool, entries: Vec<Value>, more: u64) -> Value {
             json!({"watched": watched, "entries": entries, "more": more})
         }
-        /// An entry with a topology path, the shape K2a added.
+        /// An entry with a topology path, the object shape, not the bare line.
         fn dev(text: &str, path: &str) -> Value {
             json!({"text": text, "path": path})
         }

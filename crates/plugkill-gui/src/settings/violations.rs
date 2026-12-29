@@ -1,4 +1,4 @@
-//! The violations panel: what the daemon refused, newest first (E1 to E4).
+//! The violations panel: what the daemon refused, newest first.
 //!
 //! The daemon keeps the last 50 in memory and drops them on restart, so the
 //! panel says that out loud. An empty table would otherwise read as "nothing
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// What the table is, said where the table would be (E4).
+/// What the table is, said where the table would be.
 const KEPT_IN_MEMORY: &str = "The daemon keeps the last 50 violations in memory. \
      Nothing is written to disk, and the history is cleared when it restarts.";
 
@@ -38,7 +38,7 @@ struct Row {
     pub identity: String,
     pub message: String,
     /// The canonical `<bus>:<identity>` selector, when there is a device. Only
-    /// a row with one carries the two actions (E3).
+    /// a row with one carries the two actions.
     pub selector: Option<String>,
     /// `allow_last` promotes the daemon's most recent violation, so only the
     /// newest row can offer it, and only when it names a device.
@@ -47,7 +47,7 @@ struct Row {
 
 /// The table as the daemon sent it: newest first, in its order, never sorted
 /// here. `attached` is what the devices reply knows, for the rows the daemon
-/// named nothing on (K1).
+/// named nothing on.
 fn rows(violations: &Violations, now_unix: u64, attached: &BTreeMap<String, Attached>) -> Vec<Row> {
     violations
         .iter()
@@ -66,7 +66,7 @@ fn rows(violations: &Violations, now_unix: u64, attached: &BTreeMap<String, Atta
 
 /// The device column: the name with its selector behind it, and for a row the
 /// daemon named nothing on, the selector with what the devices reply calls it,
-/// or a note that it is not attached (K1). Never a bare id on its own, and
+/// or a note that it is not attached. Never a bare id on its own, and
 /// empty only for an event that identifies nothing.
 fn identity(
     name: Option<&str>,
@@ -122,13 +122,13 @@ pub struct ViolationsPanel {
     /// ages do not, so these are written in place on the ticks that rebuild
     /// nothing.
     ages: RefCell<Vec<gtk::Label>>,
-    /// What the devices reply last said, for the names beside the ids (K1).
+    /// What the devices reply last said, for the names beside the ids.
     attached: RefCell<BTreeMap<String, Attached>>,
     /// How many of each identity that reply listed, so the whitelist action
-    /// can raise an entry's count without passing what is attached (K2b).
+    /// can raise an entry's count without passing what is attached.
     instances: RefCell<HashMap<String, u32>>,
     /// The whitelist action goes through the editor, the same way the devices
-    /// panel's does (D2, E3).
+    /// panel's does.
     editor: Rc<EditorPanel>,
     commands: async_channel::Sender<Command>,
 }
@@ -243,7 +243,7 @@ impl ViolationsPanel {
             let editor = self.editor.clone();
             let notice = self.notice.clone();
             // The same ceiling the devices panel uses: a second device of one
-            // model raises the entry, and never past what is plugged in (K2b).
+            // model raises the entry, and never past what is plugged in.
             let present = self.instances.borrow().get(&selector).copied().unwrap_or(1);
             whitelist.connect_clicked(move |_| {
                 let refused = editor.add_whitelist_entry(&selector, present).err();
@@ -264,12 +264,12 @@ impl ViolationsPanel {
             ));
             let commands = self.commands.clone();
             allow.connect_clicked(move |_| {
-                // No expiry: an allowance dies with the daemon anyway (E4).
+                // No expiry: an allowance dies with the daemon anyway.
                 let _ = commands.try_send(Command::AllowLast { for_secs: None });
             });
             head.append(&allow);
         } else if row.selector.is_some() {
-            // E3 asks every identified row for both actions, and the protocol
+            // Every identified row should offer both actions, and the protocol
             // has no allow-by-selector. Say where the second one went.
             let why = gtk::Label::builder()
                 .label("runtime allow is only offered on the newest violation")
@@ -311,7 +311,7 @@ impl Panel for ViolationsPanel {
 
     fn update(&self, data: &PanelData) {
         // A device plugged or unplugged changes what the rows can be named,
-        // so the table is redrawn for that too (K1).
+        // so the table is redrawn for that too.
         let mut renamed = false;
         if let Some(devices) = data.devices {
             self.instances.replace(devices::instances(devices));
@@ -356,7 +356,7 @@ mod tests {
 
     /// A reply that listed both bus trees in full and found nothing on them.
     /// The bare bus markers are what let a row say a device is not connected
-    /// rather than merely unlisted (K1).
+    /// rather than merely unlisted.
     fn nothing() -> BTreeMap<String, Attached> {
         BTreeMap::from([
             ("usb:".to_string(), Attached::default()),
@@ -404,7 +404,7 @@ mod tests {
         let mut v = device(1);
         v.name = None;
         // Nothing matching is attached: the row says so rather than showing a
-        // bare id with a blank beside it (K1).
+        // bare id with a blank beside it.
         assert_eq!(
             rows(&vec![v.clone()], 1, &nothing())[0].identity,
             format!("{} (usb:1050:0407)", devices::NOT_CONNECTED)

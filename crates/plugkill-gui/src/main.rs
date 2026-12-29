@@ -209,7 +209,7 @@ fn main() -> glib::ExitCode {
         let failed = failed.clone();
         app.connect_activate(move |app| {
             if start(app, socket_path.clone()) {
-                // ponytail: the application lives as long as the tray; Quit tray
+                // The application lives as long as the tray; Quit tray
                 // ends it through app.quit(), so the hold is never released.
                 std::mem::forget(app.hold());
             } else {

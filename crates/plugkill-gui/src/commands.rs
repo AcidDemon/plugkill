@@ -287,7 +287,7 @@ mod tests {
 
     #[test]
     fn test_a_refused_grant_reads_as_authentication_not_failure() {
-        // F3: pair and allow-last are gated, so the panel has to word a
+        // Pair and allow-last are gated, so the panel has to word a
         // refusal the way the dashboard does.
         let pair = Command::Pair {
             window_secs: 300,

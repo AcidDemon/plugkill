@@ -1,5 +1,5 @@
 //! The allowances panel: what the daemon is letting through right now, and
-//! the commands that change it. Spec F1 to F3.
+//! the commands that change it.
 //!
 //! The table is the daemon's own answer, read off the status response. Nothing
 //! here writes it: a button sends a command and the next status says what
@@ -20,7 +20,7 @@ pub struct Row {
     pub selector: String,
     pub bus: String,
     /// The name the daemon knew when it granted this, what the devices reply
-    /// calls the device now, or why there is neither (K1). Never empty.
+    /// calls the device now, or why there is neither. Never empty.
     pub name: String,
     /// How it was granted: paired, or promoted from a violation.
     pub granted: String,
@@ -47,8 +47,8 @@ fn text(entry: &serde_json::Value, key: &str) -> String {
         .to_string()
 }
 
-/// The table as the daemon reports it (F1). `attached` is what the devices
-/// reply knows, for the rows the daemon recorded no name on (K1).
+/// The table as the daemon reports it. `attached` is what the devices
+/// reply knows, for the rows the daemon recorded no name on.
 pub fn rows(status: Option<&Status>, attached: &BTreeMap<String, Attached>) -> Vec<Row> {
     list(status)
         .iter()
@@ -82,8 +82,7 @@ fn same_rows(a: &[Row], b: &[Row]) -> bool {
         })
 }
 
-/// The selectors alone, for the devices panel to mark what is already covered
-/// (D3).
+/// The selectors alone, for the devices panel to mark what is already covered.
 pub fn selectors(status: Option<&Status>) -> Vec<String> {
     list(status)
         .iter()
@@ -91,7 +90,7 @@ pub fn selectors(status: Option<&Status>) -> Vec<String> {
         .collect()
 }
 
-/// What the pairing controls say about themselves (F3).
+/// What the pairing controls say about themselves.
 fn pairing_line(status: Option<&Status>) -> String {
     match status
         .and_then(|s| s.rest.get("pairing_window_secs_left"))
@@ -138,7 +137,7 @@ pub struct AllowancesPanel {
     /// The last table drawn. The poll ticks once a second and the table
     /// changes far less often, so it is only rebuilt when it differs.
     shown: RefCell<Option<Vec<Row>>>,
-    /// What the devices reply last said, for the names beside the ids (K1).
+    /// What the devices reply last said, for the names beside the ids.
     attached: RefCell<BTreeMap<String, Attached>>,
     /// The age and expiry label of each drawn row, in row order. They are
     /// written in place on the ticks that change nothing else.
@@ -312,7 +311,7 @@ impl Panel for AllowancesPanel {
 
     /// Why the last command did not run, or None once one did. The table is
     /// the daemon's word and is not touched here, so a refused pair leaves it
-    /// showing what the daemon still holds (F3).
+    /// showing what the daemon still holds.
     fn set_notice(&self, text: Option<&str>) {
         self.notice.set_label(text.unwrap_or_default());
         self.notice.set_visible(text.is_some());
@@ -334,7 +333,7 @@ mod tests {
 
     /// A reply that listed both bus trees in full and found nothing on them.
     /// The bare bus markers are what let a row say a device is not connected
-    /// rather than merely unlisted (K1).
+    /// rather than merely unlisted.
     fn nothing() -> BTreeMap<String, Attached> {
         BTreeMap::from([
             ("usb:".to_string(), Attached::default()),
