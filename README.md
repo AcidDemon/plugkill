@@ -457,7 +457,7 @@ sysrc plugkill_enable=YES
 service plugkill start
 ```
 
-Test with `plugkill_flags="--dry-run"` in `/etc/rc.conf` first, or run `plugkill --dry-run` by hand. Set `plugkill_socket_group` to a group name to pass `--socket-group` to plugkill, making the control socket accessible to that group. The rc script sends the daemon's output to syslog at the `authpriv` facility under the `plugkill` tag, so warnings go to `/var/log/auth.log`, which only root can read. The relay has its own script at `freebsd/rc.d/plugkill-relay` with the `plugkill_relay_enable` knob; its output goes to `/var/log/auth.log` under the `plugkill_relay` tag.
+Test with `plugkill_flags="--dry-run"` in `/etc/rc.conf` first, or run `plugkill --dry-run` by hand. Set `plugkill_socket_group` to a group name to pass `--socket-group` to plugkill, making the control socket accessible to that group. The rc script sends the daemon's output to syslog at the `authpriv` facility under the `plugkill` tag, so warnings go to `/var/log/auth.log`, which only root can read. The copy in `/var/log/auth.log` and the rotated copies next to it, `/var/log/auth.log.0.bz2` through `/var/log/auth.log.6.bz2`, stay after `melt_self`. To remove them, list them in `files_to_remove` under `[destruction]`; the kill sequence shreds that list first, and a file that does not exist costs one error line and nothing more. The relay has its own script at `freebsd/rc.d/plugkill-relay` with the `plugkill_relay_enable` knob; its output goes to `/var/log/auth.log` under the `plugkill_relay` tag.
 
 Config lives in `/usr/local/etc/plugkill` and the control socket in `/var/run/plugkill`.
 
