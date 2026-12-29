@@ -121,7 +121,13 @@ jobs:
             # The only job that compiles the FreeBSD-only blocks: the flake
             # builds Linux alone. dead_code is denied in the workspace lints,
             # so this build fails on an item those blocks stopped reaching.
-            cargo build
+            echo "::notice title=FreeBSD toolchain (temporary)::$(rustc --version 2>&1) / $(uname -r)"
+            cargo build > /tmp/build.log 2>&1 || {
+              cat /tmp/build.log
+              echo "::error title=cargo build (temporary)::$(grep -E -A6 '^(error|warning)' /tmp/build.log | head -n 40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              exit 101
+            }
+            cat /tmp/build.log
             # The two --list-devices tests need real sysfs and don't apply here.
             cargo test -- \
               --skip=test_list_devices_no_root \
