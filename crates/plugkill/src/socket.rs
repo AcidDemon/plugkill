@@ -108,6 +108,7 @@ pub fn start_socket_listener(
                                     &config,
                                     &baselines,
                                     authority.as_ref(),
+                                    CONNECTION_LIFETIME,
                                 ) {
                                     warn!("socket connection error: {e}");
                                 }
@@ -364,8 +365,9 @@ fn handle_connection(
     config: &Arc<RwLock<Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     authority: &dyn Authority,
+    lifetime: Duration,
 ) -> std::io::Result<()> {
-    let closes_at = Instant::now() + CONNECTION_LIFETIME;
+    let closes_at = Instant::now() + lifetime;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
     // Read once here: handle_request no longer has the stream to ask. The
@@ -381,6 +383,10 @@ fn handle_connection(
     let mut buf = Vec::with_capacity(MAX_REQUEST_LINE + 1);
 
     loop {
+        // Deadline guards reads from the socket, not lines already buffered.
+        if Instant::now() >= closes_at {
+            break;
+        }
         match read_request_line(&mut reader, &mut buf) {
             Ok(Line::Request) => {}
             Ok(Line::Closed) => break,
@@ -2050,7 +2056,14 @@ mod tests {
             .unwrap();
         let probe = server.try_clone().unwrap();
         let handler = std::thread::spawn(move || {
-            handle_connection(server, &st, &cfg, &bl, &FakeAuthority::refusing())
+            handle_connection(
+                server,
+                &st,
+                &cfg,
+                &bl,
+                &FakeAuthority::refusing(),
+                CONNECTION_LIFETIME,
+            )
         });
 
         (&client)
@@ -2073,6 +2086,50 @@ mod tests {
             .join()
             .unwrap()
             .expect("the client closing ends the connection cleanly");
+    }
+
+    /// Lines sent in one write wait in the reader's buffer, out of reach of
+    /// the deadline on the stream. The request being handled when the
+    /// lifetime ends gets its answer; the one behind it is not run.
+    #[test]
+    fn test_no_buffered_request_runs_after_the_lifetime() {
+        let (st, cfg, bl) = parts(false);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (&client)
+            .write_all(b"{\"command\":\"violations\"}\n{\"command\":\"violations\"}\n")
+            .unwrap();
+        // The first request waits on this until the lifetime is over.
+        let held = st.lock().unwrap();
+        let handler = {
+            let st = Arc::clone(&st);
+            std::thread::spawn(move || {
+                handle_connection(
+                    server,
+                    &st,
+                    &cfg,
+                    &bl,
+                    &FakeAuthority::refusing(),
+                    Duration::from_millis(300),
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(600));
+        drop(held);
+
+        let answers: Vec<String> = BufReader::new(&client)
+            .lines()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert!(answers[0].contains("\"ok\":true"), "{answers:?}");
+        handler
+            .join()
+            .unwrap()
+            .expect("the end of the lifetime ends the connection cleanly");
     }
 
     fn state() -> Arc<Mutex<DaemonState>> {
