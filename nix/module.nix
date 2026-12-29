@@ -8,10 +8,20 @@ flake:
 let
   cfg = config.services.plugkill;
   tomlFormat = pkgs.formats.toml { };
+  # The relay module is optional: `or` covers a system that does not import it.
+  relayCfg = config.services.plugkill-relay or { };
   # requireAuth is an option rather than a settings key, so it is written into
-  # the generated config here.
+  # the generated config here. So is the relay's notify socket, when the relay
+  # runs on this machine.
   configFile = tomlFormat.generate "plugkill-config.toml" (
-    lib.recursiveUpdate cfg.settings { general.require_auth = cfg.requireAuth; }
+    lib.recursiveUpdate cfg.settings {
+      general = {
+        require_auth = cfg.requireAuth;
+      }
+      // lib.optionalAttrs (relayCfg.enable or false) {
+        relay_socket = relayCfg.notifySocket;
+      };
+    }
   );
   defaultPackage = flake.packages.${pkgs.stdenv.hostPlatform.system}.default;
 

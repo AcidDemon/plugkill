@@ -1,4 +1,4 @@
-use crate::config::{Config, PeerConfig};
+use crate::config::{Config, PeerConfig, RetryConfig};
 use crate::crypto;
 use crate::protocol::{self, PacketType};
 use crate::resolve::Resolver;
@@ -22,106 +22,147 @@ pub fn fan_out(
     reason: &str,
     exclude_pubkey: Option<&[u8; 32]>,
 ) -> FanOutResult {
-    let socket = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(e) => {
-            error!("failed to bind UDP socket: {e}");
-            let timed_out = config.peers.iter().map(|p| p.name.clone()).collect();
+    FanOut::start(config, private_key, our_pubkey, reason, exclude_pubkey).finish()
+}
+
+/// A KILL whose first round is out. `finish` waits for the ACKs and resends;
+/// it owns everything it needs, so it can run on another thread.
+pub struct FanOut {
+    socket: Option<UdpSocket>,
+    retry: RetryConfig,
+    peers: Vec<PeerConfig>,
+    nonce: [u8; 16],
+    packet: Vec<u8>,
+    resolver: Resolver,
+    pending: HashMap<String, PeerConfig>,
+}
+
+impl FanOut {
+    /// Sign the KILL and send it once to every peer that has an address.
+    pub fn start(
+        config: &Config,
+        private_key: &[u8; 32],
+        our_pubkey: &[u8; 32],
+        reason: &str,
+        exclude_pubkey: Option<&[u8; 32]>,
+    ) -> FanOut {
+        let socket = UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+            s.set_nonblocking(true)?;
+            Ok(s)
+        });
+        let socket = match socket {
+            Ok(s) => Some(s),
+            Err(e) => {
+                error!("failed to bind UDP socket: {e}");
+                None
+            }
+        };
+
+        let nonce = crypto::random_nonce();
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let packet = protocol::serialize(
+            PacketType::Kill,
+            timestamp,
+            &nonce,
+            our_pubkey,
+            reason,
+            |msg| crypto::sign(private_key, msg),
+        );
+
+        let mut pending = HashMap::new();
+        for peer in &config.peers {
+            if peer.addresses.is_empty() {
+                continue;
+            }
+            if let Some(exclude) = exclude_pubkey
+                && let Ok(pk) = peer.decode_pubkey()
+                && pk == *exclude
+            {
+                continue;
+            }
+            pending.insert(peer.name.clone(), peer.clone());
+        }
+
+        let mut fan = FanOut {
+            socket,
+            retry: config.retry.clone(),
+            peers: config.peers.clone(),
+            nonce,
+            packet,
+            resolver: Resolver::new(),
+            pending,
+        };
+
+        if let Some(socket) = &fan.socket {
+            for peer in fan.pending.values() {
+                send_to_peer(socket, &mut fan.resolver, peer, &fan.packet);
+            }
+        }
+        fan
+    }
+
+    /// Wait for ACKs and resend to the peers that have not answered. Blocking.
+    pub fn finish(mut self) -> FanOutResult {
+        let Some(socket) = self.socket.take() else {
             return FanOutResult {
                 acked: vec![],
-                timed_out,
+                timed_out: self.peers.iter().map(|p| p.name.clone()).collect(),
+            };
+        };
+
+        if self.pending.is_empty() {
+            return FanOutResult {
+                acked: vec![],
+                timed_out: vec![],
             };
         }
-    };
-    socket
-        .set_nonblocking(true)
-        .expect("failed to set nonblocking");
 
-    let nonce = crypto::random_nonce();
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+        let mut acked: HashSet<String> = HashSet::new();
+        let ack_timeout = Duration::from_millis(self.retry.ack_timeout_ms);
+        let mut recv_buf = [0u8; protocol::MAX_PACKET_SIZE];
 
-    let packet = protocol::serialize(
-        PacketType::Kill,
-        timestamp,
-        &nonce,
-        our_pubkey,
-        reason,
-        |msg| crypto::sign(private_key, msg),
-    );
+        for retry in 0..=self.retry.max_retries {
+            let deadline = Instant::now() + ack_timeout;
 
-    let mut resolver = Resolver::new();
-    let mut pending_peers: HashMap<String, &PeerConfig> = HashMap::new();
-    let mut acked: HashSet<String> = HashSet::new();
-
-    for peer in &config.peers {
-        if peer.addresses.is_empty() {
-            continue;
-        }
-        if let Some(exclude) = exclude_pubkey
-            && let Ok(pk) = peer.decode_pubkey()
-            && pk == *exclude
-        {
-            continue;
-        }
-        pending_peers.insert(peer.name.clone(), peer);
-    }
-
-    if pending_peers.is_empty() {
-        return FanOutResult {
-            acked: vec![],
-            timed_out: vec![],
-        };
-    }
-
-    // Initial blast
-    for peer in pending_peers.values() {
-        send_to_peer(&socket, &mut resolver, peer, &packet);
-    }
-
-    let ack_timeout = Duration::from_millis(config.retry.ack_timeout_ms);
-    let mut recv_buf = [0u8; protocol::MAX_PACKET_SIZE];
-
-    for retry in 0..=config.retry.max_retries {
-        let deadline = Instant::now() + ack_timeout;
-
-        while Instant::now() < deadline {
-            match socket.recv_from(&mut recv_buf) {
-                Ok((len, _src)) => {
-                    if let Some(peer_name) = check_ack(&recv_buf[..len], &nonce, &config.peers)
-                        && acked.insert(peer_name.clone())
-                    {
-                        info!("peer '{}' ACKed", peer_name);
+            while Instant::now() < deadline {
+                match socket.recv_from(&mut recv_buf) {
+                    Ok((len, _src)) => {
+                        if let Some(peer_name) =
+                            check_ack(&recv_buf[..len], &self.nonce, &self.peers)
+                            && acked.insert(peer_name.clone())
+                        {
+                            info!("peer '{}' ACKed", peer_name);
+                        }
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Err(_) => break,
+            }
+
+            for name in &acked {
+                self.pending.remove(name);
+            }
+
+            if self.pending.is_empty() || retry == self.retry.max_retries {
+                break;
+            }
+
+            for peer in self.pending.values() {
+                warn!("retrying peer '{}' (attempt {})", peer.name, retry + 2);
+                send_to_peer(&socket, &mut self.resolver, peer, &self.packet);
             }
         }
 
-        for name in &acked {
-            pending_peers.remove(name);
+        FanOutResult {
+            acked: acked.into_iter().collect(),
+            timed_out: self.pending.into_keys().collect(),
         }
-
-        if pending_peers.is_empty() || retry == config.retry.max_retries {
-            break;
-        }
-
-        for peer in pending_peers.values() {
-            warn!("retrying peer '{}' (attempt {})", peer.name, retry + 2);
-            send_to_peer(&socket, &mut resolver, peer, &packet);
-        }
-    }
-
-    let timed_out: Vec<String> = pending_peers.keys().cloned().collect();
-
-    FanOutResult {
-        acked: acked.into_iter().collect(),
-        timed_out,
     }
 }
 

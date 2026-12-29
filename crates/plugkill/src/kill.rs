@@ -1,6 +1,7 @@
 use log::{debug, error, info, warn};
 use plugkill_core::config::Config;
 use plugkill_core::error::Error;
+use plugkill_core::relay_notify;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -39,6 +40,8 @@ pub fn execute_kill_sequence(
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
         }
     }
+
+    notify_relay(config, reason);
 
     info!("KILL SEQUENCE INITIATED: {reason}");
 
@@ -88,6 +91,24 @@ pub fn execute_kill_sequence(
 
     info!("shutting down system");
     shutdown()
+}
+
+/// Tell plugkill-relay that a kill is starting, so the peers hear of it before
+/// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
+/// on whatever the relay answers.
+fn notify_relay(config: &Config, reason: &str) {
+    let Some(socket) = &config.general.relay_socket else {
+        return;
+    };
+    match relay_notify::notify_kill(
+        socket,
+        reason,
+        config.general.dry_run,
+        relay_notify::NOTIFY_BUDGET,
+    ) {
+        Ok(answer) => info!("plugkill-relay answered the kill notice: {answer}"),
+        Err(e) => error!("could not tell plugkill-relay about the kill, going on without it: {e}"),
+    }
 }
 
 /// Write kill event to log file.
@@ -642,6 +663,69 @@ mod tests {
             config_dir_to_remove(Path::new("/etc/plugkill/../../config.toml")),
             None
         );
+    }
+
+    /// The relay hears of the kill before the sequence writes or destroys
+    /// anything, and in dry run the notice says so.
+    #[test]
+    fn test_kill_sequence_notifies_the_relay_first() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let log_file = dir.path().join("log").join("plugkill.log");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let log_seen = log_file.clone();
+        let relay = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let notice = relay_notify::read_notice(&stream).unwrap();
+            let log_written_yet = log_seen.exists();
+            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
+            Some((notice, log_written_yet))
+        });
+
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = log_file.clone();
+        config.general.relay_socket = Some(socket);
+        execute_kill_sequence(&config, Path::new("/etc/plugkill/config.toml"), "usb").unwrap();
+
+        let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
+        assert_eq!(notice.event, "kill");
+        assert_eq!(notice.reason, "usb");
+        assert!(notice.dry_run);
+        assert!(
+            !log_written_yet,
+            "the kill log was written before the notice"
+        );
+        assert!(log_file.exists());
+    }
+
+    /// No relay listening: the sequence carries on.
+    #[test]
+    fn test_kill_sequence_goes_on_without_a_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = dir.path().join("plugkill.log");
+        config.general.relay_socket = Some(dir.path().join("missing.sock"));
+
+        let start = std::time::Instant::now();
+        execute_kill_sequence(&config, Path::new("/etc/plugkill/config.toml"), "usb").unwrap();
+
+        assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
+        assert!(config.general.log_file.exists());
     }
 
     #[test]

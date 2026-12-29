@@ -1,0 +1,397 @@
+use crate::config::Config;
+use crate::sender::{FanOut, FanOutResult};
+use log::{error, info, warn};
+use plugkill_core::relay_notify::{self, Answer, KILL_EVENT, Notice};
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// What a local kill puts on the wire. The daemon's reason names the device
+/// and stays in this machine's log.
+const WIRE_REASON: &str = "local_violation";
+
+/// How long after this relay passed a peer's KILL on a local kill notice is
+/// already covered by it. The daemon starts that kill within a poll or two of
+/// the relay asking for it.
+const RELAYED_COVERS: Duration = Duration::from_secs(60);
+
+/// How long one client may take to send its notice.
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// When this relay last passed a peer's KILL on to the other peers.
+#[derive(Default)]
+pub struct LastRelayed(Mutex<Option<Instant>>);
+
+impl LastRelayed {
+    pub fn mark(&self) {
+        *self.0.lock().unwrap() = Some(Instant::now());
+    }
+
+    fn covers_now(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < RELAYED_COVERS)
+    }
+}
+
+/// What the notify server needs to send a KILL.
+pub struct Relay {
+    pub config: Config,
+    pub private_key: [u8; 32],
+    pub our_pubkey: [u8; 32],
+    pub dry_run: bool,
+    pub last_relayed: Arc<LastRelayed>,
+}
+
+/// Bind the notify socket: root only, in a directory only root can enter.
+pub fn bind(path: &Path) -> Result<UnixListener, String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot create {}: {e}", dir.display())),
+    }
+    let meta =
+        fs::symlink_metadata(dir).map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} must be a directory with mode 0700",
+            dir.display()
+        ));
+    }
+
+    // A socket left behind by an earlier run would make bind fail.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_socket() {
+            return Err(format!("{} exists and is not a socket", path.display()));
+        }
+        fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+    }
+
+    let listener =
+        UnixListener::bind(path).map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    fs::set_permissions(path, Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
+    Ok(listener)
+}
+
+/// Answer kill notices from the daemon, one at a time. Never returns.
+pub fn serve(listener: UnixListener, relay: Arc<Relay>) {
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => handle(&stream, &relay),
+            Err(e) => {
+                warn!("notify socket: accept failed: {e}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+fn handle(stream: &UnixStream, relay: &Relay) {
+    let _ = stream.set_read_timeout(Some(CLIENT_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CLIENT_TIMEOUT));
+
+    let (answer, fan) = match relay_notify::read_notice(stream) {
+        Ok(notice) => act(&notice, relay),
+        Err(e) => {
+            warn!("notify socket: {e}");
+            (Answer::Rejected, None)
+        }
+    };
+
+    if let Err(e) = relay_notify::write_reply(stream, answer) {
+        warn!("notify socket: cannot answer the daemon: {e}");
+    }
+
+    // The daemon has its answer. Retries go on here while it powers off.
+    if let Some(fan) = fan {
+        let spawned = thread::Builder::new()
+            .name("fan-out-retries".to_string())
+            .spawn(move || log_result(&fan.finish()));
+        if let Err(e) = spawned {
+            error!("cannot start the retry thread, no retries for this KILL: {e}");
+        }
+    }
+}
+
+fn act(notice: &Notice, relay: &Relay) -> (Answer, Option<FanOut>) {
+    if notice.event != KILL_EVENT {
+        warn!("notify socket: unknown event {:?}", notice.event);
+        return (Answer::Rejected, None);
+    }
+    if notice.dry_run {
+        info!(
+            "[DRY RUN] plugkill runs a dry-run kill ({}), sending nothing",
+            notice.reason
+        );
+        return (Answer::Logged, None);
+    }
+    if relay.dry_run {
+        warn!(
+            "[DRY RUN] plugkill started a kill ({}), would send KILL to peers, skipping",
+            notice.reason
+        );
+        return (Answer::Logged, None);
+    }
+    if relay.last_relayed.covers_now() {
+        info!(
+            "plugkill started a kill ({}); the peers already have the KILL this relay passed on",
+            notice.reason
+        );
+        return (Answer::AlreadySent, None);
+    }
+
+    error!(
+        "plugkill started a kill ({}), sending KILL to all peers",
+        notice.reason
+    );
+    let fan = FanOut::start(
+        &relay.config,
+        &relay.private_key,
+        &relay.our_pubkey,
+        WIRE_REASON,
+        None,
+    );
+    (Answer::Sent, Some(fan))
+}
+
+fn log_result(result: &FanOutResult) {
+    for name in &result.acked {
+        info!("  {}: ACKed", name);
+    }
+    for name in &result.timed_out {
+        error!("  {}: timed out", name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{GeneralConfig, PeerConfig, RetryConfig};
+    use crate::crypto;
+    use crate::protocol::{self, PacketType};
+    use base64::prelude::*;
+    use plugkill_core::relay_notify::{NOTIFY_BUDGET, notify_kill};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::UdpSocket;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Mesh {
+        _dir: tempfile::TempDir,
+        socket: PathBuf,
+        peer: UdpSocket,
+        relay_pubkey: [u8; 32],
+    }
+
+    /// A relay serving its notify socket under a temp directory, and one fake
+    /// peer on 127.0.0.1 that never ACKs.
+    fn mesh(dry_run: bool, last_relayed: Arc<LastRelayed>) -> Mesh {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("relay").join("notify.sock");
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (_, peer_pubkey) = crypto::generate_keypair();
+        let (private_key, our_pubkey) = crypto::generate_keypair();
+
+        let config = Config {
+            general: GeneralConfig {
+                plugkill_socket: dir.path().join("plugkill.sock"),
+                ..Default::default()
+            },
+            retry: RetryConfig {
+                ack_timeout_ms: 20,
+                max_retries: 1,
+            },
+            peers: vec![PeerConfig {
+                name: "peer".to_string(),
+                pubkey: BASE64_STANDARD.encode(peer_pubkey),
+                addresses: vec![peer.local_addr().unwrap().to_string()],
+            }],
+        };
+
+        let listener = bind(&socket).unwrap();
+        let relay = Arc::new(Relay {
+            config,
+            private_key,
+            our_pubkey,
+            dry_run,
+            last_relayed,
+        });
+        thread::spawn(move || serve(listener, relay));
+
+        Mesh {
+            _dir: dir,
+            socket,
+            peer,
+            relay_pubkey: our_pubkey,
+        }
+    }
+
+    fn receive(peer: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {
+        peer.set_read_timeout(Some(wait)).unwrap();
+        let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+        peer.recv(&mut buf).ok().map(|n| buf[..n].to_vec())
+    }
+
+    #[test]
+    fn notice_reaches_the_peer_as_a_signed_kill() {
+        let m = mesh(false, Arc::default());
+
+        let start = Instant::now();
+        let answer = notify_kill(&m.socket, "usb: 1234:5678", false, NOTIFY_BUDGET);
+        let datagram = receive(&m.peer, Duration::from_millis(500));
+        let elapsed = start.elapsed();
+
+        assert_eq!(answer, Ok(Answer::Sent));
+        let datagram = datagram.expect("the peer got no KILL");
+        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
+        let (packet, msg, sig) = protocol::deserialize(&datagram).unwrap();
+        assert_eq!(packet.packet_type, PacketType::Kill);
+        assert_eq!(packet.sender_id, m.relay_pubkey);
+        assert_eq!(packet.reason, WIRE_REASON);
+        assert!(crypto::verify(&m.relay_pubkey, msg, &sig));
+    }
+
+    #[test]
+    fn dry_run_relay_sends_nothing() {
+        let m = mesh(true, Arc::default());
+
+        let answer = notify_kill(&m.socket, "usb", false, NOTIFY_BUDGET);
+
+        assert_eq!(answer, Ok(Answer::Logged));
+        assert!(receive(&m.peer, Duration::from_millis(500)).is_none());
+    }
+
+    #[test]
+    fn dry_run_daemon_sends_nothing() {
+        let m = mesh(false, Arc::default());
+
+        let answer = notify_kill(&m.socket, "usb", true, NOTIFY_BUDGET);
+
+        assert_eq!(answer, Ok(Answer::Logged));
+        assert!(receive(&m.peer, Duration::from_millis(500)).is_none());
+    }
+
+    /// A kill the relay asked for after passing a peer's KILL on is not sent
+    /// again: that KILL already went to every peer but its sender.
+    #[test]
+    fn kill_after_a_relayed_kill_is_not_sent_twice() {
+        let last_relayed = Arc::new(LastRelayed::default());
+        last_relayed.mark();
+        let m = mesh(false, last_relayed);
+
+        let answer = notify_kill(&m.socket, "RELAY VIOLATION", false, NOTIFY_BUDGET);
+
+        assert_eq!(answer, Ok(Answer::AlreadySent));
+        assert!(receive(&m.peer, Duration::from_millis(500)).is_none());
+    }
+
+    #[test]
+    fn unreadable_notice_is_rejected() {
+        let m = mesh(false, Arc::default());
+
+        let mut stream = UnixStream::connect(&m.socket).unwrap();
+        stream.write_all(b"{\"event\":\"kill\"}\n").unwrap();
+        let mut reply = String::new();
+        BufReader::new(&stream).read_line(&mut reply).unwrap();
+
+        assert_eq!(reply, "{\"result\":\"rejected\"}\n");
+        assert!(receive(&m.peer, Duration::from_millis(200)).is_none());
+    }
+
+    /// The old trigger: a learn-mode violation, then `enforce`, seen by a
+    /// status poll as a new violation in enforce mode. The relay no longer
+    /// polls the daemon, so a daemon reporting exactly that sends nothing.
+    #[test]
+    fn learn_violation_then_enforce_sends_nothing() {
+        let m = mesh(false, Arc::default());
+
+        let daemon = UnixListener::bind(m._dir.path().join("plugkill.sock")).unwrap();
+        daemon.set_nonblocking(true).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = polls.clone();
+        let fake_daemon = thread::spawn(move || {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(1) {
+                if let Ok((mut stream, _)) = daemon.accept() {
+                    let n = counted.fetch_add(1, Ordering::SeqCst);
+                    let mode = if n == 0 { "learn" } else { "enforce" };
+                    let status = serde_json::json!({
+                        "ok": true,
+                        "data": {"armed": true, "mode": mode, "violations_logged": 1 + n},
+                    });
+                    let _ = writeln!(stream, "{status}");
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        assert!(receive(&m.peer, Duration::from_millis(1200)).is_none());
+        fake_daemon.join().unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn bind_refuses_an_open_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+
+        let err = bind(&dir.path().join("notify.sock")).unwrap_err();
+
+        assert!(err.contains("mode 0700"), "{err}");
+    }
+
+    /// A temp directory with mode 0700, as the relay's runtime directory is.
+    fn private_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn bind_replaces_a_stale_socket_and_locks_it_down() {
+        let dir = private_dir();
+        let path = dir.path().join("notify.sock");
+        drop(UnixListener::bind(&path).unwrap());
+
+        let _listener = bind(&path).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn bind_leaves_a_file_that_is_not_a_socket() {
+        let dir = private_dir();
+        let path = dir.path().join("notify.sock");
+        fs::write(&path, "keep").unwrap();
+
+        let err = bind(&path).unwrap_err();
+
+        assert!(err.contains("not a socket"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "keep");
+    }
+
+    #[test]
+    fn bind_creates_its_directory_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay").join("notify.sock");
+
+        let _listener = bind(&path).unwrap();
+
+        let mode = fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+}

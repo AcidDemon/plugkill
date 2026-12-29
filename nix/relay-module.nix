@@ -61,7 +61,17 @@ in
     pollIntervalMs = mkOption {
       type = types.int;
       default = 250;
-      description = "How often to poll plugkill status (ms).";
+      description = "No longer used: plugkill tells the relay when a kill starts. Kept so existing configurations still evaluate.";
+    };
+
+    notifySocket = mkOption {
+      type = types.str;
+      default = "/run/plugkill-relay/notify.sock";
+      readOnly = true;
+      description = ''
+        Where the relay listens for plugkill's kill notice. plugkill is pointed
+        at it whenever both services are enabled.
+      '';
     };
 
     privateKeyFile = mkOption {
@@ -144,6 +154,10 @@ in
         PrivateTmp = true;
         ReadOnlyPaths = [ "/etc/plugkill-relay" ];
         ReadWritePaths = [ "/run/plugkill" ];
+        # Its own runtime directory: /run/plugkill goes away whenever the
+        # daemon stops. Only root may reach the notify socket inside.
+        RuntimeDirectory = "plugkill-relay";
+        RuntimeDirectoryMode = "0700";
 
         NoNewPrivileges = true;
         ProtectKernelTunables = true;

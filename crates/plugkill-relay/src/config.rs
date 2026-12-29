@@ -177,7 +177,8 @@ listen_port = 7654
 # /run/plugkill on Linux, /var/run/plugkill on FreeBSD.
 # plugkill_socket = "/run/plugkill/plugkill.sock"
 
-# How often to poll plugkill status (ms, 50-10000)
+# No longer used: plugkill tells the relay when a kill starts. Still
+# accepted (50-10000) so existing configs load.
 poll_interval_ms = 250
 
 # Path to this node's ed25519 private key (base64, 32 bytes)

@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::crypto::{self, NonceCache};
+use crate::notify::LastRelayed;
 use crate::protocol::{self, PacketType};
 use crate::sender;
 use crate::trigger;
@@ -20,6 +21,7 @@ pub fn run(
     our_pubkey: &[u8; 32],
     shutdown: Arc<AtomicBool>,
     dry_run: bool,
+    last_relayed: &LastRelayed,
 ) {
     let bind_addr = format!("0.0.0.0:{}", config.general.listen_port);
     let socket = match UdpSocket::bind(&bind_addr) {
@@ -99,6 +101,7 @@ pub fn run(
                 if dry_run {
                     warn!("[DRY RUN] would trigger local kill and relay to peers, skipping");
                 } else {
+                    last_relayed.mark();
                     let _ = sender::fan_out(
                         config,
                         private_key,

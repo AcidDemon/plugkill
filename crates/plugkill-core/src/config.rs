@@ -62,6 +62,10 @@ pub struct GeneralConfig {
     /// on a machine with no polkit agent, is a regression.
     #[serde(default)]
     pub require_auth: bool,
+    /// plugkill-relay's notify socket. When set, the kill sequence tells the
+    /// relay before any destruction so it can warn the peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_socket: Option<PathBuf>,
 }
 
 impl Default for GeneralConfig {
@@ -79,6 +83,7 @@ impl Default for GeneralConfig {
             watch_pci: false,
             watch_display: false,
             require_auth: false,
+            relay_socket: None,
         }
     }
 }
@@ -482,6 +487,9 @@ fn validate(config: &mut Config) -> Result<(), Error> {
     }
 
     validate_path(&config.general.log_file, "general.log_file")?;
+    if let Some(socket) = &config.general.relay_socket {
+        validate_path(socket, "general.relay_socket")?;
+    }
 
     for (i, entry) in config.whitelist.devices.iter().enumerate() {
         validate_hex_id(
@@ -742,6 +750,9 @@ watch_display = false
 # Ask polkit to authenticate the caller before disarm, learn and reload
 # (opt-in, disabled by default; needs a polkit agent, root is always allowed)
 require_auth = false
+# plugkill-relay's notify socket. Set it when the relay runs on this machine,
+# so the peers hear about a kill before this machine powers off.
+# relay_socket = "/run/plugkill-relay/notify.sock"
 
 [whitelist]
 # Whitelisted USB devices. Each entry has vendor_id, product_id, and optional count.
@@ -1144,6 +1155,33 @@ require_auth = true
 "#,
         );
         assert!(load_for_test(f.path()).unwrap().general.require_auth);
+    }
+
+    /// Unset unless the file names it, so a machine without a relay keeps
+    /// the kill sequence it had.
+    #[test]
+    fn test_relay_socket_defaults_unset_and_must_be_absolute() {
+        let f = write_config("");
+        assert_eq!(load_for_test(f.path()).unwrap().general.relay_socket, None);
+
+        let f = write_config(
+            r#"
+[general]
+relay_socket = "/run/plugkill-relay/notify.sock"
+"#,
+        );
+        assert_eq!(
+            load_for_test(f.path()).unwrap().general.relay_socket,
+            Some(PathBuf::from("/run/plugkill-relay/notify.sock"))
+        );
+
+        let f = write_config(
+            r#"
+[general]
+relay_socket = "notify.sock"
+"#,
+        );
+        assert!(load_for_test(f.path()).is_err());
     }
 
     #[test]

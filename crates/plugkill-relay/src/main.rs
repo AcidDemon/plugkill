@@ -1,16 +1,17 @@
 mod config;
 mod crypto;
 mod listener;
+mod notify;
 mod protocol;
 mod resolve;
 mod sender;
 mod trigger;
-mod watcher;
 
 use base64::prelude::*;
 use clap::Parser;
 use log::{error, info};
-use std::path::PathBuf;
+use plugkill_core::relay_notify;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -109,6 +110,10 @@ fn main() {
 
     // Handle --trigger (send-only, no daemon)
     if let Some(reason) = &cli.trigger {
+        if cli.dry_run {
+            info!("[DRY RUN] would send KILL to all peers: reason={reason}");
+            return;
+        }
         info!("sending KILL to all peers: reason={}", reason);
         let result = sender::fan_out(&cfg, &private_key, &our_pubkey, reason, None);
         for name in &result.acked {
@@ -156,6 +161,8 @@ fn main() {
     let listener_privkey = private_key;
     let listener_pubkey = our_pubkey;
     let listener_shutdown = shutdown.clone();
+    let last_relayed = Arc::new(notify::LastRelayed::default());
+    let listener_last_relayed = last_relayed.clone();
     let listener_handle = thread::spawn(move || {
         listener::run(
             &listener_cfg,
@@ -163,30 +170,39 @@ fn main() {
             &listener_pubkey,
             listener_shutdown,
             dry_run,
+            &listener_last_relayed,
         );
     });
 
-    // Main thread: poll plugkill for violations
-    let mut watcher = watcher::Watcher::new(&cfg.general.plugkill_socket);
-    let poll_interval = Duration::from_millis(cfg.general.poll_interval_ms);
-
-    while !shutdown.load(Ordering::Relaxed) {
-        if let Some(violations) = watcher.poll() {
-            info!(
-                "violation detected (count: {}), fanning out KILL to peers",
-                violations
-            );
-            let result = sender::fan_out(&cfg, &private_key, &our_pubkey, "local_violation", None);
-            for name in &result.acked {
-                info!("  {}: ACKed", name);
-            }
-            for name in &result.timed_out {
-                error!("  {}: timed out", name);
+    // The daemon tells us when a kill starts. Without this socket a local
+    // kill reaches no peer, but a peer's KILL still reaches this machine, so
+    // the relay keeps running.
+    let notify_path = Path::new(relay_notify::DEFAULT_RELAY_SOCKET_PATH);
+    match notify::bind(notify_path) {
+        Ok(notify_listener) => {
+            info!("  notify socket: {}", notify_path.display());
+            let relay = Arc::new(notify::Relay {
+                config: cfg.clone(),
+                private_key,
+                our_pubkey,
+                dry_run,
+                last_relayed,
+            });
+            let spawned = thread::Builder::new()
+                .name("notify".to_string())
+                .spawn(move || notify::serve(notify_listener, relay));
+            if let Err(e) = spawned {
+                error!("cannot start the notify thread, local kills reach no peer: {e}");
             }
         }
-        thread::sleep(poll_interval);
+        Err(e) => error!("cannot serve the notify socket, local kills reach no peer: {e}"),
+    }
+
+    while !shutdown.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(100));
     }
 
     info!("shutting down");
     let _ = listener_handle.join();
+    let _ = std::fs::remove_file(notify_path);
 }
