@@ -3159,6 +3159,7 @@ mod tests {
             let _ = power::is_session_locked();
             let started: Vec<_> = thread_ids().difference(&before).cloned().collect();
             assert!(!started.is_empty(), "the D-Bus call started no thread");
+            let mut checked = 0;
             for tid in started {
                 // A blocking-pool thread may have exited already.
                 let Ok(status) = std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
@@ -3173,6 +3174,12 @@ mod tests {
                         .trim()
                         .to_string()
                 };
+                // A thread that exited while this read its status shows
+                // Threads: 0 and every signal set empty.
+                if field("Threads:") == "0" {
+                    continue;
+                }
+                checked += 1;
                 let blocked = u64::from_str_radix(&field("SigBlk:"), 16).unwrap();
                 for sig in [libc::SIGHUP, libc::SIGTERM] {
                     assert!(
@@ -3182,6 +3189,11 @@ mod tests {
                     );
                 }
             }
+            // async-io lives until the process exits, so one is always left.
+            assert!(
+                checked > 0,
+                "every thread the D-Bus call started had exited"
+            );
             return;
         }
 
