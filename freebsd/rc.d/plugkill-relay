@@ -21,8 +21,15 @@ load_rc_config $name
 : ${plugkill_relay_flags:=""}
 
 pidfile="/var/run/${name}.pid"
-procname="/usr/local/bin/plugkill-relay"
+procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -r -t ${name} ${procname} --config ${plugkill_relay_config} ${plugkill_relay_flags}"
+command_args="-P ${pidfile} -r -f -S -T ${name} -t ${name} /usr/local/bin/plugkill-relay --config ${plugkill_relay_config} ${plugkill_relay_flags}"
+
+# rc.subr puts ${name}_flags before command_args, but these flags belong to
+# the child, not to daemon(8).
+plugkill_relay_precmd() {
+    rc_flags=""
+}
+start_precmd=plugkill_relay_precmd
 
 run_rc_command "$1"

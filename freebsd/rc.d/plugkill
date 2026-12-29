@@ -5,9 +5,10 @@
 # KEYWORD: shutdown
 #
 # rc.conf(5) knobs:
-#   plugkill_enable  (bool):   Set to YES to enable the daemon.
-#   plugkill_config  (path):   Config file. Default: /usr/local/etc/plugkill/config.toml
-#   plugkill_flags   (str):    Extra flags, e.g. "--learn-mode" or "--dry-run".
+#   plugkill_enable       (bool):   Set to YES to enable the daemon.
+#   plugkill_config       (path):   Config file. Default: /usr/local/etc/plugkill/config.toml
+#   plugkill_flags        (str):    Extra flags, e.g. "--learn-mode" or "--dry-run".
+#   plugkill_socket_group (str):    Group for the control socket, passed as --socket-group.
 #
 # plugkill runs in the foreground and must be root; daemon(8) backgrounds it
 # and restarts it if it exits (the systemd Restart=on-failure equivalent).
@@ -22,10 +23,23 @@ load_rc_config $name
 : ${plugkill_enable:="NO"}
 : ${plugkill_config:="/usr/local/etc/plugkill/config.toml"}
 : ${plugkill_flags:=""}
+: ${plugkill_socket_group:=""}
+
+socket_group_args=""
+if [ -n "${plugkill_socket_group}" ]; then
+    socket_group_args="--socket-group ${plugkill_socket_group}"
+fi
 
 pidfile="/var/run/${name}.pid"
-procname="/usr/local/bin/plugkill"
+procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -r -t ${name} ${procname} --config ${plugkill_config} ${plugkill_flags}"
+command_args="-P ${pidfile} -r -f -S -T ${name} -t ${name} /usr/local/bin/plugkill --config ${plugkill_config} ${socket_group_args} ${plugkill_flags}"
+
+# rc.subr puts ${name}_flags before command_args, but these flags belong to
+# the child, not to daemon(8).
+plugkill_precmd() {
+    rc_flags=""
+}
+start_precmd=plugkill_precmd
 
 run_rc_command "$1"
