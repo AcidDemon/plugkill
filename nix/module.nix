@@ -211,6 +211,15 @@ in
           ++ lib.optional cfg.dryRun "--dry-run");
         Restart = "on-failure";
         RestartSec = 5;
+        # The daemon pings after every poll; a poll loop stuck for 30s is
+        # restarted instead of looking alive with nothing watching.
+        WatchdogSec = 30;
+        NotifyAccess = "main";
+        # The default SIGABRT would core dump the daemon's memory, config and
+        # device lists included, to disk where melt_self does not reach.
+        WatchdogSignal = "SIGKILL";
+        # Nor may any other crash write one; systemd-coredump honours this.
+        LimitCORE = 0;
 
         # Must run as root for shutdown capability, sysfs access, and file shredding
         User = "root";

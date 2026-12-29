@@ -19,6 +19,9 @@ use plugkill_core::thunderbolt::{
 use plugkill_core::usb::{self, DeviceChange, DeviceSnapshot, UsbDeviceId};
 use plugkill_core::{display, ipc, network, pci};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -164,6 +167,10 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_secs()
         .init();
+
+    if let Err(e) = disable_core_dumps() {
+        warn!("cannot turn off core dumps: {e}");
+    }
 
     let cli = Cli::parse();
 
@@ -677,6 +684,9 @@ fn main() {
         initial_mode,
     );
 
+    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
+    let mut notify_warned = false;
+
     // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
         // One lock acquisition for everything this iteration reads off the
@@ -797,6 +807,7 @@ fn main() {
         // below with none of them held.
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
+                ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
                 signals.sleep_unblocked(sleep_duration);
                 continue;
             }
@@ -832,6 +843,14 @@ fn main() {
             let description = violation.description.clone();
             daemon_state.lock().unwrap().record_violation(violation);
             if handle_violation(&daemon_state, &description, &config_arc.read().unwrap()) {
+                // A real kill can run for minutes (shredding, swap wipe,
+                // commands with their own timeout) and pings nothing
+                // meanwhile. The watchdog must not abort it halfway.
+                if !config_arc.read().unwrap().general.dry_run
+                    && let Err(e) = sd_notify(notify_socket.as_deref(), WATCHDOG_HOLD_FOR_KILL)
+                {
+                    warn!("cannot extend the systemd watchdog for the kill: {e}");
+                }
                 kill::execute_kill_sequence(
                     &config_arc.read().unwrap(),
                     &cli.config,
@@ -854,6 +873,7 @@ fn main() {
         }
 
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
+        ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
         signals.sleep_unblocked(sleep_duration);
     }
 
@@ -885,6 +905,56 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
         info!("received exit signal, shutting down gracefully");
     }
     socket::cleanup_socket(socket_path);
+}
+
+/// Moves the watchdog deadline a day out, long enough for any kill sequence.
+const WATCHDOG_HOLD_FOR_KILL: &[u8] = b"WATCHDOG_USEC=86400000000";
+
+/// A core dump would put the config (shred list, kill commands) and device
+/// lists on disk where melt_self does not reach. The unit sets `LimitCORE=0`;
+/// this also covers FreeBSD and unit files written before that line.
+fn disable_core_dumps() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit only reads the struct, which outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Tell the systemd watchdog a poll completed. Only the first failure is
+/// logged: one that persists ends in a watchdog restart, which logs itself.
+fn ping_watchdog(socket: Option<&OsStr>, warned: &mut bool) {
+    if let Err(e) = sd_notify(socket, b"WATCHDOG=1")
+        && !*warned
+    {
+        *warned = true;
+        warn!("cannot ping the systemd watchdog: {e}");
+    }
+}
+
+/// Send one sd_notify(3) message to `socket`, the service's `NOTIFY_SOCKET`.
+/// Without one, not run by systemd or not asked to notify, this does nothing.
+fn sd_notify(socket: Option<&OsStr>, message: &[u8]) -> std::io::Result<()> {
+    let Some(path) = socket.filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let sock = UnixDatagram::unbound()?;
+    match path.as_bytes().strip_prefix(b"@") {
+        #[cfg(target_os = "linux")]
+        Some(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+            sock.send_to_addr(message, &addr)?;
+        }
+        _ => {
+            sock.send_to(message, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// How far ahead of an allowance expiry the daemon warns. Spec C2.
@@ -1320,6 +1390,23 @@ fn check_power_violation_with(
     drop(bl);
 
     let current = read_power();
+
+    // Read before the state lock is taken: logind can take up to its timeout
+    // to answer, and every socket command waits on that lock. Asked only on a
+    // poll that reaches the lock check below. Only this thread writes
+    // power_trigger_once_fired, so the short peek cannot go stale.
+    let lock_state = if cfg.power.require_locked
+        && cfg.power.policy != PowerPolicy::Monitor
+        && current == PowerState::Battery
+        && baseline_power != PowerState::Battery
+        && !(cfg.power.policy == PowerPolicy::TriggerOnce
+            && daemon_state.lock().unwrap().power_trigger_once_fired)
+    {
+        session_locked()
+    } else {
+        None
+    };
+
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.power.policy == PowerPolicy::Monitor {
@@ -1357,7 +1444,7 @@ fn check_power_violation_with(
     }
 
     if cfg.power.require_locked {
-        match session_locked() {
+        match lock_state {
             Some(true) => {}
             Some(false) => {
                 // Someone is sitting at the machine, so a cable coming out is
@@ -2636,6 +2723,78 @@ mod tests {
         );
     }
 
+    /// logind can take its whole timeout to answer, and every socket command
+    /// waits on the state lock, so the lock question is asked without it.
+    #[test]
+    fn test_power_session_lock_is_read_without_the_state_lock() {
+        let mut cfg = power_config(PowerPolicy::AcRequired, 60);
+        cfg.power.require_locked = true;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+        let probe = Arc::clone(&state);
+        let mut asked = false;
+
+        let fired = check_power_violation_with(
+            || PowerState::Battery,
+            || {
+                asked = true;
+                assert!(
+                    probe.try_lock().is_ok(),
+                    "the session lock state was read with the state mutex held"
+                );
+                Some(true)
+            },
+            &config,
+            &baselines,
+            &state,
+        );
+
+        assert!(
+            asked,
+            "require_locked on battery must ask for the lock state"
+        );
+        assert_eq!(fired, None, "the grace period must hold the kill back");
+        assert!(
+            state.lock().unwrap().power_grace.is_some(),
+            "a locked session must start the countdown"
+        );
+    }
+
+    /// The lock state is read before the state lock, behind a copy of the
+    /// checks that return early. If the copy skips a poll that does reach the
+    /// lock check, the state reads as unknown and the unplug counts toward a
+    /// kill with someone at an unlocked machine.
+    #[test]
+    fn test_power_trigger_once_asks_for_the_lock_state_until_it_fires() {
+        for fired_before in [false, true] {
+            let mut cfg = power_config(PowerPolicy::TriggerOnce, 0);
+            cfg.power.require_locked = true;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+            state.lock().unwrap().power_trigger_once_fired = fired_before;
+            let mut asked = false;
+
+            let fired = check_power_violation_with(
+                || PowerState::Battery,
+                || {
+                    asked = true;
+                    Some(false)
+                },
+                &config,
+                &baselines,
+                &state,
+            );
+
+            assert_eq!(
+                asked, !fired_before,
+                "fired_before={fired_before}: lock state asked={asked}"
+            );
+            assert_eq!(
+                fired, None,
+                "fired_before={fired_before}: an unlocked session or a spent trigger must not fire"
+            );
+        }
+    }
+
     /// When the grace runs out the violation fires and the record goes away,
     /// so nothing reports a countdown past the kill.
     #[test]
@@ -3201,5 +3360,85 @@ mod tests {
         let mut child = spawn_child(NAME, dir.path());
         let status = child.wait();
         assert!(status.success(), "child: {status}");
+    }
+
+    /// A datagram socket standing in for systemd's notify socket.
+    fn notify_listener(dir: &std::path::Path) -> (std::path::PathBuf, UnixDatagram) {
+        let path = dir.join("notify");
+        let sock = UnixDatagram::bind(&path).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        (path, sock)
+    }
+
+    #[test]
+    fn test_watchdog_ping_reaches_the_notify_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, listener) = notify_listener(dir.path());
+        let mut warned = false;
+
+        ping_watchdog(Some(path.as_os_str()), &mut warned);
+
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+        assert!(!warned);
+    }
+
+    #[test]
+    fn test_watchdog_ping_does_nothing_without_a_notify_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_path, listener) = notify_listener(dir.path());
+        let mut warned = false;
+
+        ping_watchdog(None, &mut warned);
+        assert!(sd_notify(Some(OsStr::new("")), b"WATCHDOG=1").is_ok());
+
+        let mut buf = [0u8; 64];
+        assert!(
+            listener.recv(&mut buf).is_err(),
+            "nothing may be sent without NOTIFY_SOCKET"
+        );
+        assert!(!warned, "an unset NOTIFY_SOCKET is not a failure");
+    }
+
+    #[test]
+    fn test_watchdog_ping_failure_is_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("no-such-socket");
+        let mut warned = false;
+        ping_watchdog(Some(gone.as_os_str()), &mut warned);
+        assert!(warned);
+    }
+
+    /// systemd may hand out an abstract socket, written with a leading `@`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sd_notify_reaches_an_abstract_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("plugkill-test-notify-{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        sd_notify(Some(OsStr::new(&format!("@{name}"))), b"WATCHDOG=1").unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    #[test]
+    fn test_core_dumps_are_turned_off() {
+        disable_core_dumps().unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: getrlimit only writes the struct, which outlives the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
     }
 }
