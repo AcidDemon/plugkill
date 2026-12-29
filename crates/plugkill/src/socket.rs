@@ -8,6 +8,7 @@ use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{
     Config, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
 };
+use plugkill_core::error::Error;
 use plugkill_core::ipc::{self, AUTH_REQUIRED_ERROR, BusState, Request, Response, format_duration};
 use plugkill_core::lid::{self, LidState};
 use plugkill_core::network::{self, LinkState};
@@ -45,6 +46,10 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// from spinning the listener thread.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
+/// Reads the config file. The daemon gives `reload` the loader its poll loop
+/// reloads with, so the answer comes from the same checks.
+pub type LoadConfig = dyn Fn() -> Result<Config, Error> + Send + Sync;
+
 /// Spawn a background thread that accepts connections on the Unix domain socket
 /// and dispatches commands.
 pub fn start_socket_listener(
@@ -54,6 +59,7 @@ pub fn start_socket_listener(
     config: Arc<RwLock<Config>>,
     baselines: Arc<RwLock<Baselines>>,
     authority: Arc<dyn Authority>,
+    load_config: Arc<LoadConfig>,
 ) -> std::io::Result<()> {
     // Clean up stale socket from previous run
     if socket_path.exists() {
@@ -101,6 +107,7 @@ pub fn start_socket_listener(
                         let config = Arc::clone(&config);
                         let baselines = Arc::clone(&baselines);
                         let authority = Arc::clone(&authority);
+                        let load_config = Arc::clone(&load_config);
                         let spawned = std::thread::Builder::new()
                             .name("socket-handler".into())
                             .spawn(move || {
@@ -111,6 +118,7 @@ pub fn start_socket_listener(
                                     &config,
                                     &baselines,
                                     authority.as_ref(),
+                                    load_config.as_ref(),
                                     CONNECTION_LIFETIME,
                                 ) {
                                     warn!("socket connection error: {e}");
@@ -368,6 +376,7 @@ fn handle_connection(
     config: &Arc<RwLock<Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     authority: &dyn Authority,
+    load_config: &LoadConfig,
     lifetime: Duration,
 ) -> std::io::Result<()> {
     let closes_at = Instant::now() + lifetime;
@@ -417,7 +426,7 @@ fn handle_connection(
         }
 
         let response = match serde_json::from_str::<Request>(line) {
-            Ok(req) => handle_request(req, state, config, baselines, creds, authority),
+            Ok(req) => handle_request(req, state, config, baselines, creds, authority, load_config),
             Err(e) => Response::err(format!("invalid request: {e}")),
         };
         write_response(&stream, &response)?;
@@ -520,6 +529,7 @@ fn handle_request(
     baselines: &Arc<RwLock<Baselines>>,
     creds: Option<PeerCreds<'_>>,
     authority: &dyn Authority,
+    load_config: &LoadConfig,
 ) -> Response {
     if let Some(refusal) = authorize(&req, config, creds, authority) {
         return refusal;
@@ -534,7 +544,7 @@ fn handle_request(
         Request::Arm => handle_arm(state, peer_uid),
         Request::Learn => handle_learn(state, peer_uid),
         Request::Enforce => handle_enforce(state, peer_uid),
-        Request::Reload => handle_reload(state, peer_uid),
+        Request::Reload => handle_reload(state, load_config, peer_uid),
         Request::Pair {
             window_secs,
             for_secs,
@@ -618,7 +628,7 @@ fn links_down(
 /// For each bus in `ipc::BUSES` order: whether the config switches it on, and
 /// whether its policy is `monitor`. USB, Thunderbolt and SD card have no
 /// policy: a change there is always a violation.
-fn bus_flags(cfg: &Config) -> [(bool, bool); ipc::BUSES.len()] {
+pub(crate) fn bus_flags(cfg: &Config) -> [(bool, bool); ipc::BUSES.len()] {
     let g = &cfg.general;
     [
         (g.watch_usb, false),
@@ -1131,9 +1141,23 @@ fn handle_enforce(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Res
     }))
 }
 
-fn handle_reload(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Response {
-    let mut st = state.lock().unwrap();
-    st.reload_pending = true;
+fn handle_reload(
+    state: &Arc<Mutex<DaemonState>>,
+    load_config: &LoadConfig,
+    peer_uid: Option<u32>,
+) -> Response {
+    // The poll loop loads the file again and can only log a failure, so the
+    // client hears about one here, before anything is scheduled.
+    if let Err(e) = load_config() {
+        error!(
+            "config reload requested by {} failed: {e}",
+            peer_label(peer_uid)
+        );
+        return Response::err(format!(
+            "not reloaded, the running config is unchanged: {e}"
+        ));
+    }
+    state.lock().unwrap().reload_pending = true;
     info!("configuration reload scheduled by {}", peer_label(peer_uid));
 
     Response::ok(serde_json::json!({
@@ -1462,6 +1486,11 @@ mod tests {
         }
     }
 
+    /// The loader for every test that is not about the config file.
+    fn file_loads() -> Result<Config, Error> {
+        Ok(Config::default())
+    }
+
     /// Helper: bind a listener on a socket inside a fresh temp dir.
     /// Returns (tempdir guard, socket path, the shared state the listener mutates).
     fn start_test_listener() -> (tempfile::TempDir, PathBuf, Arc<Mutex<DaemonState>>) {
@@ -1485,6 +1514,7 @@ mod tests {
             config,
             baselines,
             authority,
+            Arc::new(file_loads),
         )
         .unwrap();
 
@@ -2200,6 +2230,7 @@ mod tests {
                 &cfg,
                 &bl,
                 &FakeAuthority::refusing(),
+                &file_loads,
                 CONNECTION_LIFETIME,
             )
         });
@@ -2250,6 +2281,7 @@ mod tests {
                     &cfg,
                     &bl,
                     &FakeAuthority::refusing(),
+                    &file_loads,
                     Duration::from_millis(300),
                 )
             })
@@ -2404,7 +2436,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(!resp.ok, "{action} must be refused");
             let error = resp.error.expect("a refusal carries an error");
@@ -2428,7 +2460,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::allowing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{action} must run once allowed: {:?}", resp.error);
             assert_eq!(
@@ -2449,7 +2481,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{label} must run: {:?}", resp.error);
             assert!(
@@ -2469,7 +2501,7 @@ mod tests {
         let fake = FakeAuthority::refusing();
         assert!(st.lock().unwrap().armed, "the daemon starts armed");
 
-        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake);
+        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake, &file_loads);
 
         assert!(resp.ok, "arm stays ungated: {:?}", resp.error);
         assert!(
@@ -2493,7 +2525,7 @@ mod tests {
             let (st, cfg, bl) = parts(false);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{label} must run: {:?}", resp.error);
             assert!(
@@ -2512,7 +2544,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, ROOT, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, ROOT, &fake, &file_loads);
 
             assert!(resp.ok, "root must pass: {label}: {:?}", resp.error);
             assert!(fake.calls().is_empty(), "root must not be asked: {label}");
@@ -2539,6 +2571,7 @@ mod tests {
             &bl,
             no_pid,
             &fake,
+            &file_loads,
         );
 
         assert!(!resp.ok);
@@ -2968,6 +3001,7 @@ mod tests {
             bl,
             USER,
             &FakeAuthority::refusing(),
+            &file_loads,
         );
         resp.data.expect("status has data")["allowances"]
             .as_array()
@@ -2981,7 +3015,15 @@ mod tests {
         cfg: &Arc<RwLock<Config>>,
         bl: &Arc<RwLock<Baselines>>,
     ) -> Response {
-        handle_request(req, st, cfg, bl, USER, &FakeAuthority::refusing())
+        handle_request(
+            req,
+            st,
+            cfg,
+            bl,
+            USER,
+            &FakeAuthority::refusing(),
+            &file_loads,
+        )
     }
 
     /// B1 and D2: a window opens, status counts it down, and the cap is the
@@ -3241,6 +3283,82 @@ mod tests {
         assert_eq!(list[0]["selector"], "usb:1d6b:0002");
     }
 
+    /// Mode 0600, which the loader accepts. The owner is whoever runs the test.
+    fn write_config_file(path: &Path, text: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .unwrap();
+    }
+
+    /// W10: a file that does not load is refused with the loader's message
+    /// before anything is scheduled, and the running config stays. Once the
+    /// file loads, the same request schedules the reload.
+    #[test]
+    fn test_a_reload_of_a_file_that_does_not_load_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_config_file(&path, "[general]\nwatch_usb = maybe\n");
+        // The daemon's loader also wants root as the owner, which only a test
+        // run as root can give the file. This one runs the same parse and
+        // checks on it.
+        let file = path.clone();
+        let load = move || -> Result<Config, Error> {
+            plugkill_core::config::parse(&std::fs::read_to_string(&file)?)
+        };
+        let expected = load().unwrap_err().to_string();
+        assert!(expected.contains("failed to parse config"), "{expected}");
+        let (st, cfg, bl) = parts(false);
+        let running = cfg.read().unwrap().clone();
+        let fake = FakeAuthority::refusing();
+
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+
+        assert!(!resp.ok, "a file that does not load was acknowledged");
+        let error = resp.error.expect("a refusal carries an error");
+        assert!(error.starts_with("not reloaded"), "{error}");
+        assert!(error.ends_with(&expected), "{error}");
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        assert_eq!(*cfg.read().unwrap(), running);
+
+        write_config_file(&path, "[general]\nwatch_usb = false\n");
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+
+        assert!(resp.ok, "a file that loads was refused: {:?}", resp.error);
+        assert!(st.lock().unwrap().reload_pending);
+    }
+
+    /// The loader the daemon runs, on a file that does not parse. Run as root
+    /// the parse fails, run as anyone else the owner check does. Either way
+    /// the client gets that error and nothing is scheduled.
+    #[test]
+    fn test_reload_answers_with_the_error_of_the_daemons_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_config_file(&path, "[general]\nwatch_usb = maybe\n");
+        let expected = plugkill_core::config::reload(&path)
+            .unwrap_err()
+            .to_string();
+        let load = move || plugkill_core::config::reload(&path);
+        let (st, cfg, bl) = parts(false);
+        let fake = FakeAuthority::refusing();
+
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+
+        assert_eq!(
+            resp.error,
+            Some(format!(
+                "not reloaded, the running config is unchanged: {expected}"
+            ))
+        );
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+    }
+
     /// A3 and G10: the event buses have nothing to identify, so a command
     /// naming one is refused with an error that says so.
     #[test]
@@ -3357,6 +3475,7 @@ mod tests {
             &bl,
             USER,
             &refusing,
+            &file_loads,
         );
         assert!(!resp.ok, "a refused authority stops allow_last");
         assert!(resp.error.unwrap().contains(AUTH_REQUIRED_ERROR));
@@ -3375,7 +3494,8 @@ mod tests {
                 &cfg,
                 &bl,
                 USER,
-                &allowing
+                &allowing,
+                &file_loads,
             )
             .ok
         );
@@ -3394,7 +3514,7 @@ mod tests {
             Request::RevokeAll,
         ] {
             let label = format!("{req:?}");
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &never);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &never, &file_loads);
             assert!(resp.ok, "{label} is never gated: {:?}", resp.error);
         }
         assert!(

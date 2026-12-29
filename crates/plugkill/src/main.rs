@@ -694,6 +694,10 @@ fn main() {
         names: device_names,
     }));
     let config_arc = Arc::new(RwLock::new(cfg));
+    let load_config: Arc<socket::LoadConfig> = {
+        let path = cli.config.clone();
+        Arc::new(move || config::reload(&path))
+    };
 
     let socket_path = cli.socket.clone();
     if let Err(e) = socket::start_socket_listener(
@@ -703,6 +707,7 @@ fn main() {
         Arc::clone(&config_arc),
         Arc::clone(&baselines),
         Arc::new(plugkill_core::authz::PolkitAuthority),
+        Arc::clone(&load_config),
     ) {
         warn!("failed to start control socket: {e} (continuing without socket)");
     }
@@ -783,7 +788,7 @@ fn main() {
                 st.reload_pending = false;
                 drop(st); // Release lock before doing I/O
 
-                match config::reload(&cli.config) {
+                match load_config() {
                     Ok(mut new_cfg) => {
                         // Preserve CLI overrides
                         if cli.dry_run {
@@ -814,8 +819,12 @@ fn main() {
                             new_cfg.general.watch_display = false;
                         }
 
+                        let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
                         *config_arc.write().unwrap() = new_cfg;
                         info!("configuration reloaded successfully");
+                        for change in lowered {
+                            warn!("{change}");
+                        }
 
                         // A bus this reload switched on has no baseline yet and
                         // its checker short-circuits on None. Buses that already
@@ -2235,6 +2244,50 @@ fn warn_monitor_only(cfg: &config::Config) {
     }
 }
 
+/// One line for each change from `old` to `new` that lowers protection, for
+/// the reload to log at warn.
+fn protection_lowered(old: &config::Config, new: &config::Config) -> Vec<String> {
+    let mut lowered = Vec::new();
+    if !old.general.dry_run && new.general.dry_run {
+        lowered.push("reload switched dry_run on".to_string());
+    }
+    let flags = socket::bus_flags(old)
+        .into_iter()
+        .zip(socket::bus_flags(new));
+    for ((_, bus), ((was_on, was_monitor), (on, monitor))) in ipc::BUSES.iter().zip(flags) {
+        if was_on && !on {
+            lowered.push(format!("reload stopped watching {bus}"));
+        }
+        if !was_monitor && monitor {
+            lowered.push(format!("reload changed the {bus} policy to monitor"));
+        }
+    }
+    let (was, now) = (&old.destruction, &new.destruction);
+    for (list, before, after) in [
+        (
+            "files_to_remove",
+            &was.files_to_remove,
+            &now.files_to_remove,
+        ),
+        (
+            "folders_to_remove",
+            &was.folders_to_remove,
+            &now.folders_to_remove,
+        ),
+    ] {
+        for path in before.iter().filter(|p| !after.contains(p)) {
+            lowered.push(format!(
+                "reload removed {} from destruction.{list}",
+                path.display()
+            ));
+        }
+    }
+    if old.general.require_auth && !new.general.require_auth {
+        lowered.push("reload switched require_auth off".to_string());
+    }
+    lowered
+}
+
 /// Build a DeviceSnapshot from the USB whitelist config entries plus any
 /// active USB allowance. An allowance counts for one instance, the same as a
 /// whitelist entry with count 1, so it is consulted at exactly the point the
@@ -3440,6 +3493,40 @@ mod tests {
         );
     }
 
+    /// W10: one line for each kind of change that lowers protection, and
+    /// none for a reload that changes nothing or only raises it.
+    #[test]
+    fn test_protection_lowered_names_each_change_that_weakens_the_config() {
+        let mut old = config::Config::default();
+        old.general.require_auth = true;
+        old.general.watch_power = true;
+        old.power.policy = PowerPolicy::AcRequired;
+        old.destruction.files_to_remove =
+            vec![PathBuf::from("/srv/key"), PathBuf::from("/srv/log")];
+        old.destruction.folders_to_remove = vec![PathBuf::from("/srv/vault")];
+        let mut new = old.clone();
+        new.general.dry_run = true;
+        new.general.watch_usb = false;
+        new.power.policy = PowerPolicy::Monitor;
+        new.destruction.files_to_remove.remove(0);
+        new.destruction.folders_to_remove.clear();
+        new.general.require_auth = false;
+
+        assert_eq!(
+            protection_lowered(&old, &new),
+            [
+                "reload switched dry_run on",
+                "reload stopped watching USB",
+                "reload changed the Power supply policy to monitor",
+                "reload removed /srv/key from destruction.files_to_remove",
+                "reload removed /srv/vault from destruction.folders_to_remove",
+                "reload switched require_auth off",
+            ]
+        );
+        assert_eq!(protection_lowered(&old, &old.clone()), Vec::<String>::new());
+        assert_eq!(protection_lowered(&new, &old), Vec::<String>::new());
+    }
+
     /// A drained kill has to reach the kill sequence, and it has to carry the
     /// peer's reason into the description that `execute_kill_sequence` logs.
     /// This is the regression test for the fail-open the branch fixed: the
@@ -4025,6 +4112,7 @@ mod tests {
                 Arc::new(RwLock::new(config::Config::default())),
                 Arc::new(RwLock::new(empty_baselines())),
                 Arc::new(plugkill_core::authz::PolkitAuthority),
+                Arc::new(|| Ok::<_, Error>(config::Config::default())),
             )
             .unwrap();
             while !stopping.load(Ordering::Relaxed) {
