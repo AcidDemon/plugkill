@@ -133,11 +133,10 @@ struct Slot(Arc<AtomicUsize>);
 
 impl Slot {
     fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
-        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < MAX_CONNECTIONS).then_some(n + 1)
-        })
-        .ok()?;
-        Some(Self(Arc::clone(open)))
+        let before = open.fetch_add(1, Ordering::AcqRel);
+        let slot = Self(Arc::clone(open));
+        // Over the cap the slot is dropped here, which gives the place back.
+        (before < MAX_CONNECTIONS).then_some(slot)
     }
 }
 
