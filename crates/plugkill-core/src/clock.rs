@@ -10,8 +10,13 @@ use std::time::Duration;
 
 /// A point on the boot clock. Compare and subtract only with other
 /// `BootInstant`s; it means nothing next to an `Instant`.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootInstant(Duration);
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BootInstant(std::time::Instant);
 
 impl BootInstant {
     #[cfg(target_os = "linux")]
@@ -19,15 +24,9 @@ impl BootInstant {
         Self(read_clock(libc::CLOCK_BOOTTIME))
     }
 
-    /// Time since the first reading in this process. Only differences are
-    /// ever used, so the epoch does not matter.
     #[cfg(not(target_os = "linux"))]
     pub fn now() -> Self {
-        use std::sync::OnceLock;
-        use std::time::Instant;
-        static EPOCH: OnceLock<Instant> = OnceLock::new();
-        let epoch = *EPOCH.get_or_init(Instant::now);
-        Self(Instant::now().saturating_duration_since(epoch))
+        Self(std::time::Instant::now())
     }
 
     /// `None` when the result does not fit, which callers report as an
@@ -37,8 +36,15 @@ impl BootInstant {
     }
 
     /// Zero when `earlier` is in fact later.
+    #[cfg(target_os = "linux")]
     pub fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.0.saturating_sub(earlier.0)
+    }
+
+    /// Zero when `earlier` is in fact later.
+    #[cfg(not(target_os = "linux"))]
+    pub fn saturating_duration_since(self, earlier: Self) -> Duration {
+        self.0.saturating_duration_since(earlier.0)
     }
 }
 
@@ -85,17 +91,15 @@ mod tests {
         assert!(b >= a);
     }
 
-    /// The reading comes off CLOCK_BOOTTIME, which counts suspended time,
-    /// and not off CLOCK_MONOTONIC, which does not.
+    /// The reading falls between two CLOCK_BOOTTIME reads. On a machine that
+    /// has never been suspended CLOCK_MONOTONIC reads the same, so this test
+    /// cannot tell the two clocks apart there.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_now_reads_the_boot_clock() {
-        let monotonic = read_clock(libc::CLOCK_MONOTONIC);
+    fn test_now_falls_between_two_boot_clock_reads() {
         let before = read_clock(libc::CLOCK_BOOTTIME);
         let now = BootInstant::now();
         let after = read_clock(libc::CLOCK_BOOTTIME);
         assert!(before <= now.0 && now.0 <= after);
-        // The boot clock is the monotonic clock plus time spent suspended.
-        assert!(now.0 >= monotonic);
     }
 }
