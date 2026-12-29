@@ -1295,7 +1295,17 @@ mod tests {
 
         let data = read_in_blocks(device);
         assert_eq!(data.len(), before.len());
-        assert!(has_no_zero_block(&data));
+        let zero_blocks: Vec<usize> = data
+            .chunks(4096)
+            .enumerate()
+            .filter(|(_, block)| block.iter().all(|&b| b == 0))
+            .map(|(i, _)| i * 4096)
+            .collect();
+        assert!(
+            zero_blocks.is_empty(),
+            "of {} bytes, the 4 KiB blocks at these offsets are still zero: {zero_blocks:?}",
+            data.len()
+        );
         assert!(data[data.len() - 2048..].iter().any(|&b| b != 0));
     }
 
