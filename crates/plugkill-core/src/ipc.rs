@@ -290,6 +290,9 @@ fn format_status(data: &serde_json::Value) -> String {
     if data.get("dry_run").and_then(|v| v.as_bool()) == Some(true) {
         out.push("Dry run:    yes, violations are logged but nothing is killed".to_string());
     }
+    if data.get("kill_started").and_then(|v| v.as_bool()) == Some(true) {
+        out.push("Kill:       started, the machine is going down".to_string());
+    }
     if let Some(pending) = data.get("pending_violation").filter(|v| v.is_object()) {
         let bus = pending
             .get("bus")
@@ -824,6 +827,18 @@ mod tests {
             out.contains("Live:       on battery, lid open, all links up"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn test_format_status_says_when_the_kill_started() {
+        let started = format_status(&serde_json::json!({"armed": true, "kill_started": true}));
+        let idle = format_status(&serde_json::json!({"armed": true, "kill_started": false}));
+
+        assert!(
+            started.contains("Kill:       started, the machine is going down"),
+            "{started}"
+        );
+        assert!(!idle.contains("Kill:"), "{idle}");
     }
 
     /// The four shapes the spec writes out (D1). `for_secs` is optional, so

@@ -35,6 +35,11 @@ const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// reads it to choose between powering off and aborting.
 static KILL_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a real kill sequence has started. `status` reports it.
+pub(crate) fn kill_started() -> bool {
+    KILL_STARTED.load(Ordering::SeqCst)
+}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.

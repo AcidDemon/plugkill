@@ -618,6 +618,7 @@ fn handle_status(
         "violations_logged": st.violations_logged,
         "last_poll_ms_ago": last_poll_ms_ago,
         "dry_run": cfg.general.dry_run,
+        "kill_started": crate::kill::kill_started(),
         "pending_violation": pending_violation,
         "power_state": power_state,
         "lid_state": lid_state,
@@ -2297,6 +2298,43 @@ mod tests {
             s.violations_logged, 1,
             "the refused kill must still be recorded locally"
         );
+    }
+
+    /// The relay used to poll `status` and read a learn-mode violation seen
+    /// after `enforce` as a new one. Switching to enforce queues no kill and
+    /// tells the relay nothing.
+    #[test]
+    fn test_learn_violation_then_enforce_queues_no_kill_and_sends_no_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_path = dir.path().join("notify.sock");
+        let relay = UnixListener::bind(&relay_path).unwrap();
+        relay.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.relay_socket = Some(relay_path);
+        let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+
+        assert!(!crate::handle_violation(&st, "USB VIOLATION: test", &cfg));
+        assert!(handle_enforce(&st, Some(0)).ok);
+
+        let s = st.lock().unwrap();
+        assert_eq!(s.mode, DaemonMode::Enforce);
+        assert_eq!(s.violations_logged, 1);
+        assert!(s.kill_pending.is_none(), "enforce queued a kill");
+        drop(s);
+        assert!(
+            matches!(relay.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the relay got a notice"
+        );
+    }
+
+    #[test]
+    fn test_status_reports_kill_started() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+        let data = resp.get("data").expect("status response has no data");
+
+        assert_eq!(data["kill_started"], crate::kill::kill_started(), "{data}");
+        assert!(data["kill_started"].is_boolean(), "{data}");
     }
 
     /// Authorization is checked before mode, so a non-root kill is refused as
