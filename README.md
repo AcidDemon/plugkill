@@ -268,6 +268,8 @@ do_wipe_swap = false
 kill_commands = []               # [["/usr/bin/truecrypt", "--dismount"]]
 ```
 
+When another process holds a lease on a file that plugkill shreds, plugkill waits for the lease to be released, for at most 15 seconds for all files of a kill together; a file whose lease is not released in that time stays on disk, and the log names it.
+
 plugkill refuses to start on a config that fails any of these:
 
 - owned by root
