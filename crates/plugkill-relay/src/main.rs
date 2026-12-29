@@ -180,8 +180,7 @@ fn main() {
         );
     });
 
-    let notify_path = cfg.general.notify_socket.clone();
-    start_notify(notify::Relay {
+    let notify_path = start_notify(notify::Relay {
         config: cfg,
         private_key,
         our_pubkey,
@@ -195,11 +194,14 @@ fn main() {
 
     info!("shutting down");
     let _ = listener_handle.join();
-    let _ = std::fs::remove_file(notify_path);
+    if let Some(path) = notify_path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
-/// Serve the daemon's kill notices on `general.notify_socket`.
-fn start_notify(relay: notify::Relay) {
+/// Serve the daemon's kill notices on `general.notify_socket`. Returns the
+/// path if the relay bound it, so that only its own socket is removed.
+fn start_notify(relay: notify::Relay) -> Option<PathBuf> {
     // The daemon tells us when a kill starts. Without this socket a local
     // kill reaches no peer, but a peer's KILL still reaches this machine, so
     // the relay keeps running.
@@ -214,8 +216,12 @@ fn start_notify(relay: notify::Relay) {
             if let Err(e) = spawned {
                 error!("cannot start the notify thread, local kills reach no peer: {e}");
             }
+            Some(notify_path)
         }
-        Err(e) => error!("cannot serve the notify socket, local kills reach no peer: {e}"),
+        Err(e) => {
+            error!("cannot serve the notify socket, local kills reach no peer: {e}");
+            None
+        }
     }
 }
 
@@ -232,7 +238,7 @@ mod tests {
         let mut config: config::Config = toml::from_str("").unwrap();
         config.general.notify_socket = path.clone();
 
-        start_notify(notify::Relay {
+        let bound = start_notify(notify::Relay {
             config,
             private_key,
             our_pubkey,
@@ -240,9 +246,31 @@ mod tests {
             last_relayed: Arc::default(),
         });
 
+        assert_eq!(bound, Some(path.clone()));
         assert_eq!(
             notify_kill(&path, "test", true, NOTIFY_BUDGET),
             Ok(Answer::Logged)
         );
+    }
+
+    #[test]
+    fn relay_that_cannot_bind_does_not_claim_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugkill.sock");
+        std::fs::write(&path, "not a socket").unwrap();
+        let (private_key, our_pubkey) = crypto::generate_keypair();
+        let mut config: config::Config = toml::from_str("").unwrap();
+        config.general.notify_socket = path.clone();
+
+        let bound = start_notify(notify::Relay {
+            config,
+            private_key,
+            our_pubkey,
+            dry_run: true,
+            last_relayed: Arc::default(),
+        });
+
+        assert_eq!(bound, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
     }
 }
