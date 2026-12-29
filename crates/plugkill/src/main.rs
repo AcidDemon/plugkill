@@ -1306,12 +1306,24 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, captured: Capt
 
 /// The buses whose baseline one `capture_baselines` call re-enumerated, out
 /// of those `skip_allowed` strips.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Captured {
     usb: bool,
     thunderbolt: bool,
     sdcard: bool,
     display: bool,
+}
+
+/// Which of the buses `skip_allowed` strips one `capture_baselines` call
+/// captures. The capture and the strip both read this, so they cannot
+/// disagree about a bus.
+fn buses_to_capture(g: &config::GeneralConfig, bl: &Baselines, only_missing: bool) -> Captured {
+    Captured {
+        usb: g.watch_usb && !(only_missing && bl.usb.is_some()),
+        thunderbolt: g.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()),
+        sdcard: g.watch_sdcard && !(only_missing && bl.sdcard.is_some()),
+        display: g.watch_display && !(only_missing && bl.display.is_some()),
+    }
 }
 
 /// Check for PCI add/remove violations, carrying the selector of the device
@@ -2029,9 +2041,8 @@ fn capture_baselines_with(
         bl.display = None;
     }
 
-    let mut captured = Captured::default();
-    if cfg.general.watch_usb && !(only_missing && bl.usb.is_some()) {
-        captured.usb = true;
+    let captured = buses_to_capture(g, bl, only_missing);
+    if captured.usb {
         match capture_usb() {
             Ok((snapshot, names)) => {
                 bl.usb = Some(snapshot);
@@ -2045,8 +2056,7 @@ fn capture_baselines_with(
             }
         }
     }
-    if cfg.general.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()) {
-        captured.thunderbolt = true;
+    if captured.thunderbolt {
         match capture_thunderbolt_baseline(cfg) {
             Ok((snapshot, names)) => {
                 bl.thunderbolt = Some(snapshot);
@@ -2058,8 +2068,7 @@ fn capture_baselines_with(
             }
         }
     }
-    if cfg.general.watch_sdcard && !(only_missing && bl.sdcard.is_some()) {
-        captured.sdcard = true;
+    if captured.sdcard {
         match capture_sdcard_baseline(cfg) {
             Ok((snapshot, names)) => {
                 bl.sdcard = Some(snapshot);
@@ -2112,8 +2121,7 @@ fn capture_baselines_with(
             }
         }
     }
-    if cfg.general.watch_display && !(only_missing && bl.display.is_some()) {
-        captured.display = true;
+    if captured.display {
         let snapshot = display::display_snapshot(&cfg.display.ignore);
         info!(
             "display baseline captured: {} connector(s)",
@@ -3425,6 +3433,46 @@ mod tests {
             false,
             &mut failures,
             t3,
+        );
+    }
+
+    /// A re-arm captures and strips every watched bus, a retry only the bus
+    /// with no baseline, and neither touches a bus that is not watched. A
+    /// watched bus left out of the strip would keep an allowed device in its
+    /// re-armed baseline, accepted after the allowance ends.
+    #[test]
+    fn test_buses_to_capture_on_rearm_retry_and_unwatched_bus() {
+        let mut g = config::GeneralConfig {
+            watch_usb: true,
+            watch_thunderbolt: true,
+            watch_sdcard: true,
+            watch_display: true,
+            ..config::GeneralConfig::default()
+        };
+        let mut armed = empty_baselines();
+        armed.thunderbolt = Some(ThunderboltSnapshot::from_set(HashSet::new()));
+        armed.sdcard = Some(SdCardSnapshot::from_set(HashSet::new()));
+        armed.display = Some(display::DisplaySnapshot::default());
+
+        assert_eq!(buses_to_capture(&g, &armed, false), ALL_CAPTURED, "re-arm");
+        assert_eq!(
+            buses_to_capture(&g, &armed, true),
+            Captured {
+                usb: true,
+                ..Captured::default()
+            },
+            "retry with only USB missing"
+        );
+
+        g.watch_display = false;
+        armed.display = None;
+        assert_eq!(
+            buses_to_capture(&g, &armed, false),
+            Captured {
+                display: false,
+                ..ALL_CAPTURED
+            },
+            "re-arm with display not watched"
         );
     }
 
