@@ -1097,7 +1097,12 @@ mod tests {
         config.general.dry_run = true;
         config.general.log_file = log_file.clone();
         config.general.relay_socket = Some(socket);
-        execute_kill_sequence(&config, Path::new("/etc/plugkill/config.toml"), "usb").unwrap();
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+        );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
         assert_eq!(notice.event, "kill");
@@ -1120,7 +1125,12 @@ mod tests {
         config.general.relay_socket = Some(dir.path().join("missing.sock"));
 
         let start = std::time::Instant::now();
-        execute_kill_sequence(&config, Path::new("/etc/plugkill/config.toml"), "usb").unwrap();
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+        );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
         assert!(config.general.log_file.exists());
@@ -1138,6 +1148,15 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    /// For a dry-run kill, which never powers off.
+    struct NeverPowerOff;
+
+    impl PowerOff for NeverPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            panic!("a dry-run kill tried to power off: {method:?}");
+        }
     }
 
     /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
