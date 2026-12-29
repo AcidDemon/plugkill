@@ -2364,6 +2364,7 @@ mod tests {
     }
 
     /// The same, for the Thunderbolt bus.
+    #[cfg(target_os = "linux")]
     fn thunderbolt_only_config() -> config::Config {
         let mut cfg = config::Config::default();
         cfg.general.watch_usb = false;
