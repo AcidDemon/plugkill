@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,9 @@ const SHRED_PASSES: u32 = 3;
 
 /// How long the power-off command may run before the escalation moves on.
 const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a killed child to exit before moving on.
+const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Set once a real (not dry-run) kill sequence has started. The panic hook
 /// reads it to choose between powering off and aborting.
@@ -391,7 +394,7 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
                 argv[0]
             );
             let _ = child.kill();
-            let _ = child.wait();
+            reap_killed_child(&mut child);
             Ok(())
         }
         Err(e) => {
@@ -643,7 +646,7 @@ fn poweroff_command() -> Result<(), String> {
         Ok(Some(status)) => Err(format!("{cmd} exited with status: {status}")),
         Ok(None) => {
             let _ = child.kill();
-            let _ = child.wait();
+            reap_killed_child(&mut child);
             Err(format!(
                 "{cmd} timed out after {POWEROFF_COMMAND_TIMEOUT:?}"
             ))
@@ -718,6 +721,12 @@ impl Drop for SignalsBlocked {
             error!("cannot restore the signal mask: {e}");
         }
     }
+}
+
+/// Wait a bounded time for a killed child; a child stuck in uninterruptible
+/// sleep would otherwise block the rest of the escalation.
+fn reap_killed_child(child: &mut Child) {
+    let _ = child.wait_timeout(REAP_TIMEOUT);
 }
 
 /// Trait extension for Child to add wait_timeout.
@@ -990,6 +999,25 @@ mod tests {
         let argv = vec!["true".to_string()];
         let result = execute_command(&argv, false);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_reap_killed_child_stops_at_timeout() {
+        let mut running = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = Instant::now();
+        reap_killed_child(&mut running);
+        let elapsed = start.elapsed();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(elapsed < REAP_TIMEOUT + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_reap_killed_child_reaps_exited_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let _ = child.kill();
+        reap_killed_child(&mut child);
+        assert!(child.try_wait().unwrap().is_some());
     }
 
     #[test]
