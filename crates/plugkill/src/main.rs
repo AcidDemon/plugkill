@@ -9,6 +9,8 @@ use plugkill_core::allowances::DeviceRef;
 use plugkill_core::config::{
     self, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
 };
+use plugkill_core::error::Error;
+use plugkill_core::ipc::BusState;
 use plugkill_core::lid::{self, LidState};
 use plugkill_core::power::{self, PowerState};
 use plugkill_core::sdcard::{self, SdCardChange, SdCardDeviceId, SdCardSnapshot};
@@ -449,6 +451,7 @@ fn main() {
         .filter_map(|((_, label), on)| on.then_some(*label))
         .collect();
     info!("monitoring buses: {}", active_buses.join(", "));
+    warn_monitor_only(&cfg);
 
     // On the record, so the journal can answer afterwards whether this machine
     // was asking for a password.
@@ -492,13 +495,19 @@ fn main() {
 
     // Capture baselines
     let mut device_names = DeviceNames::default();
+    let mut baseline_failures = BaselineFailures::default();
+    let mut startup_failed = Vec::new();
 
     let usb_baseline = if cfg.general.watch_usb {
         // Startup is the one caller that exits: refusing to come up is louder
         // than coming up with USB unmonitored, and there is no armed state to
-        // preserve yet. capture_usb_baseline already logged the cause.
-        let Some((snapshot, names)) = capture_usb_baseline() else {
-            std::process::exit(1);
+        // preserve yet.
+        let (snapshot, names) = match capture_usb_baseline() {
+            Ok(captured) => captured,
+            Err(e) => {
+                error!("failed to enumerate USB devices: {e}");
+                std::process::exit(1);
+            }
         };
         device_names.usb = names;
         Some(snapshot)
@@ -520,7 +529,13 @@ fn main() {
     }
 
     let (tb_baseline, tb_names) = if cfg.general.watch_thunderbolt {
-        capture_thunderbolt_baseline(&cfg)
+        match capture_thunderbolt_baseline(&cfg) {
+            Ok((snapshot, names)) => (Some(snapshot), names),
+            Err(e) => {
+                startup_failed.push(("Thunderbolt", e.to_string()));
+                (None, HashMap::new())
+            }
+        }
     } else {
         (None, HashMap::new())
     };
@@ -537,7 +552,13 @@ fn main() {
     }
 
     let (sd_baseline, sd_names) = if cfg.general.watch_sdcard {
-        capture_sdcard_baseline(&cfg)
+        match capture_sdcard_baseline(&cfg) {
+            Ok((snapshot, names)) => (Some(snapshot), names),
+            Err(e) => {
+                startup_failed.push(("SD card", e.to_string()));
+                (None, HashMap::new())
+            }
+        }
     } else {
         (None, HashMap::new())
     };
@@ -632,13 +653,14 @@ fn main() {
                 Some(snapshot)
             }
             Err(e) => {
-                warn!("PCI baseline failed, disabling PCI monitoring: {e}");
+                startup_failed.push(("PCI", e.to_string()));
                 None
             }
         }
     } else {
         None
     };
+    baseline_failures.report(&startup_failed, Instant::now());
 
     let display_baseline = if cfg.general.watch_display {
         let snapshot = display::display_snapshot(&cfg.display.ignore);
@@ -736,12 +758,15 @@ fn main() {
             )
         };
 
-        if needs_rebaseline {
-            let cfg = config_arc.read().unwrap();
-            let mut bl = baselines.write().unwrap();
-            info!("re-capturing baselines after re-arm");
-            capture_baselines(&cfg, &mut bl, &daemon_state, false, now);
-        }
+        poll_baselines(
+            capture_usb_baseline,
+            &config_arc,
+            &baselines,
+            &daemon_state,
+            needs_rebaseline,
+            &mut baseline_failures,
+            now,
+        );
 
         // Handle config reload
         {
@@ -789,8 +814,10 @@ fn main() {
                         // have one keep it: re-baselining an armed bus would
                         // accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
+                        warn_monitor_only(&cfg);
                         let mut bl = baselines.write().unwrap();
-                        capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
+                        let failed = capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
+                        baseline_failures.report(&failed, now);
                     }
                     Err(e) => {
                         error!("config reload failed: {e}");
@@ -1067,33 +1094,13 @@ fn detect_violations(
         }
     }
 
-    // Thunderbolt check
-    if cfg.general.watch_thunderbolt
-        && let Some(ref tb_base) = bl.thunderbolt
-    {
-        match thunderbolt::enumerate_thunderbolt_devices() {
-            Ok(current) => {
-                if let Some(change) =
-                    current.detect_changes(tb_base, &build_thunderbolt_whitelist(&cfg, &allowed))
-                {
-                    let appeared = matches!(change, ThunderboltChange::Added(_));
-                    let id = change.device_id().clone();
-                    let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
-                    return Some(Violation::device(
-                        format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
-                        DeviceRef::Thunderbolt(id),
-                        name,
-                        appeared,
-                    ));
-                }
-            }
-            Err(e) => {
-                return Some(Violation::event(
-                    "thunderbolt",
-                    format!("THUNDERBOLT VIOLATION: enumeration failure (possible tampering): {e}"),
-                ));
-            }
-        }
+    if let Some(violation) = check_thunderbolt_with(
+        thunderbolt::enumerate_thunderbolt_devices,
+        &cfg,
+        &bl,
+        &allowed,
+    ) {
+        return Some(violation);
     }
 
     // SD card check
@@ -1128,6 +1135,39 @@ fn detect_violations(
     // Power check is handled separately in check_power_violation() because
     // it needs mutable access to DaemonState for grace period tracking.
     None
+}
+
+/// The Thunderbolt part of `detect_violations`, with the enumeration passed
+/// in so a test can point it at a fake sysfs root.
+fn check_thunderbolt_with(
+    enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
+    cfg: &config::Config,
+    bl: &Baselines,
+    allowed: &HashSet<DeviceRef>,
+) -> Option<Violation> {
+    if !cfg.general.watch_thunderbolt {
+        return None;
+    }
+    let tb_base = bl.thunderbolt.as_ref()?;
+    match enumerate() {
+        Ok(current) => {
+            let change =
+                current.detect_changes(tb_base, &build_thunderbolt_whitelist(cfg, allowed))?;
+            let appeared = matches!(change, ThunderboltChange::Added(_));
+            let id = change.device_id().clone();
+            let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
+            Some(Violation::device(
+                format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
+                DeviceRef::Thunderbolt(id),
+                name,
+                appeared,
+            ))
+        }
+        Err(e) => Some(Violation::event(
+            "thunderbolt",
+            format!("THUNDERBOLT VIOLATION: enumeration failure (possible tampering): {e}"),
+        )),
+    }
 }
 
 /// A friendly name as it appears in a violation line, or nothing.
@@ -1723,7 +1763,7 @@ fn handle_violation(
 /// `DeviceNames::usb` holds.
 type UsbNames = HashMap<(String, String), String>;
 
-/// Capture USB baseline, returning None on enumeration failure.
+/// Capture USB baseline, failing on enumeration failure.
 /// Also returns a name lookup map from detailed enumeration.
 ///
 /// The caller decides what a failure means, because the two callers need
@@ -1732,15 +1772,9 @@ type UsbNames = HashMap<(String, String), String>;
 /// because a reload can newly enable USB (including re-enabling a bus whose
 /// baseline the clearing logic zeroed), and exiting there turns a transient
 /// enumeration failure into a restart loop under Restart=on-failure, with the
-/// config still asking for the bus.
-fn capture_usb_baseline() -> Option<(DeviceSnapshot, UsbNames)> {
-    let snapshot = match usb::enumerate_devices() {
-        Ok(s) => s,
-        Err(e) => {
-            error!("failed to enumerate USB devices: {e}");
-            return None;
-        }
-    };
+/// config still asking for the bus. There the bus is retried every poll.
+fn capture_usb_baseline() -> Result<(DeviceSnapshot, UsbNames), Error> {
+    let snapshot = usb::enumerate_devices()?;
 
     // Build name lookup from detailed enumeration (best-effort)
     let names = usb::enumerate_devices_detailed()
@@ -1766,23 +1800,15 @@ fn capture_usb_baseline() -> Option<(DeviceSnapshot, UsbNames)> {
         info!("  {id}{name} (count: {count})");
     }
 
-    Some((snapshot, names))
+    Ok((snapshot, names))
 }
 
-/// Whether the bus root directory exists, which is what separates absent
-/// hardware from a bus that is present but unreadable. The enumeration errors
-/// cannot answer this: `Error::Thunderbolt` and `Error::SdCard` format the
-/// `io::Error` into a string, so the `ErrorKind` is gone by the time a caller
-/// sees it.
-///
-/// Takes the bus directory rather than its `devices` child on purpose: a bus
-/// that exists with an unreadable `devices` child is present-but-unreadable,
-/// not absent.
+/// Whether the bus root directory exists, which is what separates a bus with
+/// no devices from no bus at all. The enumeration cannot answer this: it
+/// reports a missing directory as an empty snapshot.
 ///
 /// Linux only. FreeBSD enumerates through devinfo rather than a filesystem
-/// path, so there is nothing to stat, and non-Linux answers true. That routes
-/// every failure to the warn branch, which is the safe direction: it
-/// over-reports rather than hiding a bus that is present and unreadable.
+/// path, so there is nothing to stat, and non-Linux answers true.
 fn bus_root_exists(sysfs_bus_root: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1795,96 +1821,96 @@ fn bus_root_exists(sysfs_bus_root: &str) -> bool {
     }
 }
 
-/// Capture Thunderbolt baseline, returning None if hardware not present.
-/// Also returns a name lookup map from detailed enumeration.
+/// Capture Thunderbolt baseline. A machine with no Thunderbolt bus yet gets an
+/// empty baseline, so a controller or device that turns up later is reported
+/// as added. Also returns a name lookup map from detailed enumeration.
 fn capture_thunderbolt_baseline(
     cfg: &config::Config,
-) -> (Option<ThunderboltSnapshot>, HashMap<String, String>) {
-    match thunderbolt::enumerate_thunderbolt_devices() {
-        Ok(snapshot) => {
-            let names = thunderbolt::enumerate_thunderbolt_devices_detailed()
-                .map(|devices| {
-                    devices
-                        .into_iter()
-                        .filter_map(|d| d.device_name.map(|name| (d.unique_id, name)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
-
-            info!("Thunderbolt baseline: {} device(s)", snapshot.len());
-            let mut ids: Vec<_> = snapshot.devices().iter().collect();
-            ids.sort_by_key(|id| id.unique_id.clone());
-            for id in ids {
-                let name = names
-                    .get(&id.unique_id)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                info!("  {id}{name}");
-            }
-            (Some(snapshot), names)
-        }
-        Err(e) => {
-            // A present bus that will not enumerate is never silent: the
-            // baseline stays None, the checker short-circuits on None forever,
-            // and --status still reports thunderbolt_watching from the config
-            // flag, so without this line the bus is unmonitored behind a
-            // positive watching indicator. Absent hardware is not that case
-            // and does not get a warning, or the line that matters drowns in
-            // one printed on every machine without a controller.
-            if bus_root_exists("/sys/bus/thunderbolt") {
-                warn!("Thunderbolt baseline failed, monitoring disabled: {e}");
-            } else {
-                info!("no Thunderbolt hardware found, Thunderbolt monitoring inactive");
-            }
-            if !cfg.thunderbolt_whitelist.devices.is_empty() {
-                warn!("thunderbolt_whitelist configured but no thunderbolt hardware found");
-            }
-            (None, HashMap::new())
-        }
-    }
+) -> Result<(ThunderboltSnapshot, HashMap<String, String>), Error> {
+    capture_thunderbolt_baseline_with(
+        thunderbolt::enumerate_thunderbolt_devices,
+        thunderbolt::enumerate_thunderbolt_devices_detailed,
+        "/sys/bus/thunderbolt",
+        cfg,
+    )
 }
 
-/// Capture SD card baseline, returning None if MMC bus not present.
-/// Also returns a name lookup map from detailed enumeration.
-fn capture_sdcard_baseline(
+/// `capture_thunderbolt_baseline` with the enumeration and the bus root
+/// passed in, so a test can point it at a fake sysfs root.
+fn capture_thunderbolt_baseline_with(
+    enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
+    enumerate_detailed: impl FnOnce() -> Result<Vec<thunderbolt::ThunderboltDeviceInfo>, Error>,
+    bus_root: &str,
     cfg: &config::Config,
-) -> (Option<SdCardSnapshot>, HashMap<String, String>) {
-    match sdcard::enumerate_sdcard_devices() {
-        Ok(snapshot) => {
-            let names = sdcard::enumerate_sdcard_devices_detailed()
-                .map(|devices| {
-                    devices
-                        .into_iter()
-                        .filter_map(|d| d.name.map(|name| (d.serial, name)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
+) -> Result<(ThunderboltSnapshot, HashMap<String, String>), Error> {
+    let snapshot = enumerate()?;
+    let names = enumerate_detailed()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter_map(|d| d.device_name.map(|name| (d.unique_id, name)))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
 
-            info!("SD card baseline: {} device(s)", snapshot.len());
-            let mut ids: Vec<_> = snapshot.devices().iter().collect();
-            ids.sort_by_key(|id| id.serial.clone());
-            for id in ids {
-                let name = names
-                    .get(&id.serial)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                info!("  {id}{name}");
-            }
-            (Some(snapshot), names)
-        }
-        Err(e) => {
-            // Same reasoning as the Thunderbolt arm above.
-            if bus_root_exists("/sys/bus/mmc") {
-                warn!("SD card baseline failed, monitoring disabled: {e}");
-            } else {
-                info!("no MMC bus found, SD card monitoring inactive");
-            }
-            if !cfg.sdcard_whitelist.devices.is_empty() {
-                warn!("sdcard_whitelist configured but no MMC bus found");
-            }
-            (None, HashMap::new())
+    if snapshot.is_empty() && !bus_root_exists(bus_root) {
+        warn!(
+            "no Thunderbolt bus at {bus_root}, the baseline is empty: \
+             a Thunderbolt controller or device that appears later is a violation"
+        );
+        if !cfg.thunderbolt_whitelist.devices.is_empty() {
+            warn!("thunderbolt_whitelist configured but no thunderbolt hardware found");
         }
     }
+    info!("Thunderbolt baseline: {} device(s)", snapshot.len());
+    let mut ids: Vec<_> = snapshot.devices().iter().collect();
+    ids.sort_by_key(|id| id.unique_id.clone());
+    for id in ids {
+        let name = names
+            .get(&id.unique_id)
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        info!("  {id}{name}");
+    }
+    Ok((snapshot, names))
+}
+
+/// Capture SD card baseline. A machine with no MMC bus yet gets an empty
+/// baseline, so a card that turns up later is reported as added. Also returns
+/// a name lookup map from detailed enumeration.
+fn capture_sdcard_baseline(
+    cfg: &config::Config,
+) -> Result<(SdCardSnapshot, HashMap<String, String>), Error> {
+    let snapshot = sdcard::enumerate_sdcard_devices()?;
+    let names = sdcard::enumerate_sdcard_devices_detailed()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter_map(|d| d.name.map(|name| (d.serial, name)))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+
+    if snapshot.is_empty() && !bus_root_exists("/sys/bus/mmc") {
+        warn!(
+            "no MMC bus at /sys/bus/mmc, the SD card baseline is empty: \
+             a card that appears later is a violation"
+        );
+        if !cfg.sdcard_whitelist.devices.is_empty() {
+            warn!("sdcard_whitelist configured but no MMC bus found");
+        }
+    }
+    info!("SD card baseline: {} device(s)", snapshot.len());
+    let mut ids: Vec<_> = snapshot.devices().iter().collect();
+    ids.sort_by_key(|id| id.serial.clone());
+    for id in ids {
+        let name = names
+            .get(&id.serial)
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        info!("  {id}{name}");
+    }
+    Ok((snapshot, names))
 }
 
 /// Capture baselines for the enabled buses, replacing whatever is there.
@@ -1894,13 +1920,37 @@ fn capture_sdcard_baseline(
 /// per-bus checkers short-circuit on `None`, while a bus that was already
 /// armed must keep the baseline it was armed against. With `only_missing`
 /// false every enabled bus is re-captured, which is what a re-arm needs.
+///
+/// A bus that fails to capture is left with no baseline and returned with the
+/// error, for the caller to log through `BaselineFailures`.
 fn capture_baselines(
     cfg: &config::Config,
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
     only_missing: bool,
     now: Instant,
-) {
+) -> Vec<BaselineFailure> {
+    capture_baselines_with(
+        capture_usb_baseline,
+        cfg,
+        bl,
+        daemon_state,
+        only_missing,
+        now,
+    )
+}
+
+/// `capture_baselines` with the USB capture passed in, so a test can make it
+/// fail.
+fn capture_baselines_with(
+    capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    cfg: &config::Config,
+    bl: &mut Baselines,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    only_missing: bool,
+    now: Instant,
+) -> Vec<BaselineFailure> {
+    let mut failed = Vec::new();
     // The poll's own clock reading, so the sweep, this capture and the
     // detection that follows all agree on which allowances are still active.
     let allowed = allowed_ids(daemon_state, now);
@@ -1937,28 +1987,42 @@ fn capture_baselines(
 
     let usb_captured = cfg.general.watch_usb && !(only_missing && bl.usb.is_some());
     if usb_captured {
-        match capture_usb_baseline() {
-            Some((snapshot, names)) => {
+        match capture_usb() {
+            Ok((snapshot, names)) => {
                 bl.usb = Some(snapshot);
                 bl.names.usb = names;
             }
             // Not an exit: this runs on reload and re-arm, where exiting would
             // restart-loop against a config that still asks for the bus.
-            None => {
-                warn!("USB baseline failed, monitoring disabled until the next re-baseline");
+            Err(e) => {
+                failed.push(("USB", e.to_string()));
                 bl.usb = None;
             }
         }
     }
     if cfg.general.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()) {
-        let (snapshot, names) = capture_thunderbolt_baseline(cfg);
-        bl.thunderbolt = snapshot;
-        bl.names.thunderbolt = names;
+        match capture_thunderbolt_baseline(cfg) {
+            Ok((snapshot, names)) => {
+                bl.thunderbolt = Some(snapshot);
+                bl.names.thunderbolt = names;
+            }
+            Err(e) => {
+                failed.push(("Thunderbolt", e.to_string()));
+                bl.thunderbolt = None;
+            }
+        }
     }
     if cfg.general.watch_sdcard && !(only_missing && bl.sdcard.is_some()) {
-        let (snapshot, names) = capture_sdcard_baseline(cfg);
-        bl.sdcard = snapshot;
-        bl.names.sdcard = names;
+        match capture_sdcard_baseline(cfg) {
+            Ok((snapshot, names)) => {
+                bl.sdcard = Some(snapshot);
+                bl.names.sdcard = names;
+            }
+            Err(e) => {
+                failed.push(("SD card", e.to_string()));
+                bl.sdcard = None;
+            }
+        }
     }
     if cfg.general.watch_power && !(only_missing && bl.power.is_some()) {
         let state = power::read_power_state();
@@ -1995,7 +2059,10 @@ fn capture_baselines(
                 info!("PCI baseline: {} device(s)", snapshot.len());
                 bl.pci = Some(snapshot);
             }
-            Err(e) => warn!("PCI baseline failed: {e}"),
+            Err(e) => {
+                failed.push(("PCI", e.to_string()));
+                bl.pci = None;
+            }
         }
     }
     if cfg.general.watch_display && !(only_missing && bl.display.is_some()) {
@@ -2008,6 +2075,78 @@ fn capture_baselines(
     }
 
     skip_allowed(bl, &allowed, usb_captured);
+    failed
+}
+
+/// A bus whose baseline did not capture, by label, with the error.
+type BaselineFailure = (&'static str, String);
+
+/// How often a bus whose baseline keeps failing is logged while it is retried.
+const BASELINE_RETRY_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// When each bus whose baseline keeps failing was last logged, so a retry on
+/// every poll logs once a minute and not on every poll.
+#[derive(Default)]
+struct BaselineFailures {
+    warned_at: HashMap<&'static str, Instant>,
+}
+
+impl BaselineFailures {
+    /// Log the buses in `failed` that are due, and forget every bus not in
+    /// it: that one captured, or was not attempted because it has a baseline
+    /// or is switched off. Returns the buses it logged.
+    fn report(&mut self, failed: &[BaselineFailure], now: Instant) -> Vec<&'static str> {
+        self.warned_at
+            .retain(|bus, _| failed.iter().any(|(f, _)| f == bus));
+        let mut logged = Vec::new();
+        for (bus, error) in failed {
+            let due = self
+                .warned_at
+                .get(bus)
+                .is_none_or(|&at| now.saturating_duration_since(at) >= BASELINE_RETRY_WARN_EVERY);
+            if due {
+                warn!(
+                    "{bus} baseline failed, the bus is not monitored and is retried every poll: {error}"
+                );
+                self.warned_at.insert(bus, now);
+                logged.push(*bus);
+            }
+        }
+        logged
+    }
+}
+
+/// The baseline step of a poll. A re-arm re-captures every watched bus; any
+/// other poll retries the watched buses that have no baseline, so a capture
+/// that failed on startup, re-arm or reload does not leave its bus unwatched
+/// until the next re-arm. Failures go through `failures`.
+fn poll_baselines(
+    capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    config_arc: &Arc<RwLock<config::Config>>,
+    baselines: &Arc<RwLock<Baselines>>,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    rearm: bool,
+    failures: &mut BaselineFailures,
+    now: Instant,
+) {
+    let cfg = config_arc.read().unwrap();
+    if rearm {
+        info!("re-capturing baselines after re-arm");
+    } else if !socket::bus_states(&cfg, &baselines.read().unwrap()).contains(&BusState::NoBaseline)
+    {
+        return;
+    }
+    let mut bl = baselines.write().unwrap();
+    let failed = capture_baselines_with(capture_usb, &cfg, &mut bl, daemon_state, !rearm, now);
+    failures.report(&failed, now);
+}
+
+/// Warn for each bus that is switched on with policy `monitor`: it logs a
+/// change and never kills for it, which a `watch_*` flag alone does not say.
+fn warn_monitor_only(cfg: &config::Config) {
+    for bus in socket::monitor_only_buses(cfg) {
+        warn!("{bus} is watched with policy monitor: a change is logged, never killed for");
+    }
 }
 
 /// Build a DeviceSnapshot from the USB whitelist config entries plus any
@@ -3066,6 +3205,162 @@ mod tests {
         capture_baselines(&cfg, &mut bl, &state, false, Instant::now());
 
         assert_ne!(bl.display, Some(sentinel_display_baseline()));
+    }
+
+    /// No Thunderbolt bus at baseline time is an empty baseline, not none, so
+    /// the checker runs every poll and a device on a bus that shows up later
+    /// is a violation. With no baseline it went unwatched for the life of the
+    /// process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_thunderbolt_device_on_a_bus_that_appears_late_is_a_violation() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let bus_root = sysfs.path().join("thunderbolt");
+        let devices = bus_root.join("devices");
+        let cfg = thunderbolt_only_config();
+        let enumerate = || thunderbolt::enumerate_thunderbolt_devices_from(&devices);
+
+        let (snapshot, names) = capture_thunderbolt_baseline_with(
+            enumerate,
+            || Ok(Vec::new()),
+            bus_root.to_str().unwrap(),
+            &cfg,
+        )
+        .expect("a missing bus is an empty baseline, not a failure");
+        assert!(snapshot.is_empty());
+        let mut bl = empty_baselines();
+        bl.thunderbolt = Some(snapshot);
+        bl.names.thunderbolt = names;
+        let nothing_allowed = HashSet::new();
+
+        assert!(
+            check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed).is_none(),
+            "still no bus, so nothing changed"
+        );
+
+        let dock = devices.join("0-1");
+        std::fs::create_dir_all(&dock).unwrap();
+        std::fs::write(dock.join("unique_id"), "dock-0001\n").unwrap();
+
+        let violation = check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed)
+            .expect("a device on a bus that appeared after the baseline is a violation");
+        assert!(
+            violation.description.starts_with("THUNDERBOLT VIOLATION"),
+            "{}",
+            violation.description
+        );
+        assert!(violation.appeared);
+        assert_eq!(
+            violation.id,
+            Some(DeviceRef::Thunderbolt(tb_id("dock-0001")))
+        );
+    }
+
+    /// A USB baseline that fails on re-arm leaves the bus with no baseline,
+    /// which `status` says, and the next poll tries again. The failure is
+    /// logged once a minute while it lasts, not on every poll.
+    #[test]
+    fn test_a_usb_baseline_that_fails_on_rearm_is_retried_on_the_next_poll() {
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let mut bl = empty_baselines();
+        bl.usb = Some(snapshot_of(&[]));
+        let baselines = Arc::new(RwLock::new(bl));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        let mut failures = BaselineFailures::default();
+        let hub = usb_id("1d6b", "0002");
+        let failing = || Err(Error::Usb("cannot open the USB bus".to_string()));
+        let working = || Ok((snapshot_of(&[(&hub, 1)]), UsbNames::new()));
+        let usb_status = || {
+            socket::bus_states_json(&config.read().unwrap(), &baselines.read().unwrap())["usb"]
+                .clone()
+        };
+        let t0 = Instant::now();
+
+        poll_baselines(
+            failing,
+            &config,
+            &baselines,
+            &state,
+            true,
+            &mut failures,
+            t0,
+        );
+        assert!(baselines.read().unwrap().usb.is_none());
+        assert_eq!(usb_status(), "no_baseline");
+        assert_eq!(failures.warned_at.get("USB"), Some(&t0), "logged at once");
+
+        let mut retried = false;
+        let t1 = t0 + Duration::from_secs(1);
+        poll_baselines(
+            || {
+                retried = true;
+                failing()
+            },
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t1,
+        );
+        assert!(retried, "the next poll must retry the missing baseline");
+        assert_eq!(usb_status(), "no_baseline");
+        assert_eq!(
+            failures.warned_at.get("USB"),
+            Some(&t0),
+            "a second failure within the minute is not logged again"
+        );
+
+        let t2 = t0 + BASELINE_RETRY_WARN_EVERY;
+        poll_baselines(
+            failing,
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t2,
+        );
+        assert_eq!(
+            failures.warned_at.get("USB"),
+            Some(&t2),
+            "a minute on, logged again"
+        );
+
+        let t3 = t2 + Duration::from_secs(1);
+        poll_baselines(
+            working,
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t3,
+        );
+        assert_eq!(
+            baselines
+                .read()
+                .unwrap()
+                .usb
+                .as_ref()
+                .map(|s| s.count_of(&hub)),
+            Some(1)
+        );
+        assert_eq!(usb_status(), "watching");
+        assert!(
+            failures.warned_at.is_empty(),
+            "a bus that captured is forgotten"
+        );
+
+        poll_baselines(
+            || unreachable!("a bus with a baseline is not captured again"),
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t3,
+        );
     }
 
     /// `detect_changes` plus the `DisplayChange` formatter for a monitor
