@@ -254,7 +254,6 @@ in
           "CAP_DAC_OVERRIDE"      # write log files, shred files
           "CAP_KILL"              # kill processes during shutdown
           "CAP_CHOWN"             # chown control socket to socketGroup
-          "CAP_IPC_LOCK"          # mlockall
         ];
         CapabilityBoundingSet = [
           "CAP_SYS_BOOT"
@@ -263,7 +262,6 @@ in
           "CAP_DAC_OVERRIDE"
           "CAP_KILL"
           "CAP_CHOWN"
-          "CAP_IPC_LOCK"
         ];
 
         # Filesystem hardening: ProtectSystem=strict makes / read-only,
