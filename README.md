@@ -414,6 +414,7 @@ RestartSec=5
 WatchdogSec=30
 NotifyAccess=main
 WatchdogSignal=SIGKILL
+LimitCORE=0
 RuntimeDirectory=plugkill
 RuntimeDirectoryMode=0755
 Environment=RUST_LOG=info

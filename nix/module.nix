@@ -218,6 +218,8 @@ in
         # The default SIGABRT would core dump the daemon's memory, config and
         # device lists included, to disk where melt_self does not reach.
         WatchdogSignal = "SIGKILL";
+        # Nor may any other crash write one; systemd-coredump honours this.
+        LimitCORE = 0;
 
         # Must run as root for shutdown capability, sysfs access, and file shredding
         User = "root";

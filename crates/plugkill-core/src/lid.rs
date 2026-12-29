@@ -69,14 +69,19 @@ pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
 ///
 /// The method timeout on the connection bounds each call, but not the
 /// connect and auth handshake, and not a read made of several calls. This
-/// bounds the whole read. A read that has timed out and is still running
-/// makes later reads give up at once rather than pile up threads behind it.
+/// bounds the whole read. While any read that timed out is still running,
+/// later reads give up at once rather than pile up threads behind it.
+///
+/// Callers on several threads (the poll loop, socket connections) can each
+/// start a read before the first one times out, so up to one thread per
+/// such caller can be stuck at once. Every one of them is remembered until
+/// it finishes; none is forgotten because another finished first.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) struct BoundedRead {
     what: &'static str,
     timeout: Duration,
-    /// The `finished` flag of a read that timed out, until it finishes.
-    stuck: Mutex<Option<Arc<AtomicBool>>>,
+    /// The `finished` flags of reads that timed out and may still be running.
+    stuck: Mutex<Vec<Arc<AtomicBool>>>,
     last_warn: Mutex<Option<Instant>>,
 }
 
@@ -86,7 +91,7 @@ impl BoundedRead {
         Self {
             what,
             timeout,
-            stuck: Mutex::new(None),
+            stuck: Mutex::new(Vec::new()),
             last_warn: Mutex::new(None),
         }
     }
@@ -99,12 +104,12 @@ impl BoundedRead {
     ) -> Option<T> {
         {
             let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
-            if stuck.as_ref().is_some_and(|f| !f.load(Ordering::Acquire)) {
+            stuck.retain(|finished| !finished.load(Ordering::Acquire));
+            if !stuck.is_empty() {
                 drop(stuck);
                 self.warn_limited("an earlier read is still waiting for an answer");
                 return None;
             }
-            *stuck = None;
         }
 
         let finished = Arc::new(AtomicBool::new(false));
@@ -126,7 +131,10 @@ impl BoundedRead {
         match rx.recv_timeout(self.timeout) {
             Ok(value) => Some(value),
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                *self.stuck.lock().unwrap_or_else(PoisonError::into_inner) = Some(finished);
+                self.stuck
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(finished);
                 self.warn_limited(&format!("no answer within {:?}", self.timeout));
                 None
             }
@@ -478,6 +486,82 @@ mod tests {
             assert!(Instant::now() < deadline, "reads never resumed");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Two callers start a read before either times out. When the later
+    /// read finishes first, the earlier one is still stuck, and no new read
+    /// may start a thread until it finishes too.
+    #[test]
+    fn test_every_stuck_read_is_remembered() {
+        use std::sync::atomic::AtomicUsize;
+
+        static BOUND: BoundedRead = BoundedRead::new("test two callers", Duration::from_secs(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started) = mpsc::channel::<()>();
+
+        let start_caller = || {
+            let (release, blocked) = mpsc::channel::<()>();
+            let calls = Arc::clone(&calls);
+            let started_tx = started_tx.clone();
+            let caller = std::thread::spawn(move || {
+                BOUND.run(move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    started_tx.send(()).unwrap();
+                    let _ = blocked.recv();
+                })
+            });
+            started
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the reader did not start");
+            (release, caller)
+        };
+        let (release_first, first) = start_caller();
+        let (release_second, second) = start_caller();
+        assert_eq!(first.join().unwrap(), None);
+        assert_eq!(second.join().unwrap(), None);
+
+        // Waits on the remembered reads themselves, so a read that was
+        // forgotten makes this time out instead of passing by accident.
+        let wait_for = |what: &str, done: &dyn Fn(usize, usize) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (finished, running) = {
+                    let stuck = BOUND.stuck.lock().unwrap();
+                    let finished = stuck.iter().filter(|f| f.load(Ordering::Acquire)).count();
+                    (finished, stuck.len() - finished)
+                };
+                if done(finished, running) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{what}: {finished} remembered reads finished, {running} running"
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        drop(release_second);
+        wait_for("second read finishes", &|finished, running| {
+            finished == 1 && running == 1
+        });
+        let counted = Arc::clone(&calls);
+        let read = BOUND.run(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(read, None, "a read ran while the first one was stuck");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        drop(release_first);
+        wait_for("first read finishes", &|_, running| running == 0);
+        let counted = Arc::clone(&calls);
+        assert_eq!(
+            BOUND.run(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }),
+            Some(())
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
     #[test]

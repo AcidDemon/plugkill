@@ -169,6 +169,10 @@ fn main() {
         .format_timestamp_secs()
         .init();
 
+    if let Err(e) = disable_core_dumps() {
+        warn!("cannot turn off core dumps: {e}");
+    }
+
     let cli = Cli::parse();
 
     if cli.default_config {
@@ -878,6 +882,21 @@ fn main() {
 /// Moves the watchdog deadline a day out, long enough for any kill sequence.
 const WATCHDOG_HOLD_FOR_KILL: &[u8] = b"WATCHDOG_USEC=86400000000";
 
+/// A core dump would put the config (shred list, kill commands) and device
+/// lists on disk where melt_self does not reach. The unit sets `LimitCORE=0`;
+/// this also covers FreeBSD and unit files written before that line.
+fn disable_core_dumps() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit only reads the struct, which outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Tell the systemd watchdog a poll completed. Only the first failure is
 /// logged: one that persists ends in a watchdog restart, which logs itself.
 fn ping_watchdog(socket: Option<&OsStr>, warned: &mut bool) {
@@ -896,6 +915,8 @@ fn sd_notify(socket: Option<&OsStr>, message: &[u8]) -> std::io::Result<()> {
         return Ok(());
     };
     let sock = UnixDatagram::unbound()?;
+    // A receiver that stopped reading must not stall the poll loop or a kill.
+    sock.set_nonblocking(true)?;
     match path.as_bytes().strip_prefix(b"@") {
         #[cfg(target_os = "linux")]
         Some(name) => {
@@ -3181,5 +3202,47 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
         assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    /// A notify socket whose queue is full fails the ping instead of
+    /// blocking the poll loop, or a kill behind the watchdog hold.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sd_notify_does_not_block_on_a_full_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _listener) = notify_listener(dir.path());
+        // One sender per message: a single sender stops at its own send
+        // buffer before the receiver's queue is full.
+        let mut full = false;
+        for _ in 0..100_000 {
+            let filler = UnixDatagram::unbound().unwrap();
+            filler.set_nonblocking(true).unwrap();
+            if filler.send_to(b"WATCHDOG=1", &path).is_err() {
+                full = true;
+                break;
+            }
+        }
+        assert!(full, "could not fill the notify socket's queue");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(sd_notify(Some(path.as_os_str()), b"WATCHDOG=1"));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sd_notify blocked on a full socket");
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn test_core_dumps_are_turned_off() {
+        disable_core_dumps().unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: getrlimit only writes the struct, which outlives the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
     }
 }
