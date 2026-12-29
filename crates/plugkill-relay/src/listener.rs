@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::crypto::{self, NonceCache};
-use crate::notify::LastRelayed;
+use crate::notify::{LastRelayed, PeerKill};
 use crate::protocol::{self, PacketType};
 use crate::sender;
 use crate::trigger;
@@ -147,16 +147,29 @@ fn serve(
 
         if node.dry_run {
             warn!("[DRY RUN] would trigger local kill and relay to peers, skipping");
-        } else if node.last_relayed.claim() {
-            // Claimed before the local kill: the daemon's notice of
-            // that kill must find this KILL already passed on.
-            start_local_kill(local_kill, &packet.reason, node.local_kills);
-            relay(node, &packet.reason, packet.sender_id);
-        } else {
-            info!(
-                "KILL from '{}' came after this relay sent one, only ACKed",
-                peer.name
-            );
+            continue;
+        }
+        match node.last_relayed.claim_for_peer() {
+            PeerKill::KillAndPassOn => {
+                // Claimed before the local kill: the daemon's notice of
+                // that kill must find this KILL already passed on.
+                start_local_kill(local_kill, &packet.reason, node.local_kills);
+                relay(node, &packet.reason, packet.sender_id);
+            }
+            PeerKill::KillOnly => {
+                info!(
+                    "KILL from '{}' came after plugkill's own kill, asking for the local kill \
+                     once in case plugkill died, not passing it on",
+                    peer.name
+                );
+                start_local_kill(local_kill, &packet.reason, node.local_kills);
+            }
+            PeerKill::AckOnly => {
+                info!(
+                    "KILL from '{}' came after this relay asked for the local kill, only ACKed",
+                    peer.name
+                );
+            }
         }
     }
     Ok(())
@@ -678,7 +691,8 @@ mod tests {
 
     /// Every node lists every other node with its address. The origin's
     /// window is open, as after its notify path sent the KILL. One KILL from
-    /// it kills every other node once and the origin not at all.
+    /// it kills every other node once. The origin kills once if a pass-on
+    /// reaches it, as it would if its daemon had died, and otherwise not.
     fn one_kill_in_a_mesh(size: usize) {
         let keys: Vec<_> = (0..size).map(|_| crypto::generate_keypair()).collect();
         let sockets: Vec<_> = (0..size)
@@ -725,9 +739,8 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
 
         let counted: Vec<_> = kills.iter().map(|k| k.load(Ordering::SeqCst)).collect();
-        let mut expected = vec![1; size];
-        expected[0] = 0;
-        assert_eq!(counted, expected);
+        assert!(counted[0] <= 1, "{counted:?}");
+        assert!(counted[1..].iter().all(|&k| k == 1), "{counted:?}");
     }
 
     #[test]
@@ -825,18 +838,23 @@ mod tests {
         assert!(heard.iter().all(|n| *n == heard[0]), "{heard:?}");
     }
 
+    /// The daemon's notice opened the window, as the notify path does it.
+    /// The daemon may have died in its kill, so the first peer's KILL asks
+    /// for the local kill once.
     #[test]
-    fn kill_after_the_relays_own_kill_is_only_acked() {
+    fn kill_after_the_daemons_own_kill_asks_for_the_local_kill_once() {
         let window = Arc::new(LastRelayed::default());
         assert!(window.claim());
         let t = triangle(window);
-        let nonce = crypto::random_nonce();
+        let (first, second) = (crypto::random_nonce(), crypto::random_nonce());
 
-        t.kill(&nonce);
-        // The ACK of this retry shows the node is done with the KILL.
-        t.kill(&nonce);
+        t.kill(&first);
+        t.kill(&second);
+        // The ACK of this retry shows the node is done with the second KILL.
+        t.kill(&second);
 
-        assert_eq!(t.kills.load(Ordering::SeqCst), 0);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(t.kills.load(Ordering::SeqCst), 1);
         assert!(t.third_heard().is_empty());
     }
 
