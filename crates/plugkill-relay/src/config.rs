@@ -1,5 +1,6 @@
 use base64::prelude::*;
 use serde::Deserialize;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -206,6 +207,11 @@ fn check_address(addr: &str) -> Result<(), String> {
     }
     if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(format!("{addr:?} has no valid host"));
+    }
+    // The resolver reads such a host as an address, `010.0.0.1` as octal
+    // 8.0.0.1, so a typo would send the KILL to a stranger.
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') && host.parse::<Ipv4Addr>().is_err() {
+        return Err(format!("{addr:?} is not a valid IPv4 address"));
     }
     let port_ok = !port.is_empty()
         && port.bytes().all(|b| b.is_ascii_digit())
@@ -485,6 +491,19 @@ addresses = ["192.168.1.1:7654"]
         for addr in ["[::1]:7654", "[2001:db8::1]:7654", "2001:db8::1:7654"] {
             let err = load_with_peer("", &format!("addresses = [\"{addr}\"]")).unwrap_err();
             assert!(err.contains("IPv6"), "{addr}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_invalid_ipv4_literal_rejects() {
+        for addr in [
+            "10.0.0.256:7654",
+            "010.0.0.1:7654",
+            "10.0.0:7654",
+            "1234:7654",
+        ] {
+            let err = load_with_peer("", &format!("addresses = [\"{addr}\"]")).unwrap_err();
+            assert!(err.contains("not a valid IPv4 address"), "{addr}: {err}");
         }
     }
 
