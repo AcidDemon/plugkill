@@ -1,7 +1,7 @@
 use crate::config::{Config, PeerConfig, RetryConfig};
 use crate::crypto;
 use crate::protocol::{self, PacketType};
-use crate::resolve::Resolver;
+use crate::resolve;
 use log::{error, info, warn};
 use std::net::UdpSocket;
 use std::sync::mpsc;
@@ -168,9 +168,10 @@ fn deliver(
             None
         }
     };
-    let mut resolver = Resolver::new();
-    if let Some(socket) = &socket {
-        send_to_peer(socket, &mut resolver, peer, &kill.packet());
+    if let Some(socket) = &socket
+        && send_to_peer(socket, peer, &kill.packet()) == 0
+    {
+        warn!("peer '{}' has no resolved address yet", peer.name);
     }
     let _ = first_sent.send(());
     drop(first_sent);
@@ -194,7 +195,7 @@ fn deliver(
                     peer.name, retry.retry_deadline_secs
                 );
             }
-            send_to_peer(&socket, &mut resolver, peer, &kill.packet());
+            send_to_peer(&socket, peer, &kill.packet());
         }
 
         let mut until = Instant::now() + wait;
@@ -240,15 +241,19 @@ fn wait_for_ack(socket: &UdpSocket, until: Instant, nonce: &[u8; 16], peer: &Pee
     }
 }
 
-fn send_to_peer(socket: &UdpSocket, resolver: &mut Resolver, peer: &PeerConfig, packet: &[u8]) {
+/// Send `packet` to every address of `peer` that has an answer. Returns the
+/// number of addresses it went to.
+fn send_to_peer(socket: &UdpSocket, peer: &PeerConfig, packet: &[u8]) -> usize {
+    let mut sent = 0;
     for addr_str in &peer.addresses {
-        let addrs = resolver.resolve(addr_str);
-        for addr in addrs {
+        for addr in resolve::answers().get(addr_str) {
+            sent += 1;
             if let Err(e) = socket.send_to(packet, addr) {
                 warn!("failed to send to {} ({}): {}", peer.name, addr, e);
             }
         }
     }
+    sent
 }
 
 /// Check if a received packet is a valid ACK for our nonce. Returns peer name if valid.
@@ -593,5 +598,73 @@ mod tests {
         let result = fan.join().unwrap();
         assert_eq!(result.acked, ["live"]);
         assert_eq!(result.timed_out, ["silent"]);
+    }
+
+    #[test]
+    fn hostname_that_does_not_resolve_costs_no_time() {
+        let (privkey, pubkey) = crypto::generate_keypair();
+        let (_, nowhere_pub) = crypto::generate_keypair();
+        let (live, live_cfg) = silent_peer("live");
+        let config = Config {
+            general: Default::default(),
+            retry: RetryConfig {
+                ack_timeout_ms: 10,
+                max_retries: 0,
+                retry_deadline_secs: 0,
+            },
+            peers: vec![
+                PeerConfig {
+                    name: "nowhere".to_string(),
+                    pubkey: BASE64_STANDARD.encode(nowhere_pub),
+                    addresses: vec!["plugkill-test.invalid:7654".to_string()],
+                },
+                live_cfg,
+            ],
+        };
+
+        let start = Instant::now();
+        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let elapsed = start.elapsed();
+
+        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+        assert_eq!(result.timed_out, ["nowhere", "live"]);
+        let kill = receive(&live, Duration::from_millis(100)).expect("live peer got no KILL");
+        let (kill, _, _) = protocol::deserialize(&kill).unwrap();
+        assert_eq!(kill.packet_type, PacketType::Kill);
+    }
+
+    /// `localhost` would resolve, but nothing has recorded an answer for it,
+    /// so the fan-out sends nowhere until the lookup thread has one.
+    #[test]
+    fn fan_out_sends_to_the_recorded_answer_and_never_looks_up() {
+        let (privkey, pubkey) = crypto::generate_keypair();
+        let (live, mut peer) = silent_peer("live");
+        let live_addr = live.local_addr().unwrap();
+        let address = format!("localhost:{}", live_addr.port());
+        peer.addresses = vec![address.clone()];
+        let config = Config {
+            general: Default::default(),
+            retry: RetryConfig {
+                ack_timeout_ms: 10,
+                max_retries: 0,
+                retry_deadline_secs: 0,
+            },
+            peers: vec![peer],
+        };
+
+        fan_out(&config, &privkey, &pubkey, "test", None);
+        assert!(
+            receive(&live, Duration::from_millis(100)).is_none(),
+            "the fan-out looked the hostname up itself"
+        );
+
+        resolve::answers()
+            .update(&address, Ok(vec![live_addr]))
+            .unwrap();
+        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        assert_eq!(result.timed_out, ["live"]);
+        let kill = receive(&live, Duration::from_millis(100)).expect("live peer got no KILL");
+        let (kill, _, _) = protocol::deserialize(&kill).unwrap();
+        assert_eq!(kill.packet_type, PacketType::Kill);
     }
 }
