@@ -3,7 +3,7 @@ use crate::sender::{FanOut, FanOutResult};
 use log::{error, info, warn};
 use plugkill_core::relay_notify::{self, Answer, KILL_EVENT, Notice};
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -85,12 +85,9 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     }
     let meta =
         fs::symlink_metadata(dir).map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
-            "{} must be a directory with mode 0700",
-            dir.display()
-        ));
-    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let relay_uid = unsafe { libc::geteuid() };
+    check_private_dir(dir, meta.is_dir(), meta.mode(), meta.uid(), relay_uid)?;
 
     // A socket left behind by an earlier run would make bind fail. One that
     // still takes connections belongs to a running relay and stays.
@@ -124,6 +121,24 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     fs::set_permissions(path, Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
     Ok(listener)
+}
+
+/// Refuse a directory that another user could enter, or that another user
+/// owns: its owner can remove the relay's socket and bind one of their own.
+fn check_private_dir(
+    dir: &Path,
+    is_dir: bool,
+    mode: u32,
+    owner: u32,
+    relay_uid: u32,
+) -> Result<(), String> {
+    if !is_dir || mode & 0o077 != 0 || owner != relay_uid {
+        return Err(format!(
+            "{} must be a directory with mode 0700 that belongs to uid {relay_uid}, the user the relay runs as",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Answer kill notices from the daemon, one at a time. Never returns.
@@ -426,6 +441,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    #[test]
+    fn directory_of_another_user_is_refused() {
+        let dir = Path::new("/run/plugkill-relay");
+
+        let err = check_private_dir(dir, true, 0o40700, 1000, 0).unwrap_err();
+
+        assert!(err.contains("/run/plugkill-relay"), "{err}");
+        assert!(err.contains("belongs to uid 0"), "{err}");
+        assert!(check_private_dir(dir, true, 0o40700, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn bind_accepts_a_private_directory_the_relays_user_made() {
+        let dir = private_dir();
+
+        assert!(bind(&dir.path().join("notify.sock")).is_ok());
     }
 
     #[test]
