@@ -2757,7 +2757,10 @@ mod tests {
             .unwrap();
         assert!(mono_before.elapsed() < Duration::from_secs(60));
         let mut guard = st.lock().unwrap();
-        assert!(!guard.admit_paired(usb_ref(), None, resumed, true));
+        assert_eq!(
+            guard.admit_paired(usb_ref(), None, resumed, true),
+            Ok(false)
+        );
         assert!(guard.allowances.is_empty());
     }
 

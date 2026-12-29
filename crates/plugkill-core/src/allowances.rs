@@ -368,7 +368,7 @@ mod tests {
     fn test_an_expiry_past_the_end_of_the_clock_is_refused() {
         let t0 = BootInstant::now();
         assert!(
-            Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, Some(Duration::MAX)).is_none()
+            Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, Some(Duration::MAX)).is_err()
         );
     }
 
@@ -472,7 +472,7 @@ mod tests {
         let error = Allowance::new(
             r("usb:1d6b:0002"),
             Grant::Promoted,
-            Instant::now(),
+            BootInstant::now(),
             Some(Duration::from_secs(u64::MAX)),
         )
         .expect_err("an expiry past the end of the clock is refused");

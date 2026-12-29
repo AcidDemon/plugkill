@@ -28,7 +28,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BANNER: &str = concat!(
     "Plugkill ",
@@ -668,7 +668,7 @@ fn main() {
     } else {
         None
     };
-    baseline_failures.report(&startup_failed, Instant::now());
+    baseline_failures.report(&startup_failed, BootInstant::now());
 
     let display_baseline = if cfg.general.watch_display {
         let snapshot = display::display_snapshot(&cfg.display.ignore);
@@ -2174,14 +2174,14 @@ const BASELINE_RETRY_WARN_EVERY: Duration = Duration::from_secs(60);
 /// every poll logs once a minute and not on every poll.
 #[derive(Default)]
 struct BaselineFailures {
-    warned_at: HashMap<&'static str, Instant>,
+    warned_at: HashMap<&'static str, BootInstant>,
 }
 
 impl BaselineFailures {
     /// Log the buses in `failed` that are due, and forget every bus not in
     /// it: that one captured, or was not attempted because it has a baseline
     /// or is switched off. Returns the buses it logged.
-    fn report(&mut self, failed: &[BaselineFailure], now: Instant) -> Vec<&'static str> {
+    fn report(&mut self, failed: &[BaselineFailure], now: BootInstant) -> Vec<&'static str> {
         self.warned_at
             .retain(|bus, _| failed.iter().any(|(f, _)| f == bus));
         let mut logged = Vec::new();
@@ -2213,7 +2213,7 @@ fn poll_baselines(
     daemon_state: &Arc<Mutex<DaemonState>>,
     rearm: bool,
     failures: &mut BaselineFailures,
-    now: Instant,
+    now: BootInstant,
 ) {
     let cfg = config_arc.read().unwrap();
     if rearm {
@@ -2378,6 +2378,7 @@ mod tests {
     use super::*;
     use plugkill_core::allowances::{Allowance, Grant};
     use std::thread;
+    use std::time::Instant;
 
     /// Only the display bus is on. Display is the one bus a unit test can
     /// drive: `display_snapshot` reports whatever sysfs offers and cannot
@@ -2717,7 +2718,7 @@ mod tests {
     /// thread when the next device appeared. The device stays a violation.
     #[test]
     fn test_a_window_that_cannot_build_its_expiry_keeps_the_violation() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let stick = DeviceRef::Usb(usb_id("0781", "5583"));
         let st = window_state(now, Duration::from_secs(60));
         st.lock().unwrap().pairing.as_mut().unwrap().ttl = Some(Duration::from_secs(u64::MAX));
@@ -2737,7 +2738,7 @@ mod tests {
     /// makes still get the state.
     #[test]
     fn test_the_poll_loop_gets_the_state_from_a_poisoned_lock() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let st = window_state(now, Duration::from_secs(60));
         let handler = Arc::clone(&st);
         let died = thread::spawn(move || {
@@ -3125,6 +3126,7 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
         );
 
         assert!(
@@ -3161,6 +3163,7 @@ mod tests {
                 &config,
                 &baselines,
                 &state,
+                BootInstant::now,
             );
 
             assert_eq!(
@@ -3600,7 +3603,7 @@ mod tests {
             socket::bus_states_json(&config.read().unwrap(), &baselines.read().unwrap())["usb"]
                 .clone()
         };
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
 
         poll_baselines(
             failing,
@@ -3616,7 +3619,7 @@ mod tests {
         assert_eq!(failures.warned_at.get("USB"), Some(&t0), "logged at once");
 
         let mut retried = false;
-        let t1 = t0 + Duration::from_secs(1);
+        let t1 = after(t0, 1);
         poll_baselines(
             || {
                 retried = true;
@@ -3637,7 +3640,7 @@ mod tests {
             "a second failure within the minute is not logged again"
         );
 
-        let t2 = t0 + BASELINE_RETRY_WARN_EVERY;
+        let t2 = t0.checked_add(BASELINE_RETRY_WARN_EVERY).unwrap();
         poll_baselines(
             failing,
             &config,
@@ -3653,7 +3656,7 @@ mod tests {
             "a minute on, logged again"
         );
 
-        let t3 = t2 + Duration::from_secs(1);
+        let t3 = after(t2, 1);
         poll_baselines(
             working,
             &config,
@@ -3755,7 +3758,7 @@ mod tests {
             &state,
             false,
             &mut BaselineFailures::default(),
-            Instant::now(),
+            BootInstant::now(),
         );
 
         assert!(retried, "the USB bus has no baseline and is retried");

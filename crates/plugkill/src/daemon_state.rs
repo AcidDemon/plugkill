@@ -288,6 +288,11 @@ impl<T> Mutex<T> {
     pub fn is_poisoned(&self) -> bool {
         self.inner.is_poisoned()
     }
+
+    #[cfg(test)]
+    pub fn try_lock(&self) -> std::sync::TryLockResult<MutexGuard<'_, T>> {
+        self.inner.try_lock()
+    }
 }
 
 /// `std::sync::RwLock` without the panic on poison, as `Mutex` above.
