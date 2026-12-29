@@ -128,14 +128,24 @@ pub fn is_session_locked() -> Option<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
+static SESSION_LOCK_DBUS: crate::lid::BoundedRead =
+    crate::lid::BoundedRead::new("session lock state from logind", crate::lid::LOGIND_TIMEOUT);
+
+/// The whole read, one call per session included, gets `LOGIND_TIMEOUT`.
+/// Running out of it reads as undeterminable.
+#[cfg(target_os = "linux")]
+fn is_session_locked_linux() -> Option<bool> {
+    SESSION_LOCK_DBUS.run(is_session_locked_dbus).flatten()
+}
+
 /// `Some(true)` if any graphical logind session has `LockedHint == true`,
 /// `Some(false)` if all are unlocked, `None` on D-Bus errors.
 #[cfg(target_os = "linux")]
-fn is_session_locked_linux() -> Option<bool> {
-    use zbus::blocking::Connection;
+fn is_session_locked_dbus() -> Option<bool> {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
-    let conn = match Connection::system() {
+    let conn = match crate::lid::logind_connection() {
         Ok(c) => c,
         Err(e) => {
             warn!("failed to connect to system D-Bus: {e}");
