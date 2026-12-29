@@ -88,3 +88,14 @@ jobs:
       # entry and icon that postInstall lays down.
       - name: Package
         run: nix build .#gui
+
+  prose:
+    name: Banned characters and filler words
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check
+        run: .github/scripts/check-prose.sh
