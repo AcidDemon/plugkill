@@ -210,6 +210,10 @@ window.plugkill-dashboard {
 .lamp.on {
   background-color: #2ecc40;
 }
+/* Switched on, but a change there is not killed for: the learning yellow. */
+.lamp.warn {
+  background-color: #f5c211;
+}
 .tile-icon {
   color: inherit;
 }
@@ -356,6 +360,9 @@ window.plugkill-dashboard {
 }
 .light .lamp.on {
   background-color: #2ecc40;
+}
+.light .lamp.warn {
+  background-color: #f5c211;
 }
 .light .tile.off,
 .light .tile.off .tile-value {
