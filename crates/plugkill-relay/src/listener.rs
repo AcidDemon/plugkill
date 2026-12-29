@@ -6,17 +6,31 @@ use crate::sender;
 use crate::trigger;
 use log::{error, info, warn};
 use std::net::UdpSocket;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TIMESTAMP_WINDOW_SECS: u64 = 5;
 
-/// Run the UDP listener. Blocks until `shutdown` is set to true.
+/// How long one receive waits before the listener looks at `shutdown` again.
+const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Starts this machine's kill sequence with a peer's reason.
+type LocalKill = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Bind the UDP socket the listener serves.
+pub fn bind(port: u16) -> Result<UdpSocket, String> {
+    let bind_addr = format!("0.0.0.0:{port}");
+    UdpSocket::bind(&bind_addr).map_err(|e| format!("cannot bind UDP {bind_addr}: {e}"))
+}
+
+/// Run the UDP listener on `socket`. Returns when `shutdown` is set, or
+/// early when the socket cannot be served.
 /// When `dry_run` is true, KILL packets are validated and ACKed but
 /// no local kill or chain propagation is triggered.
 pub fn run(
+    socket: &UdpSocket,
     config: &Config,
     private_key: &[u8; 32],
     our_pubkey: &[u8; 32],
@@ -24,17 +38,6 @@ pub fn run(
     dry_run: bool,
     last_relayed: &LastRelayed,
 ) {
-    let bind_addr = format!("0.0.0.0:{}", config.general.listen_port);
-    let socket = match UdpSocket::bind(&bind_addr) {
-        Ok(s) => s,
-        Err(e) => {
-            error!("failed to bind UDP listener on {bind_addr}: {e}");
-            return;
-        }
-    };
-
-    info!("listening on UDP {}", bind_addr);
-
     let node = Node {
         config,
         private_key,
@@ -42,9 +45,13 @@ pub fn run(
         dry_run,
         last_relayed,
     };
-    serve(&socket, &node, &shutdown, &|reason| {
-        trigger::trigger_local_kill(&config.general.plugkill_socket, reason)
+    let plugkill_socket = config.general.plugkill_socket.clone();
+    let local_kill: LocalKill = Arc::new(move |reason: &str| {
+        trigger::trigger_local_kill(&plugkill_socket, reason, &trigger::force_poweroff)
     });
+    if let Err(e) = serve(socket, &node, &shutdown, &local_kill) {
+        error!("UDP listener: {e}");
+    }
 }
 
 /// What the listener acts with.
@@ -58,14 +65,20 @@ struct Node<'a> {
 
 /// Answer datagrams on `socket` until `shutdown` is set. `local_kill` starts
 /// this machine's kill sequence with the peer's reason.
-fn serve(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool, local_kill: &dyn Fn(&str)) {
+fn serve(
+    socket: &UdpSocket,
+    node: &Node,
+    shutdown: &AtomicBool,
+    local_kill: &LocalKill,
+) -> Result<(), String> {
     let config = node.config;
     socket
-        .set_read_timeout(Some(std::time::Duration::from_millis(500)))
-        .expect("failed to set read timeout");
+        .set_read_timeout(Some(RECV_TIMEOUT))
+        .map_err(|e| format!("cannot set the receive timeout: {e}"))?;
 
     let mut nonce_cache = NonceCache::new();
     let mut recv_buf = [0u8; protocol::MAX_PACKET_SIZE];
+    let mut local_kills = Vec::new();
 
     while !shutdown.load(Ordering::Relaxed) {
         let (len, src) = match socket.recv_from(&mut recv_buf) {
@@ -99,11 +112,7 @@ fn serve(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool, local_kill: &dy
             continue;
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let diff = now.abs_diff(packet.timestamp);
+        let diff = unix_now().abs_diff(packet.timestamp);
         if diff > TIMESTAMP_WINDOW_SECS {
             warn!(
                 "stale packet from '{}': timestamp delta {}s",
@@ -148,7 +157,7 @@ fn serve(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool, local_kill: &dy
                 } else if node.last_relayed.claim() {
                     // Claimed before the local kill: the daemon's notice of
                     // that kill must find this KILL already passed on.
-                    local_kill(&packet.reason);
+                    local_kills.extend(start_local_kill(local_kill, &packet.reason));
                     relay(node, &packet.reason, packet.sender_id);
                 } else {
                     info!(
@@ -158,6 +167,47 @@ fn serve(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool, local_kill: &dy
                 }
             }
             PacketType::Ack => {}
+        }
+    }
+    // A shutdown waits for a local kill under way, which may still have to
+    // power off.
+    for handle in local_kills {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
+/// Seconds since the Unix epoch, 0 for a clock set before it. A KILL then
+/// fails the timestamp check instead of ending the listener.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Call `local_kill` on a thread of its own and return once that thread is
+/// calling it. Asking the daemon and watching it start takes seconds, and the
+/// listener keeps answering retries meanwhile. Returns the thread, if it
+/// started.
+fn start_local_kill(local_kill: &LocalKill, reason: &str) -> Option<thread::JoinHandle<()>> {
+    let (calling, called) = mpsc::channel();
+    let kill = Arc::clone(local_kill);
+    let owned_reason = reason.to_string();
+    let spawned = thread::Builder::new()
+        .name("local-kill".to_string())
+        .spawn(move || {
+            let _ = calling.send(());
+            kill(&owned_reason);
+        });
+    match spawned {
+        Ok(handle) => {
+            let _ = called.recv();
+            Some(handle)
+        }
+        Err(e) => {
+            error!("cannot start the local kill thread, killing from the listener: {e}");
+            local_kill(reason);
+            None
         }
     }
 }
@@ -207,10 +257,7 @@ fn send_ack(
     private_key: &[u8; 32],
     our_pubkey: &[u8; 32],
 ) {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let timestamp = unix_now();
     let ack_nonce = crypto::random_nonce();
     let reason = hex::encode(kill_nonce);
 
@@ -298,8 +345,9 @@ mod tests {
         config: Config,
         private_key: [u8; 32],
         last_relayed: Arc<LastRelayed>,
-        local_kill: impl Fn(&str) + Send + 'static,
+        local_kill: impl Fn(&str) + Send + Sync + 'static,
     ) -> Running {
+        let local_kill: LocalKill = Arc::new(local_kill);
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = shutdown.clone();
         let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&private_key)
@@ -313,7 +361,7 @@ mod tests {
                 dry_run: false,
                 last_relayed: &last_relayed,
             };
-            serve(&socket, &node, &flag, &local_kill);
+            serve(&socket, &node, &flag, &local_kill).unwrap();
         });
         Running {
             shutdown,
@@ -337,9 +385,8 @@ mod tests {
             && crypto::verify(pubkey, msg, &sig)
     }
 
-    /// The local kill has returned before the KILL goes on to the next peer.
-    /// The stub takes 100 ms, so a fan-out started before it or beside it
-    /// reaches the peer first.
+    /// The local kill has been called before the KILL goes on to the next
+    /// peer, and after the window was claimed.
     #[test]
     fn local_kill_comes_before_the_first_forwarded_datagram() {
         let (origin_key, origin_pub) = crypto::generate_keypair();
@@ -361,9 +408,7 @@ mod tests {
             node_key,
             last_relayed,
             move |_| {
-                let mark_first = marked.covers_now();
-                thread::sleep(Duration::from_millis(100));
-                seen.lock().unwrap().push(if mark_first {
+                seen.lock().unwrap().push(if marked.covers_now() {
                     "local kill"
                 } else {
                     "local kill before mark"
@@ -387,6 +432,99 @@ mod tests {
         forwarded.join().unwrap();
 
         assert_eq!(*events.lock().unwrap(), ["local kill", "forwarded"]);
+    }
+
+    /// A local kill that has not returned holds up neither the pass-on nor
+    /// the ACK of a retry.
+    #[test]
+    fn local_kill_that_hangs_delays_neither_pass_on_nor_ack() {
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let (_, next_pub) = crypto::generate_keypair();
+        let next = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let _node = listen(
+            socket,
+            config(vec![
+                peer("origin", &origin_pub, None),
+                peer("next", &next_pub, Some(next.local_addr().unwrap())),
+            ]),
+            node_key,
+            Arc::default(),
+            move |_| {
+                // Bounded, so a listener that waits for this fails the test
+                // rather than hanging it.
+                let _ = released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+            },
+        );
+
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nonce = crypto::random_nonce();
+        let sent = Instant::now();
+        origin
+            .send_to(
+                &kill_packet(&origin_key, &origin_pub, &nonce, now_secs()),
+                node_addr,
+            )
+            .unwrap();
+
+        next.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+        let n = next.recv(&mut buf).expect("the next peer got no KILL");
+        let elapsed = sent.elapsed();
+        assert_eq!(
+            protocol::deserialize(&buf[..n]).unwrap().0.packet_type,
+            PacketType::Kill
+        );
+        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+
+        assert!(receive_ack(&origin, &nonce, &node_pub), "no first ACK");
+        let retry = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
+        origin.send_to(&retry, node_addr).unwrap();
+        assert!(
+            receive_ack(&origin, &nonce, &node_pub),
+            "no ACK of the retry"
+        );
+
+        release.send(()).unwrap();
+    }
+
+    /// A shutdown while the local kill runs waits for it: it may still have
+    /// to power off.
+    #[test]
+    fn shutdown_waits_for_the_local_kill() {
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let node = listen(
+            socket,
+            config(vec![peer("origin", &origin_pub, None)]),
+            node_key,
+            Arc::default(),
+            move |_| {
+                thread::sleep(Duration::from_millis(700));
+                finished.store(true, Ordering::SeqCst);
+            },
+        );
+
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nonce = crypto::random_nonce();
+        let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
+        origin.send_to(&kill, node_addr).unwrap();
+        assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
+        drop(node);
+
+        assert!(done.load(Ordering::SeqCst), "the listener ended first");
     }
 
     /// The sender resends because the ACK got lost. The node answers both
@@ -663,6 +801,8 @@ mod tests {
         assert_eq!(result.acked, ["late"]);
         assert!(result.timed_out.is_empty());
         assert!(started.elapsed() < Duration::from_secs(4));
+        // The ACK goes out before the local kill, which runs on its own thread.
+        thread::sleep(Duration::from_millis(100));
         assert_eq!(kills.load(Ordering::SeqCst), 1);
     }
 }

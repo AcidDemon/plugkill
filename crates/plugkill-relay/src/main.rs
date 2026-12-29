@@ -10,10 +10,12 @@ mod trigger;
 use base64::prelude::*;
 use clap::Parser;
 use log::{error, info};
-use std::path::PathBuf;
+use std::net::UdpSocket;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const BANNER: &str = concat!(
@@ -151,78 +153,134 @@ fn main() {
         cfg.general.plugkill_socket.display()
     );
 
+    // Both sockets before anything else: a relay that cannot listen exits, so
+    // its unit shows the failure and the service manager restarts it.
+    let (notify_listener, udp) = match bind_sockets(&cfg.general) {
+        Ok(sockets) => sockets,
+        Err(e) => {
+            error!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let notify_path = cfg.general.notify_socket.clone();
+    info!("  notify socket: {}", notify_path.display());
+    info!("listening on UDP 0.0.0.0:{}", cfg.general.listen_port);
+
     let shutdown = Arc::new(AtomicBool::new(false));
 
     for &sig in &[signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         if let Err(e) = signal_hook::flag::register(sig, shutdown.clone()) {
-            error!("failed to register signal handler for {sig}: {e}");
-            std::process::exit(1);
+            exit_removing(
+                &notify_path,
+                &format!("failed to register signal handler for {sig}: {e}"),
+            );
         }
     }
 
     resolve::start(&cfg.peers);
 
-    // Start UDP listener in background thread
-    let listener_cfg = cfg.clone();
-    let listener_privkey = private_key;
-    let listener_pubkey = our_pubkey;
-    let listener_shutdown = shutdown.clone();
     let last_relayed = Arc::new(notify::LastRelayed::default());
-    let listener_last_relayed = last_relayed.clone();
-    let listener_handle = thread::spawn(move || {
-        listener::run(
-            &listener_cfg,
-            &listener_privkey,
-            &listener_pubkey,
-            listener_shutdown,
-            dry_run,
-            &listener_last_relayed,
-        );
+    let listener_handle = {
+        let cfg = cfg.clone();
+        let shutdown = shutdown.clone();
+        let last_relayed = last_relayed.clone();
+        thread::Builder::new()
+            .name("listener".to_string())
+            .spawn(move || {
+                listener::run(
+                    &udp,
+                    &cfg,
+                    &private_key,
+                    &our_pubkey,
+                    shutdown,
+                    dry_run,
+                    &last_relayed,
+                );
+            })
+    };
+    let listener_handle = listener_handle.unwrap_or_else(|e| {
+        exit_removing(
+            &notify_path,
+            &format!("cannot start the UDP listener thread: {e}"),
+        )
     });
 
-    let notify_path = start_notify(notify::Relay {
-        config: cfg,
-        private_key,
-        our_pubkey,
-        dry_run,
-        last_relayed,
+    let plugkill_socket = cfg.general.plugkill_socket.clone();
+    let notify_handle = start_notify(
+        notify_listener,
+        notify::Relay {
+            config: cfg,
+            private_key,
+            our_pubkey,
+            dry_run,
+            last_relayed,
+        },
+    )
+    .unwrap_or_else(|e| {
+        exit_removing(
+            &notify_path,
+            &format!("cannot start the notify thread: {e}"),
+        )
     });
+
+    trigger::warn_if_daemon_dry_run(&plugkill_socket, dry_run);
 
     while !shutdown.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
+        // A listener that saw the shutdown flag has ended on purpose.
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if listener_handle.is_finished() {
+            exit_removing(
+                &notify_path,
+                "the UDP listener stopped, peers' KILLs no longer reach this machine",
+            );
+        }
+        if notify_handle.is_finished() {
+            exit_removing(
+                &notify_path,
+                "the notify thread stopped, local kills no longer reach any peer",
+            );
+        }
     }
 
     info!("shutting down");
     let _ = listener_handle.join();
-    if let Some(path) = notify_path {
-        let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(&notify_path);
+}
+
+/// Log `why`, remove the notify socket this relay bound, and exit non-zero.
+fn exit_removing(notify_path: &Path, why: &str) -> ! {
+    error!("{why}");
+    let _ = std::fs::remove_file(notify_path);
+    std::process::exit(1);
+}
+
+/// Bind the notify socket, then the UDP socket. On an error nothing stays
+/// bound, and nothing is removed at the notify path that the relay did not
+/// bind there.
+fn bind_sockets(general: &config::GeneralConfig) -> Result<(UnixListener, UdpSocket), String> {
+    let notify_listener = notify::bind(&general.notify_socket)
+        .map_err(|e| format!("cannot serve the notify socket: {e}"))?;
+    match listener::bind(general.listen_port) {
+        Ok(udp) => Ok((notify_listener, udp)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&general.notify_socket);
+            Err(e)
+        }
     }
 }
 
-/// Serve the daemon's kill notices on `general.notify_socket`. Returns the
-/// path if the relay bound it, so that only its own socket is removed.
-fn start_notify(relay: notify::Relay) -> Option<PathBuf> {
-    // The daemon tells us when a kill starts. Without this socket a local
-    // kill reaches no peer, but a peer's KILL still reaches this machine, so
-    // the relay keeps running.
-    let notify_path = relay.config.general.notify_socket.clone();
-    match notify::bind(&notify_path) {
-        Ok(notify_listener) => {
-            info!("  notify socket: {}", notify_path.display());
-            let relay = Arc::new(relay);
-            let spawned = thread::Builder::new()
-                .name("notify".to_string())
-                .spawn(move || notify::serve(notify_listener, relay));
-            if let Err(e) = spawned {
-                error!("cannot start the notify thread, local kills reach no peer: {e}");
-            }
-            Some(notify_path)
-        }
-        Err(e) => {
-            error!("cannot serve the notify socket, local kills reach no peer: {e}");
-            None
-        }
-    }
+/// Serve the daemon's kill notices on a thread of their own.
+fn start_notify(
+    notify_listener: UnixListener,
+    relay: notify::Relay,
+) -> std::io::Result<JoinHandle<()>> {
+    let relay = Arc::new(relay);
+    thread::Builder::new()
+        .name("notify".to_string())
+        .spawn(move || notify::serve(notify_listener, relay))
 }
 
 #[cfg(test)]
@@ -231,22 +289,24 @@ mod tests {
     use plugkill_core::relay_notify::{Answer, NOTIFY_BUDGET, notify_kill};
 
     #[test]
-    fn relay_serves_the_notify_socket_from_its_config() {
+    fn notify_thread_answers_a_notice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("relay").join("notify.sock");
         let (private_key, our_pubkey) = crypto::generate_keypair();
-        let mut config: config::Config = toml::from_str("").unwrap();
-        config.general.notify_socket = path.clone();
+        let config: config::Config = toml::from_str("").unwrap();
 
-        let bound = start_notify(notify::Relay {
-            config,
-            private_key,
-            our_pubkey,
-            dry_run: true,
-            last_relayed: Arc::default(),
-        });
+        let handle = start_notify(
+            notify::bind(&path).unwrap(),
+            notify::Relay {
+                config,
+                private_key,
+                our_pubkey,
+                dry_run: true,
+                last_relayed: Arc::default(),
+            },
+        );
 
-        assert_eq!(bound, Some(path.clone()));
+        assert!(handle.is_ok());
         assert_eq!(
             notify_kill(&path, "test", true, NOTIFY_BUDGET),
             Ok(Answer::Logged)
@@ -255,22 +315,17 @@ mod tests {
 
     #[test]
     fn relay_that_cannot_bind_does_not_claim_the_path() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.path().join("plugkill.sock");
         std::fs::write(&path, "not a socket").unwrap();
-        let (private_key, our_pubkey) = crypto::generate_keypair();
         let mut config: config::Config = toml::from_str("").unwrap();
         config.general.notify_socket = path.clone();
 
-        let bound = start_notify(notify::Relay {
-            config,
-            private_key,
-            our_pubkey,
-            dry_run: true,
-            last_relayed: Arc::default(),
-        });
+        let err = bind_sockets(&config.general).unwrap_err();
 
-        assert_eq!(bound, None);
+        assert!(err.contains("not a socket"), "{err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
     }
 }

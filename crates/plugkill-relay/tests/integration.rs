@@ -152,3 +152,68 @@ fn dry_run_trigger_sends_nothing() {
         .failure();
     assert!(peer.recv(&mut buf).is_ok(), "the KILL did not arrive");
 }
+
+/// A serving relay's settings: `port`, and its sockets in `sockets`.
+fn serving(port: u16, sockets: &std::path::Path) -> String {
+    format!(
+        "listen_only = true\nlisten_port = {port}\nnotify_socket = \"{}\"\nplugkill_socket = \"{}\"\n",
+        sockets.join("notify.sock").display(),
+        sockets.join("plugkill.sock").display()
+    )
+}
+
+/// A temp directory with mode 0700, as `notify::bind` wants for its socket.
+fn private_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+/// A UDP port on 127.0.0.1 held for the test, which the relay cannot bind.
+fn taken_port() -> (std::net::UdpSocket, u16) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+#[test]
+fn relay_on_a_port_already_bound_exits_non_zero() {
+    let (_taken, port) = taken_port();
+    let sockets = private_dir();
+    let (_dir, config) = relay_config(&serving(port, sockets.path()));
+
+    let out = relay()
+        .arg("--config")
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("cannot bind UDP"), "{stderr}");
+    assert!(
+        !sockets.path().join("notify.sock").exists(),
+        "the relay left its notify socket behind"
+    );
+}
+
+#[test]
+fn relay_that_finds_a_file_at_the_notify_path_exits_non_zero_and_keeps_it() {
+    let (_taken, port) = taken_port();
+    let sockets = private_dir();
+    let notify = sockets.path().join("notify.sock");
+    std::fs::write(&notify, "keep").unwrap();
+    let (_dir, config) = relay_config(&serving(port, sockets.path()));
+
+    let out = relay()
+        .arg("--config")
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("not a socket"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&notify).unwrap(), "keep");
+}
