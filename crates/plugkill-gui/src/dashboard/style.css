@@ -361,12 +361,12 @@ window.plugkill-dashboard {
 .light .lamp.on {
   background-color: #2ecc40;
 }
-.light .lamp.warn {
-  background-color: #f5c211;
-}
 .light .tile.off,
 .light .tile.off .tile-value {
   color: #8b949c;
+}
+.light .lamp.warn {
+  background-color: #f5c211;
 }
 .light .down {
   background-color: #eef1f4;
