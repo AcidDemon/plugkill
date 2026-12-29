@@ -152,10 +152,20 @@ fn output_within(
         .spawn()?;
     let mut pipe = child.stdout.take().expect("stdout is piped");
     // Drained on its own thread so a full pipe cannot stall the child.
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        pipe.read_to_end(&mut buf).map(|_| buf)
-    });
+    let reader = std::thread::Builder::new()
+        .name("plugkill-pciconf".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            pipe.read_to_end(&mut buf).map(|_| buf)
+        });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {

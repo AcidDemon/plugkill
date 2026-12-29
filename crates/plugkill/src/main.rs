@@ -2711,6 +2711,42 @@ mod tests {
         );
     }
 
+    /// The lock state is read before the state lock, behind a copy of the
+    /// checks that return early. If the copy skips a poll that does reach the
+    /// lock check, the state reads as unknown and the unplug counts toward a
+    /// kill with someone at an unlocked machine.
+    #[test]
+    fn test_power_trigger_once_asks_for_the_lock_state_until_it_fires() {
+        for fired_before in [false, true] {
+            let mut cfg = power_config(PowerPolicy::TriggerOnce, 0);
+            cfg.power.require_locked = true;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+            state.lock().unwrap().power_trigger_once_fired = fired_before;
+            let mut asked = false;
+
+            let fired = check_power_violation_with(
+                || PowerState::Battery,
+                || {
+                    asked = true;
+                    Some(false)
+                },
+                &config,
+                &baselines,
+                &state,
+            );
+
+            assert_eq!(
+                asked, !fired_before,
+                "fired_before={fired_before}: lock state asked={asked}"
+            );
+            assert_eq!(
+                fired, None,
+                "fired_before={fired_before}: an unlocked session or a spent trigger must not fire"
+            );
+        }
+    }
+
     /// When the grace runs out the violation fires and the record goes away,
     /// so nothing reports a countdown past the kill.
     #[test]

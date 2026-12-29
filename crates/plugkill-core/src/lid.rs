@@ -48,7 +48,7 @@ pub fn read_lid_state() -> LidState {
 }
 
 /// How long one logind read may take before the caller gives up on it.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 pub(crate) const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often a read that keeps timing out is logged.

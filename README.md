@@ -413,6 +413,7 @@ Restart=on-failure
 RestartSec=5
 WatchdogSec=30
 NotifyAccess=main
+WatchdogSignal=SIGKILL
 RuntimeDirectory=plugkill
 RuntimeDirectoryMode=0755
 Environment=RUST_LOG=info

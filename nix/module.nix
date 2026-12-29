@@ -215,6 +215,9 @@ in
         # restarted instead of looking alive with nothing watching.
         WatchdogSec = 30;
         NotifyAccess = "main";
+        # The default SIGABRT would core dump the daemon's memory, config and
+        # device lists included, to disk where melt_self does not reach.
+        WatchdogSignal = "SIGKILL";
 
         # Must run as root for shutdown capability, sysfs access, and file shredding
         User = "root";
