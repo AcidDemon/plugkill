@@ -611,6 +611,7 @@ fn main() {
         if cfg.network.grace_secs > 0 {
             info!("  grace period: {}s", cfg.network.grace_secs);
         }
+        warn_network_baseline(&snapshot, &cfg.network.interfaces);
         Some(snapshot)
     } else {
         None
@@ -877,8 +878,14 @@ fn main() {
         // Process violation outside of read locks
         if let Some(violation) = violation {
             let description = violation.description.clone();
+            let bus = violation.bus;
             daemon_state.lock().unwrap().record_violation(violation);
-            if handle_violation(&daemon_state, &description, &config_arc.read().unwrap()) {
+            if handle_violation(
+                &daemon_state,
+                bus,
+                &description,
+                &config_arc.read().unwrap(),
+            ) {
                 // A real kill can run for minutes (shredding, swap wipe,
                 // commands with their own timeout) and pings nothing
                 // meanwhile. The watchdog must not abort it halfway.
@@ -1485,17 +1492,27 @@ fn check_power_violation_with(
 
     let current = read_power();
 
+    // Only a positive AC reading ends a countdown. A reading of Unknown while
+    // one runs counts as still on battery, or a failing read could hold off
+    // the kill for as long as it keeps failing.
+    let on_battery = |st: &DaemonState| {
+        current == PowerState::Battery
+            || (current == PowerState::Unknown && st.power_unplug_at.is_some())
+    };
+
     // Read before the state lock is taken: logind can take up to its timeout
     // to answer, and every socket command waits on that lock. Asked only on a
-    // poll that reaches the lock check below. Only this thread writes
-    // power_trigger_once_fired, so the short peek cannot go stale.
+    // poll that reaches the lock check below. Only this thread sets
+    // power_unplug_at and power_trigger_once_fired, so the short peek cannot
+    // miss a poll that reaches the check.
     let lock_state = if cfg.power.require_locked
         && cfg.power.policy != PowerPolicy::Monitor
-        && current == PowerState::Battery
         && baseline_power != PowerState::Battery
-        && !(cfg.power.policy == PowerPolicy::TriggerOnce
-            && daemon_state.lock().unwrap().power_trigger_once_fired)
-    {
+        && {
+            let st = daemon_state.lock().unwrap();
+            on_battery(&st)
+                && !(cfg.power.policy == PowerPolicy::TriggerOnce && st.power_trigger_once_fired)
+        } {
         session_locked()
     } else {
         None
@@ -1516,9 +1533,7 @@ fn check_power_violation_with(
         return None;
     }
 
-    let on_battery = current == PowerState::Battery;
-
-    if !on_battery {
+    if !on_battery(&st) {
         if st.power_unplug_at.is_some() {
             info!("AC power restored during grace period");
             st.power_unplug_at = None;
@@ -1597,10 +1612,6 @@ fn check_power_violation_with(
     }
     st.power_grace = None;
 
-    if cfg.power.policy == PowerPolicy::TriggerOnce {
-        st.power_trigger_once_fired = true;
-    }
-
     Some(format!(
         "POWER VIOLATION: AC power removed (policy: {})",
         cfg.power.policy
@@ -1638,12 +1649,27 @@ fn check_network_violation_with(
         return None;
     }
 
-    let bl = baselines.read().unwrap();
-    let baseline_network = bl.network.as_ref()?;
+    baselines.read().unwrap().network.as_ref()?;
 
     let current = read_interfaces(&cfg.network.interfaces);
 
-    let change = match current.detect_link_down(baseline_network) {
+    let mut bl = baselines.write().unwrap();
+    let baseline_network = bl.network.as_mut()?;
+    for iface in baseline_network.adopt_links_up(&current) {
+        info!("network link up on {iface}, watching it from now on");
+    }
+
+    // A countdown ends only when every watched link reads up again. A link
+    // that cannot be read keeps it going. Only this thread sets
+    // network_link_down_at, so the peek cannot go stale.
+    let counting = daemon_state.lock().unwrap().network_link_down_at.is_some();
+    let change = current.detect_link_down(baseline_network).or_else(|| {
+        counting
+            .then(|| current.detect_link_unknown(baseline_network))
+            .flatten()
+    });
+
+    let change = match change {
         Some(c) => c,
         None => {
             let mut st = daemon_state.lock().unwrap();
@@ -1740,7 +1766,17 @@ fn check_lid_violation_with(
 
     let current = read_lid();
 
-    if current != LidState::Closed {
+    // Only the lid reading open ends a countdown. A reading of Unknown while
+    // one runs counts as still closed, or a stalling logind could hold off
+    // the kill for as long as the lid stays shut. Only this thread sets
+    // lid_close_at, so the peek cannot go stale.
+    let closed = match current {
+        LidState::Closed => true,
+        LidState::Open => false,
+        LidState::Unknown => daemon_state.lock().unwrap().lid_close_at.is_some(),
+    };
+
+    if !closed {
         let mut st = daemon_state.lock().unwrap();
         if st.lid_close_at.is_some() {
             info!("lid reopened during grace period");
@@ -1761,7 +1797,7 @@ fn check_lid_violation_with(
         st.lid_grace = None;
         drop(st);
         let mut bl = baselines.write().unwrap();
-        bl.lid = Some(current);
+        bl.lid = Some(LidState::Closed);
         return None;
     }
 
@@ -1800,6 +1836,21 @@ fn check_lid_violation_with(
     Some("LID VIOLATION: laptop lid closed".to_string())
 }
 
+/// Warn for every configured interface the network baseline does not show as
+/// up. Until it comes up, nothing on it is watched.
+fn warn_network_baseline(snapshot: &network::NetworkSnapshot, configured: &[String]) {
+    for (iface, state) in snapshot.configured_not_up(configured) {
+        match state {
+            Some(state) => {
+                warn!("network interface {iface} is {state} at baseline, watched once it comes up")
+            }
+            None => warn!(
+                "network interface {iface} not found or not a physical NIC, watched once it comes up"
+            ),
+        }
+    }
+}
+
 /// The deadline of a grace that started at `start`, while it still runs at
 /// `now`. None once it has run out, and also when the deadline does not fit
 /// on the clock, so the violation fires rather than wait forever.
@@ -1810,15 +1861,26 @@ fn grace_until(start: BootInstant, grace: Duration, now: BootInstant) -> Option<
 /// Handle a violation according to the current daemon mode.
 /// Returns true if the kill sequence should proceed (enforce mode),
 /// false if the violation was only logged (learn mode).
+///
+/// A trigger-once power violation is spent here, under the same lock as the
+/// mode, and only when it leads to a real kill: an unplug that was only
+/// logged or simulated in dry run fires again after `enforce`.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
+    bus: &str,
     description: &str,
-    _config: &config::Config,
+    config: &config::Config,
 ) -> bool {
     let mut st = state.lock().unwrap();
     match st.mode {
         DaemonMode::Enforce => {
             error!("{description}");
+            if bus == "power"
+                && config.power.policy == PowerPolicy::TriggerOnce
+                && !config.general.dry_run
+            {
+                st.power_trigger_once_fired = true;
+            }
             true
         }
         DaemonMode::Learn => {
@@ -2126,6 +2188,7 @@ fn capture_baselines_with(
             "network baseline: {} interface(s)",
             snapshot.interfaces().len()
         );
+        warn_network_baseline(&snapshot, &cfg.network.interfaces);
         bl.network = Some(snapshot);
         let mut st = daemon_state.lock().unwrap();
         st.network_link_down_at = None;
@@ -3366,6 +3429,188 @@ mod tests {
             check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state, || resumed);
         assert!(mono_before.elapsed() < Duration::from_secs(60));
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    /// A power reading of Unknown neither starts a countdown nor ends one: a
+    /// failing read must not hold off the kill past the deadline.
+    #[test]
+    fn test_unknown_power_keeps_the_grace_running() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let t0 = BootInstant::now();
+        let check = |reading: PowerState, at: BootInstant| {
+            check_power_violation_with(
+                move || reading,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+            )
+        };
+
+        assert_eq!(check(PowerState::Unknown, t0), None);
+        assert!(
+            state.lock().unwrap().power_grace.is_none(),
+            "Unknown is no unplug"
+        );
+
+        assert_eq!(check(PowerState::Battery, t0), None);
+        assert_eq!(check(PowerState::Unknown, after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.power_grace.is_some(), "Unknown is no AC either");
+        assert_eq!(st.power_unplug_at, Some(t0));
+        drop(st);
+
+        let fired = check(PowerState::Unknown, after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("POWER VIOLATION")));
+    }
+
+    /// The same for a link that cannot be read (`dormant`, `lowerlayerdown`,
+    /// a failed read) while its countdown runs.
+    #[test]
+    fn test_unknown_link_keeps_the_grace_running() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+        let t0 = BootInstant::now();
+        let check = |operstate: &'static str, at: BootInstant| {
+            check_network_violation_with(
+                move |_| net(&[("eth0", operstate)]),
+                &config,
+                &baselines,
+                &state,
+                move || at,
+            )
+        };
+
+        assert_eq!(check("dormant", t0), None);
+        assert!(
+            state.lock().unwrap().network_grace.is_none(),
+            "Unknown is no link down"
+        );
+
+        assert_eq!(check("down", t0), None);
+        assert_eq!(check("lowerlayerdown", after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.network_grace.is_some(), "Unknown is no link up either");
+        assert_eq!(st.network_link_down_at, Some(t0));
+        drop(st);
+
+        let fired = check("dormant", after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
+    }
+
+    /// logind stalls past its timeout while the lid is shut, and /proc has no
+    /// LID0, so every poll reads Unknown. The kill still fires when the
+    /// deadline passes.
+    #[test]
+    fn test_unknown_lid_keeps_the_grace_running() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 60;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
+        let t0 = BootInstant::now();
+        let check = |reading: LidState, at: BootInstant| {
+            check_lid_violation_with(move || reading, &config, &baselines, &state, move || at)
+        };
+
+        assert_eq!(check(LidState::Unknown, t0), None);
+        assert!(
+            state.lock().unwrap().lid_grace.is_none(),
+            "Unknown is no close"
+        );
+
+        assert_eq!(check(LidState::Closed, t0), None);
+        assert_eq!(check(LidState::Unknown, after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_some(), "Unknown is no reopen either");
+        assert_eq!(st.lid_close_at, Some(t0));
+        drop(st);
+
+        let fired = check(LidState::Unknown, after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    /// A trigger-once unplug that was only logged in learn mode, or only
+    /// simulated in dry run, must fire again once a real kill can follow.
+    #[test]
+    fn test_trigger_once_is_spent_only_by_a_real_kill() {
+        for (mode, dry_run, spent) in [
+            (DaemonMode::Learn, false, false),
+            (DaemonMode::Enforce, true, false),
+            (DaemonMode::Enforce, false, true),
+        ] {
+            let mut cfg = power_config(PowerPolicy::TriggerOnce, 0);
+            cfg.general.dry_run = dry_run;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+            state.lock().unwrap().mode = mode;
+            let check = || {
+                check_power_violation_with(
+                    || PowerState::Battery,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                )
+            };
+            let case = format!("mode={mode:?} dry_run={dry_run}");
+
+            let description = check().expect("the first unplug fires");
+            handle_violation(&state, "usb", "USB VIOLATION", &config.read().unwrap());
+            assert!(
+                !state.lock().unwrap().power_trigger_once_fired,
+                "{case}: another bus's violation does not spend the power trigger"
+            );
+            let killed = handle_violation(&state, "power", &description, &config.read().unwrap());
+            assert_eq!(killed, mode == DaemonMode::Enforce, "{case}");
+            assert_eq!(
+                state.lock().unwrap().power_trigger_once_fired,
+                spent,
+                "{case}"
+            );
+            assert_eq!(
+                check().is_some(),
+                !spent,
+                "{case}: the unplug fires again until a real kill spends it"
+            );
+        }
+    }
+
+    /// A link that was down at the baseline and comes up later is watched from
+    /// then on, so its next up to down fires.
+    #[test]
+    fn test_a_link_up_after_the_baseline_fires_when_it_goes_down() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "down")])));
+        let check = |operstate: &'static str| {
+            check_network_violation_with(
+                move |_| net(&[("eth0", operstate)]),
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+            )
+        };
+
+        assert_eq!(check("down"), None, "down at the baseline is not watched");
+        assert_eq!(check("up"), None);
+        let fired = check("down");
+        assert!(
+            fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")),
+            "a link that came up after the baseline is watched"
+        );
     }
 
     #[test]

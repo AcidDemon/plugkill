@@ -71,6 +71,7 @@ pub(crate) fn read_power_state_from(sysfs_root: &Path) -> PowerState {
     };
 
     let mut found_mains = false;
+    let mut battery_says_ac = false;
 
     for entry in entries {
         let entry = match entry {
@@ -96,17 +97,25 @@ pub(crate) fn read_power_state_from(sysfs_root: &Path) -> PowerState {
                 return PowerState::Ac;
             }
         } else if supply_type == "Battery" {
-            // Check battery status as secondary AC indicator
-            if let Ok(Some(status)) = read_sysfs_attr(&dev_path.join("status"))
+            // Battery status only stands in for a missing Mains supply, and a
+            // peripheral's battery (scope Device) says nothing about AC.
+            let peripheral = matches!(
+                read_sysfs_attr(&dev_path.join("scope")),
+                Ok(Some(scope)) if scope == "Device"
+            );
+            if !peripheral
+                && let Ok(Some(status)) = read_sysfs_attr(&dev_path.join("status"))
                 && (status == "Charging" || status == "Full")
             {
-                return PowerState::Ac;
+                battery_says_ac = true;
             }
         }
     }
 
     if found_mains {
         PowerState::Battery
+    } else if battery_says_ac {
+        PowerState::Ac
     } else {
         // No mains entry: could be a desktop or VM without battery info
         PowerState::Unknown
@@ -303,6 +312,52 @@ mod tests {
             &[("type", "Battery"), ("status", "Discharging")],
         );
         assert_eq!(read_power_state_from(dir.path()), PowerState::Unknown);
+    }
+
+    #[test]
+    fn test_power_state_mains_decides_over_battery_status() {
+        // A battery can report Charging or Full with the cable out: some
+        // firmware does, and so does a peripheral's battery.
+        let dir = tempfile::tempdir().unwrap();
+        create_power_supply(dir.path(), "AC0", &[("type", "Mains"), ("online", "0")]);
+        create_power_supply(
+            dir.path(),
+            "BAT0",
+            &[("type", "Battery"), ("status", "Full")],
+        );
+        create_power_supply(
+            dir.path(),
+            "hidpp_battery_0",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Charging"),
+            ],
+        );
+        assert_eq!(read_power_state_from(dir.path()), PowerState::Battery);
+    }
+
+    #[test]
+    fn test_power_state_device_scope_battery_is_not_ac() {
+        // No Mains supply and only a charging mouse: nothing is known about AC.
+        let dir = tempfile::tempdir().unwrap();
+        create_power_supply(
+            dir.path(),
+            "hidpp_battery_0",
+            &[
+                ("type", "Battery"),
+                ("scope", "Device"),
+                ("status", "Charging"),
+            ],
+        );
+        assert_eq!(read_power_state_from(dir.path()), PowerState::Unknown);
+
+        create_power_supply(
+            dir.path(),
+            "BAT0",
+            &[("type", "Battery"), ("scope", "System"), ("status", "Full")],
+        );
+        assert_eq!(read_power_state_from(dir.path()), PowerState::Ac);
     }
 
     #[test]
