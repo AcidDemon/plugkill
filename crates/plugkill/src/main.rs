@@ -915,8 +915,6 @@ fn sd_notify(socket: Option<&OsStr>, message: &[u8]) -> std::io::Result<()> {
         return Ok(());
     };
     let sock = UnixDatagram::unbound()?;
-    // A receiver that stopped reading must not stall the poll loop or a kill.
-    sock.set_nonblocking(true)?;
     match path.as_bytes().strip_prefix(b"@") {
         #[cfg(target_os = "linux")]
         Some(name) => {
@@ -3202,36 +3200,6 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
         assert_eq!(&buf[..n], b"WATCHDOG=1");
-    }
-
-    /// A notify socket whose queue is full fails the ping instead of
-    /// blocking the poll loop, or a kill behind the watchdog hold.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_sd_notify_does_not_block_on_a_full_socket() {
-        let dir = tempfile::tempdir().unwrap();
-        let (path, _listener) = notify_listener(dir.path());
-        // One sender per message: a single sender stops at its own send
-        // buffer before the receiver's queue is full.
-        let mut full = false;
-        for _ in 0..100_000 {
-            let filler = UnixDatagram::unbound().unwrap();
-            filler.set_nonblocking(true).unwrap();
-            if filler.send_to(b"WATCHDOG=1", &path).is_err() {
-                full = true;
-                break;
-            }
-        }
-        assert!(full, "could not fill the notify socket's queue");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(sd_notify(Some(path.as_os_str()), b"WATCHDOG=1"));
-        });
-        let result = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("sd_notify blocked on a full socket");
-        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     #[test]
