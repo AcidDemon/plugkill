@@ -658,7 +658,9 @@ mod tests {
             "the fan-out looked the hostname up itself"
         );
 
-        resolve::answers().update(&address, Ok(vec![live_addr]));
+        resolve::answers()
+            .update(&address, Ok(vec![live_addr]))
+            .unwrap();
         let result = fan_out(&config, &privkey, &pubkey, "test", None);
         assert_eq!(result.timed_out, ["live"]);
         let kill = receive(&live, Duration::from_millis(100)).expect("live peer got no KILL");
