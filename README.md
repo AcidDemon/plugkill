@@ -268,7 +268,9 @@ do_wipe_swap = false
 kill_commands = []               # [["/usr/bin/truecrypt", "--dismount"]]
 ```
 
-Overwriting a file only destroys its old data where the filesystem and the drive write over it in place. ZFS and btrfs are copy-on-write: they put the new data in other blocks and leave the old ones on the disk until they are reused, or for as long as a snapshot holds them. ext4 mounted with `data=journal` also writes file data to its journal, where old copies stay until the journal wraps around. Flash storage such as an SSD or an SD card writes new data to other cells and keeps the old ones until it erases them. Shredding covers only the listed paths, so a copy in a backup or in swap survives it. Keep the files on an encrypted volume that needs a passphrase to unlock, whether or not you shred them: every kill takes the machine down, and the volume stays locked after that.
+Overwriting a file only destroys its old data where the filesystem and the drive write over it in place. ZFS and btrfs are copy-on-write: they put the new data in other blocks and leave the old ones on the disk until they are reused, or for as long as a snapshot holds them. On FreeBSD, ZFS is the usual case, because the installer offers it first. ext4 mounted with `data=journal` also writes file data to its journal, where old copies stay until the journal wraps around. Flash storage such as an SSD or an SD card writes new data to other cells and keeps the old ones until it erases them. Shredding covers only the listed paths, so a copy in a backup survives it, and so does one in swap unless `do_wipe_swap` is set. Lines written to a listed log file after the overwrite, such as those plugkill logs about the kill when its output goes to `/var/log/auth.log` on FreeBSD, are only removed with the file and stay in free blocks until something reuses them.
+
+Whether or not you shred them, keep the files on an encrypted volume that needs a passphrase to unlock, such as one the FreeBSD installer can set up with GELI: every kill takes the machine down, and the volume stays locked after that.
 
 plugkill refuses to start on a config that fails any of these:
 
