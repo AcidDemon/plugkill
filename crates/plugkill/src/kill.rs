@@ -3,14 +3,21 @@ use plugkill_core::config::Config;
 use plugkill_core::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum time to wait for a kill command to finish.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum time to retry opening a file whose lease is being broken. The
+/// kernel's default lease-break-time is 45 s.
+const LEASE_BREAK_TIMEOUT: Duration = Duration::from_secs(50);
+
+/// Pause between two attempts to open a file under a lease.
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Buffer size for reading /dev/urandom (8 KiB).
 const SHRED_BUF_SIZE: usize = 8192;
@@ -212,16 +219,12 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
     // swapped for another file under us.
     // If the path was swapped for a symlink or a FIFO since the stat above,
     // fail instead of following it or blocking.
-    let mut file = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| {
-            Error::Kill(format!(
-                "cannot open file for shredding {}: {e}",
-                path.display()
-            ))
-        })?;
+    let mut file = open_for_shredding(path).map_err(|e| {
+        Error::Kill(format!(
+            "cannot open file for shredding {}: {e}",
+            path.display()
+        ))
+    })?;
 
     let mut buf = vec![0u8; SHRED_BUF_SIZE];
 
@@ -258,6 +261,27 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     debug!("shredded and removed: {}", path.display());
     Ok(())
+}
+
+/// Open `path` for writing without following a symlink or blocking on a FIFO.
+///
+/// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
+/// is being broken, where a blocking open would wait for the break. Retry
+/// until the lease is gone or `LEASE_BREAK_TIMEOUT` has passed.
+fn open_for_shredding(path: &Path) -> std::io::Result<File> {
+    let deadline = Instant::now() + LEASE_BREAK_TIMEOUT;
+    loop {
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(LEASE_RETRY_INTERVAL);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Recursively shred all files in a directory, then remove the directory tree.
@@ -688,6 +712,8 @@ mod tests {
 
         shred_directory(&configured, false).unwrap();
 
+        assert!(fs::symlink_metadata(&real).is_err());
+        assert!(fs::symlink_metadata(&configured).is_ok());
         assert!(!real.join("secret.txt").exists());
         assert!(!real.join("sub").exists());
         assert!(fs::symlink_metadata(real.join("link")).is_err());
@@ -711,6 +737,51 @@ mod tests {
 
         assert!(fs::symlink_metadata(&fifo).is_err());
         assert!(fs::symlink_metadata(&target).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_shred_file_waits_for_lease_break() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased.txt");
+        fs::write(&path, "secret").unwrap();
+
+        // The kernel sends SIGIO to the lease holder when the lease is broken.
+        // SAFETY: SIG_IGN is a valid disposition for SIGIO.
+        unsafe { libc::signal(libc::SIGIO, libc::SIG_IGN) };
+        let holder = File::open(&path).unwrap();
+        // SAFETY: `holder` stays open for the whole call.
+        if unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_RDLCK) } != 0 {
+            eprintln!(
+                "skipping: lease refused here: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shred_path = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shred_file(&shred_path, false));
+        });
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            rx.try_recv().is_err(),
+            "shred_file returned while the lease was still held"
+        );
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_SETLEASE, libc::F_UNLCK) },
+            0
+        );
+
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("shred_file did not return after the lease was released")
+            .unwrap();
+        assert!(fs::symlink_metadata(&path).is_err());
     }
 
     #[test]

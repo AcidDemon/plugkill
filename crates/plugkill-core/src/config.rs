@@ -655,35 +655,48 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
         other => other,
     })?;
 
-    for (field, target) in symlinked_destruction_paths(&config) {
-        warn!(
-            "{field} is a symlink: {} (a file entry removes only the link, a folder entry shreds the directory it points to)",
-            target.display()
-        );
+    for (field, target, effect) in symlinked_destruction_paths(&config) {
+        warn!("{field} is a symlink: {} ({effect})", target.display());
     }
 
     Ok(config)
 }
 
+const FILE_LINK_EFFECT: &str = "only the link is removed, its target is kept";
+const FOLDER_LINK_EFFECT: &str = "the directory it points to is shredded";
+
 /// Entries of `files_to_remove` and `folders_to_remove` that are symlinks
-/// right now, with the config field each one came from.
-fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path)> {
+/// right now, with the config field each one came from and what the kill
+/// sequence does with it.
+fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static str)> {
     let files = config
         .destruction
         .files_to_remove
         .iter()
         .enumerate()
-        .map(|(i, p)| (format!("destruction.files_to_remove[{i}]"), p));
+        .map(|(i, p)| {
+            (
+                format!("destruction.files_to_remove[{i}]"),
+                p,
+                FILE_LINK_EFFECT,
+            )
+        });
     let folders = config
         .destruction
         .folders_to_remove
         .iter()
         .enumerate()
-        .map(|(i, p)| (format!("destruction.folders_to_remove[{i}]"), p));
+        .map(|(i, p)| {
+            (
+                format!("destruction.folders_to_remove[{i}]"),
+                p,
+                FOLDER_LINK_EFFECT,
+            )
+        });
     files
         .chain(folders)
-        .filter(|(_, p)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
-        .map(|(field, p)| (field, p.as_path()))
+        .filter(|(_, p, _)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        .map(|(field, p, effect)| (field, p.as_path(), effect))
         .collect()
 }
 
@@ -1103,11 +1116,13 @@ kill_commands = [
             vec![
                 (
                     "destruction.files_to_remove[1]".to_string(),
-                    file_link.as_path()
+                    file_link.as_path(),
+                    FILE_LINK_EFFECT
                 ),
                 (
                     "destruction.folders_to_remove[0]".to_string(),
-                    dir_link.as_path()
+                    dir_link.as_path(),
+                    FOLDER_LINK_EFFECT
                 ),
             ]
         );
