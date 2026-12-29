@@ -704,30 +704,22 @@ fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static 
         .collect()
 }
 
-/// How the kill sequence overwrites a swap target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwapTarget {
-    /// A swap file: overwrite exactly its current size, in place.
-    File,
-    /// A swap partition: overwrite until the device ends.
-    Device,
-}
-
 /// Decide whether the swap wipe overwrites a file of this type. The kill
 /// sequence and the warning at load time both ask here, so they agree.
 ///
 /// Linux swaps on a block device or a regular file. FreeBSD swaps on a
 /// character device; a swap file there is attached through an `md` device,
 /// and `swapon` takes that device, not the file. Everything else is refused
-/// with a description of what it is.
-pub fn swap_target(file_type: std::fs::FileType) -> Result<SwapTarget, &'static str> {
+/// with a description of what it is. On FreeBSD every device node is a
+/// character device, so an accepted type is not yet a disk: the kill sequence
+/// also refuses a target whose size is 0, as `/dev/zero` has.
+pub fn swap_target(file_type: std::fs::FileType) -> Result<(), &'static str> {
     use std::os::unix::fs::FileTypeExt;
     let linux = cfg!(target_os = "linux");
     let freebsd = cfg!(target_os = "freebsd");
     match file_type {
-        t if linux && t.is_file() => Ok(SwapTarget::File),
-        t if linux && t.is_block_device() => Ok(SwapTarget::Device),
-        t if freebsd && t.is_char_device() => Ok(SwapTarget::Device),
+        t if linux && (t.is_file() || t.is_block_device()) => Ok(()),
+        t if freebsd && t.is_char_device() => Ok(()),
         t if t.is_file() => Err("a regular file"),
         t if t.is_dir() => Err("a directory"),
         t if t.is_symlink() => Err("a symlink"),
@@ -747,11 +739,11 @@ fn swap_device_warning(config: &Config) -> Option<String> {
     let d = &config.destruction;
     let device = d.swap_device.as_deref().filter(|_| d.do_wipe_swap)?;
     let problem = match std::fs::metadata(device) {
-        Err(e) => e.to_string(),
-        Ok(m) => format!("is {}", swap_target(m.file_type()).err()?),
+        Err(e) => format!(": {e}"),
+        Ok(m) => format!(" is {}", swap_target(m.file_type()).err()?),
     };
     Some(format!(
-        "destruction.swap_device {device} {problem}; a kill that finds it like this wipes no swap"
+        "destruction.swap_device {device}{problem}; a kill that finds it like this wipes no swap"
     ))
 }
 
@@ -1199,9 +1191,11 @@ kill_commands = [
         };
 
         let warning = swap_device_warning(&load_with(dir.path())).unwrap();
-        assert!(warning.contains("is a directory"), "{warning}");
+        let expected = format!("{} is a directory;", dir.path().display());
+        assert!(warning.contains(&expected), "{warning}");
         let warning = swap_device_warning(&load_with(&missing)).unwrap();
-        assert!(warning.contains("No such file"), "{warning}");
+        let expected = format!("{}: No such file", missing.display());
+        assert!(warning.contains(&expected), "{warning}");
 
         let mut config = load_with(&swapfile);
         if cfg!(target_os = "linux") {

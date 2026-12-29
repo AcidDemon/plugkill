@@ -1,10 +1,10 @@
 use log::{debug, error, info, warn};
 use nix::sys::signal::{SigSet, SigmaskHow};
-use plugkill_core::config::{Config, SwapTarget, swap_target};
+use plugkill_core::config::{Config, swap_target};
 use plugkill_core::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
@@ -437,62 +437,65 @@ const MIB: u64 = 1 << 20;
 
 /// Overwrite the swap target at `path` in place with random data from dd.
 ///
-/// The target is opened here for writing, without create or truncate, and
-/// its type and size come from that open file. dd gets it as standard output
-/// and no `of=`, so it can neither create nor truncate anything and writes to
-/// the file that was checked. O_NONBLOCK keeps a FIFO from blocking the open.
-/// Symlinks are followed, since `/dev/disk/by-id/...` is one.
+/// The type of `path` is checked before it is opened, because opening some
+/// device nodes does something by itself: `/dev/watchdog` arms the watchdog.
+/// The target is then opened for writing, without create or truncate.
+/// O_NONBLOCK keeps a FIFO from blocking the open and O_NOCTTY keeps a tty
+/// from becoming the daemon's controlling terminal. Symlinks are followed,
+/// since `/dev/disk/by-id/...` is one.
 ///
-/// Each descriptor is moved into the dd `Command`, which is dropped right
-/// after `spawn()`: Linux flushes a block device when its last opener closes,
-/// and that flush belongs in the child, not in the daemon.
+/// The open file decides: its type is checked again, and its size is where a
+/// seek to its end lands. That is the size of a regular file or a disk, and 0
+/// for `/dev/zero` or `/dev/null`, which FreeBSD lists as character devices
+/// like its disks. A size of 0 is refused. dd gets the file as standard output
+/// and no `of=`, so it can neither create nor truncate anything, and every dd
+/// run has a count, so none runs without end.
+///
+/// When the size is not a multiple of 1 MiB, the daemon holds the target open
+/// during the first dd run. The descriptor for the last run is moved into the
+/// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
+/// device when its last opener closes, and that flush belongs in the child.
 fn overwrite_swap(path: &Path) -> Result<(), Error> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         Error::Kill(format!("{what} swap device {}: {e}", path.display()))
     };
-    let file = OpenOptions::new()
+    let refuse = |kind: &str| fail("refusing to overwrite", &format!("it is {kind}"));
+
+    let meta = fs::metadata(path).map_err(|e| fail("cannot stat", &e))?;
+    swap_target(meta.file_type()).map_err(refuse)?;
+    let mut file = OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|e| fail("cannot open", &e))?;
     let meta = file.metadata().map_err(|e| fail("cannot stat", &e))?;
-    let target = swap_target(meta.file_type())
-        .map_err(|kind| fail("refusing to overwrite", &format!("it is {kind}")))?;
+    swap_target(meta.file_type()).map_err(refuse)?;
+
+    let size = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| fail("cannot find the size of", &e))?;
+    if size == 0 {
+        return Err(refuse("empty"));
+    }
+    file.rewind()
+        .map_err(|e| fail("cannot seek to the start of", &e))?;
     clear_nonblock(&file).map_err(|e| fail("cannot clear O_NONBLOCK on", &e))?;
 
-    match target {
-        SwapTarget::Device => {
-            // dd ends with an error status at the end of the device.
-            let status = spawn_dd(file, &["bs=1M".to_string()])?
-                .wait()
-                .map_err(|e| fail("error waiting for dd on", &e))?;
-            debug!("dd overwrite of {} finished with: {status}", path.display());
-            Ok(())
-        }
-        SwapTarget::File => {
-            let size = meta.len();
-            let parts: Vec<(u64, u64)> = [(MIB, size / MIB), (size % MIB, 1)]
-                .into_iter()
-                .filter(|&(bs, count)| bs > 0 && count > 0)
-                .collect();
-            let Some((&(bs, count), first)) = parts.split_last() else {
-                return Ok(());
-            };
-            // A clone shares the file offset, so the last dd starts where the
-            // one before it stopped.
-            for &(bs, count) in first {
-                let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
-                overwrite_part(clone, bs, count, path)?;
-            }
-            overwrite_part(file, bs, count, path)
-        }
+    let (whole, rest) = (size / MIB, size % MIB);
+    if whole > 0 && rest > 0 {
+        // A clone shares the file offset, so the last dd starts where this
+        // one stopped.
+        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+        overwrite_part(clone, MIB, whole, path)?;
     }
+    let (bs, count) = if rest > 0 { (rest, 1) } else { (MIB, whole) };
+    overwrite_part(file, bs, count, path)
 }
 
-/// Overwrite `count` blocks of `bs` bytes of a swap file from its current
+/// Overwrite `count` blocks of `bs` bytes of a swap target from its current
 /// offset. `iflag=fullblock` makes a short read from /dev/urandom still count
 /// as a full block, and `conv=fsync` gets the data to disk before power-off,
-/// which does not sync.
+/// which does not sync. Any exit status other than success is an error.
 fn overwrite_part(file: File, bs: u64, count: u64, path: &Path) -> Result<(), Error> {
     let args = [
         format!("bs={bs}"),
@@ -1130,7 +1133,6 @@ mod tests {
         fs::write(path, vec![0u8; len]).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn has_no_zero_block(data: &[u8]) -> bool {
         data.chunks(4096).all(|block| block.iter().any(|&b| b != 0))
     }
@@ -1210,6 +1212,91 @@ mod tests {
                 .is_err()
         );
         assert!(overwrite_swap(dir.path()).is_err());
+    }
+
+    #[test]
+    fn test_overwrite_swap_leaves_fifo_unopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_path = fifo.clone();
+        // An open for reading waits until the FIFO is opened for writing.
+        let reader = std::thread::spawn(move || {
+            let opened = File::open(&reader_path);
+            let _ = tx.send(());
+            opened
+        });
+        std::thread::sleep(Duration::from_millis(200));
+
+        let err = overwrite_swap(&fifo).unwrap_err();
+        assert!(err.to_string().contains("it is a FIFO"), "{err}");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "overwrite_swap opened the FIFO"
+        );
+
+        let _writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+        reader.join().unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_refuses_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        fs::write(&path, b"").unwrap();
+
+        let err = overwrite_swap(&path).unwrap_err();
+        assert!(err.to_string().contains("it is empty"), "{err}");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_overwrite_swap_refuses_device_of_size_zero() {
+        // /dev/full, so a missing refusal makes dd fail instead of running
+        // forever. The error is the refusal, so no dd ran.
+        let err = overwrite_swap(Path::new("/dev/full")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to overwrite swap device /dev/full: it is empty"),
+            "{err}"
+        );
+    }
+
+    /// Read `path` to its end in blocks of 4096 bytes: a FreeBSD disk device
+    /// fails a read whose length is not a multiple of its sector size.
+    fn read_in_blocks(path: &Path) -> Vec<u8> {
+        let mut file = File::open(path).unwrap();
+        let mut data = Vec::new();
+        let mut block = [0u8; 4096];
+        loop {
+            match file.read(&mut block).unwrap() {
+                0 => return data,
+                n => data.extend_from_slice(&block[..n]),
+            }
+        }
+    }
+
+    /// CI runs this on a loop device on Linux and a memory disk on FreeBSD,
+    /// each 3 MiB + 2048 bytes of zeros, see `.github/workflows/ci.yml`.
+    #[test]
+    #[ignore = "needs a scratch device in PLUGKILL_TEST_SWAP_DEVICE"]
+    fn test_overwrite_swap_device() {
+        let device = std::env::var_os("PLUGKILL_TEST_SWAP_DEVICE")
+            .expect("PLUGKILL_TEST_SWAP_DEVICE is not set");
+        let device = Path::new(&device);
+        let before = read_in_blocks(device);
+        assert_eq!(before.len() as u64 % MIB, 2048);
+        assert!(before.iter().all(|&b| b == 0));
+
+        overwrite_swap(device).unwrap();
+
+        let data = read_in_blocks(device);
+        assert_eq!(data.len(), before.len());
+        assert!(has_no_zero_block(&data));
+        assert!(data[data.len() - 2048..].iter().any(|&b| b != 0));
     }
 
     #[cfg(target_os = "linux")]
