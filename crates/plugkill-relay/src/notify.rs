@@ -92,12 +92,31 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
         ));
     }
 
-    // A socket left behind by an earlier run would make bind fail.
+    // A socket left behind by an earlier run would make bind fail. One that
+    // still takes connections belongs to a running relay and stays.
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             return Err(format!("{} exists and is not a socket", path.display()));
         }
-        fs::remove_file(path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(format!(
+                    "{} is served by another process, is another relay running?",
+                    path.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)
+                    .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot tell whether {} is in use: {e}",
+                    path.display()
+                ));
+            }
+        }
     }
 
     let listener =
@@ -419,6 +438,22 @@ mod tests {
 
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn bind_refuses_a_live_socket_and_leaves_it() {
+        let dir = private_dir();
+        let path = dir.path().join("notify.sock");
+        let running = UnixListener::bind(&path).unwrap();
+
+        let err = bind(&path).unwrap_err();
+
+        assert!(err.contains("served by another process"), "{err}");
+        running.set_nonblocking(true).unwrap();
+        // The probe, then a client that comes after it.
+        assert!(running.accept().is_ok(), "the probe did not reach it");
+        let _client = UnixStream::connect(&path).expect("the running socket is gone");
+        assert!(running.accept().is_ok());
     }
 
     #[test]

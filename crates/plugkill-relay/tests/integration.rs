@@ -217,3 +217,33 @@ fn relay_that_finds_a_file_at_the_notify_path_exits_non_zero_and_keeps_it() {
     assert!(stderr.contains("not a socket"), "{stderr}");
     assert_eq!(std::fs::read_to_string(&notify).unwrap(), "keep");
 }
+
+/// An admin starts a second relay by hand while the service runs. It exits,
+/// and the running relay keeps its notify socket.
+#[test]
+fn second_relay_leaves_the_running_relays_notify_socket() {
+    let (_taken, port) = taken_port();
+    let sockets = private_dir();
+    let notify = sockets.path().join("notify.sock");
+    let running = std::os::unix::net::UnixListener::bind(&notify).unwrap();
+    let (_dir, config) = relay_config(&serving(port, sockets.path()));
+
+    let out = relay()
+        .arg("--config")
+        .arg(&config)
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .failure();
+
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(stderr.contains("served by another process"), "{stderr}");
+    assert!(
+        notify.exists(),
+        "the second relay removed the running relay's notify socket"
+    );
+    running.set_nonblocking(true).unwrap();
+    assert!(running.accept().is_ok(), "the probe did not reach it");
+    let _client =
+        std::os::unix::net::UnixStream::connect(&notify).expect("the running socket is gone");
+    assert!(running.accept().is_ok());
+}
