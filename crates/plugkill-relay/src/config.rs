@@ -142,6 +142,12 @@ fn validate(config: &Config) -> Result<(), String> {
             notify_socket.display()
         ));
     }
+    if *notify_socket == config.general.plugkill_socket {
+        return Err(format!(
+            "notify_socket must not be plugkill_socket, the daemon's control socket: {}",
+            notify_socket.display()
+        ));
+    }
 
     if config.general.poll_interval_ms < 50 {
         return Err("poll_interval_ms must be >= 50".into());
@@ -529,6 +535,17 @@ addresses = ["192.168.1.1:7654"]
             err.contains("notify_socket must be an absolute path"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_notify_socket_on_the_plugkill_socket_rejects() {
+        let err = load_with_peer(
+            "notify_socket = \"/run/plugkill/plugkill.sock\"\n\
+             plugkill_socket = \"/run/plugkill/plugkill.sock\"",
+            "addresses = [\"10.0.0.1:7654\"]",
+        )
+        .unwrap_err();
+        assert!(err.contains("must not be plugkill_socket"), "{err}");
     }
 
     #[test]
