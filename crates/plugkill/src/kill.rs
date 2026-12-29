@@ -125,6 +125,9 @@ fn notify_relay(config: &Config, reason: &str) {
         config.general.dry_run,
         relay_notify::NOTIFY_BUDGET,
     ) {
+        Ok(answer @ relay_notify::Answer::NotSent) => {
+            error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
+        }
         Ok(answer) => info!("plugkill-relay answered the kill notice: {answer}"),
         Err(e) => error!("could not tell plugkill-relay about the kill, going on without it: {e}"),
     }

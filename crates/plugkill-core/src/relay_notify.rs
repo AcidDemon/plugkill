@@ -53,6 +53,9 @@ pub enum Answer {
     /// The relay passed a peer's KILL on moments ago, which already reached
     /// every other peer.
     AlreadySent,
+    /// The relay sent no KILL datagram: no peer address has resolved, or
+    /// every send failed. No peer learns of this kill.
+    NotSent,
     /// The relay could not read the notice.
     Rejected,
 }
@@ -63,6 +66,7 @@ impl std::fmt::Display for Answer {
             Answer::Sent => "sent",
             Answer::Logged => "logged",
             Answer::AlreadySent => "already_sent",
+            Answer::NotSent => "not_sent",
             Answer::Rejected => "rejected",
         })
     }

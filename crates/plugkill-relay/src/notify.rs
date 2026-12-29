@@ -185,6 +185,10 @@ fn act(notice: &Notice, relay: &Relay) -> (Answer, Option<FanOut>) {
         WIRE_REASON,
         None,
     );
+    if fan.sent == 0 {
+        error!("no KILL datagram went out, no peer learns of this kill yet");
+        return (Answer::NotSent, Some(fan));
+    }
     (Answer::Sent, Some(fan))
 }
 
@@ -208,7 +212,6 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::UdpSocket;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Mesh {
         _dir: tempfile::TempDir,
@@ -220,6 +223,12 @@ mod tests {
     /// A relay serving its notify socket under a temp directory, and one fake
     /// peer on 127.0.0.1 that never ACKs.
     fn mesh(dry_run: bool, last_relayed: Arc<LastRelayed>) -> Mesh {
+        mesh_with(dry_run, last_relayed, true)
+    }
+
+    /// [`mesh`], with the peer's address left out of the config unless
+    /// `addressed`.
+    fn mesh_with(dry_run: bool, last_relayed: Arc<LastRelayed>, addressed: bool) -> Mesh {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("relay").join("notify.sock");
 
@@ -240,7 +249,10 @@ mod tests {
             peers: vec![PeerConfig {
                 name: "peer".to_string(),
                 pubkey: BASE64_STANDARD.encode(peer_pubkey),
-                addresses: vec![peer.local_addr().unwrap().to_string()],
+                addresses: addressed
+                    .then(|| peer.local_addr().unwrap().to_string())
+                    .into_iter()
+                    .collect(),
             }],
         };
 
@@ -370,36 +382,14 @@ mod tests {
         assert!(receive(&m.peer, Duration::from_millis(200)).is_none());
     }
 
-    /// The old trigger: a learn-mode violation, then `enforce`, seen by a
-    /// status poll as a new violation in enforce mode. The relay no longer
-    /// polls the daemon, so a daemon reporting exactly that sends nothing.
     #[test]
-    fn learn_violation_then_enforce_sends_nothing() {
-        let m = mesh(false, Arc::default());
+    fn notice_with_no_peer_address_is_not_answered_sent() {
+        let m = mesh_with(false, Arc::default(), false);
 
-        let daemon = UnixListener::bind(m._dir.path().join("plugkill.sock")).unwrap();
-        daemon.set_nonblocking(true).unwrap();
-        let polls = Arc::new(AtomicUsize::new(0));
-        let counted = polls.clone();
-        let fake_daemon = thread::spawn(move || {
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_secs(1) {
-                if let Ok((mut stream, _)) = daemon.accept() {
-                    let n = counted.fetch_add(1, Ordering::SeqCst);
-                    let mode = if n == 0 { "learn" } else { "enforce" };
-                    let status = serde_json::json!({
-                        "ok": true,
-                        "data": {"armed": true, "mode": mode, "violations_logged": 1 + n},
-                    });
-                    let _ = writeln!(stream, "{status}");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-        });
+        let answer = notify_kill(&m.socket, "usb", false, NOTIFY_BUDGET);
 
-        assert!(receive(&m.peer, Duration::from_millis(1200)).is_none());
-        fake_daemon.join().unwrap();
-        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(answer, Ok(Answer::NotSent));
+        assert!(receive(&m.peer, Duration::from_millis(200)).is_none());
     }
 
     #[test]

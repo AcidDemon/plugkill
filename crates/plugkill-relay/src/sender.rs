@@ -35,6 +35,8 @@ pub fn fan_out(
 /// thread, which resends until that peer ACKs or the retry deadline passes.
 pub struct FanOut {
     senders: Vec<(String, Option<JoinHandle<bool>>)>,
+    /// How many datagrams the first transmission put out.
+    pub sent: usize,
 }
 
 /// One KILL. Each transmission is signed again with the current time under
@@ -118,9 +120,9 @@ impl FanOut {
 
         // Each thread reports once and then drops its sender, so this ends
         // when every first datagram is out.
-        while first_sent_rx.recv().is_ok() {}
+        let sent = first_sent_rx.iter().sum();
 
-        FanOut { senders }
+        FanOut { senders, sent }
     }
 
     /// Wait until every peer has ACKed or its sender has given up. Blocking.
@@ -153,13 +155,14 @@ fn ack_waits(retry: &RetryConfig) -> impl Iterator<Item = Duration> {
 
 /// Send the KILL to one peer until it ACKs. The first round always runs in
 /// full. After it, no transmission starts once `retry_deadline_secs` have
-/// passed since `started`. Reports on `first_sent` after the first datagram.
+/// passed since `started`. Reports on `first_sent` how many datagrams the
+/// first transmission put out.
 fn deliver(
     peer: &PeerConfig,
     kill: &Kill,
     retry: &RetryConfig,
     started: Instant,
-    first_sent: mpsc::Sender<()>,
+    first_sent: mpsc::Sender<usize>,
 ) -> bool {
     let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => Some(s),
@@ -168,12 +171,16 @@ fn deliver(
             None
         }
     };
-    if let Some(socket) = &socket
-        && send_to_peer(socket, peer, &kill.packet()) == 0
-    {
-        warn!("peer '{}' has no resolved address yet", peer.name);
+    let sent = socket
+        .as_ref()
+        .map_or(0, |socket| send_to_peer(socket, peer, &kill.packet()));
+    if socket.is_some() && sent == 0 {
+        warn!(
+            "no KILL went to peer '{}': no resolved address yet, or every send failed",
+            peer.name
+        );
     }
-    let _ = first_sent.send(());
+    let _ = first_sent.send(sent);
     drop(first_sent);
     let Some(socket) = socket else {
         return false;
@@ -242,14 +249,14 @@ fn wait_for_ack(socket: &UdpSocket, until: Instant, nonce: &[u8; 16], peer: &Pee
 }
 
 /// Send `packet` to every address of `peer` that has an answer. Returns the
-/// number of addresses it went to.
+/// number of datagrams that went out.
 fn send_to_peer(socket: &UdpSocket, peer: &PeerConfig, packet: &[u8]) -> usize {
     let mut sent = 0;
     for addr_str in &peer.addresses {
         for addr in resolve::answers().get(addr_str) {
-            sent += 1;
-            if let Err(e) = socket.send_to(packet, addr) {
-                warn!("failed to send to {} ({}): {}", peer.name, addr, e);
+            match socket.send_to(packet, addr) {
+                Ok(_) => sent += 1,
+                Err(e) => warn!("failed to send to {} ({}): {}", peer.name, addr, e),
             }
         }
     }
