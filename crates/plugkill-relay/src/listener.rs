@@ -111,52 +111,52 @@ fn serve(
             continue;
         }
 
-        // A known nonce is a retry of a KILL this node already acted on. Its
-        // sender resends because it got no ACK, so answer it again.
-        if nonce_cache.check_and_insert(&packet.nonce) {
-            if packet.packet_type == PacketType::Kill {
-                info!("KILL from '{}' ({}) again, ACKing again", peer.name, src);
-                send_ack(
-                    socket,
-                    src,
-                    &packet.nonce,
-                    node.private_key,
-                    node.our_pubkey,
-                );
-            }
+        // A sender reads the ACKs for its KILL on a socket of its own. An ACK
+        // here would only take a place in the nonce cache, and enough of them
+        // push out the nonce of a KILL this node acted on.
+        if packet.packet_type != PacketType::Kill {
             continue;
         }
 
-        match packet.packet_type {
-            PacketType::Kill => {
-                info!(
-                    "KILL received from '{}' ({}): reason={}",
-                    peer.name, src, packet.reason
-                );
+        // A known nonce is a retry of a KILL this node already acted on. Its
+        // sender resends because it got no ACK, so answer it again.
+        if nonce_cache.check_and_insert(&packet.nonce) {
+            info!("KILL from '{}' ({}) again, ACKing again", peer.name, src);
+            send_ack(
+                socket,
+                src,
+                &packet.nonce,
+                node.private_key,
+                node.our_pubkey,
+            );
+            continue;
+        }
 
-                send_ack(
-                    socket,
-                    src,
-                    &packet.nonce,
-                    node.private_key,
-                    node.our_pubkey,
-                );
+        info!(
+            "KILL received from '{}' ({}): reason={}",
+            peer.name, src, packet.reason
+        );
 
-                if node.dry_run {
-                    warn!("[DRY RUN] would trigger local kill and relay to peers, skipping");
-                } else if node.last_relayed.claim() {
-                    // Claimed before the local kill: the daemon's notice of
-                    // that kill must find this KILL already passed on.
-                    start_local_kill(local_kill, &packet.reason, node.local_kills);
-                    relay(node, &packet.reason, packet.sender_id);
-                } else {
-                    info!(
-                        "KILL from '{}' came after this relay sent one, only ACKed",
-                        peer.name
-                    );
-                }
-            }
-            PacketType::Ack => {}
+        send_ack(
+            socket,
+            src,
+            &packet.nonce,
+            node.private_key,
+            node.our_pubkey,
+        );
+
+        if node.dry_run {
+            warn!("[DRY RUN] would trigger local kill and relay to peers, skipping");
+        } else if node.last_relayed.claim() {
+            // Claimed before the local kill: the daemon's notice of
+            // that kill must find this KILL already passed on.
+            start_local_kill(local_kill, &packet.reason, node.local_kills);
+            relay(node, &packet.reason, packet.sender_id);
+        } else {
+            info!(
+                "KILL from '{}' came after this relay sent one, only ACKed",
+                peer.name
+            );
         }
     }
     Ok(())
@@ -611,6 +611,66 @@ mod tests {
         let retry = kill_packet(&origin_key, &origin_pub, &nonce, first + 1);
         origin.send_to(&retry, node_addr).unwrap();
         assert!(receive_ack(&origin, &nonce, &node_pub), "no second ACK");
+
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    /// ACKs do not take places in the nonce cache. Were they to, more ACKs
+    /// than it holds would push out the nonce of a KILL, and a replay of
+    /// that KILL would count as new. The window has zero length, so only the
+    /// cache tells a replay from a new KILL.
+    #[test]
+    fn acks_do_not_push_a_kill_out_of_the_nonce_cache() {
+        // More than the 1000 nonces the cache holds, in batches a loopback
+        // socket takes without dropping any.
+        const ACKS: usize = 1100;
+        const BATCH: usize = 50;
+
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let kills = Arc::new(AtomicUsize::new(0));
+        let counted = kills.clone();
+        let _node = listen(
+            socket,
+            config(vec![peer("origin", &origin_pub, None)]),
+            node_key,
+            Arc::new(LastRelayed::with_window(Duration::ZERO)),
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nonce = crypto::random_nonce();
+        let kill_again = || {
+            let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
+            origin.send_to(&kill, node_addr).unwrap();
+            assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
+        };
+        kill_again();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(kills.load(Ordering::SeqCst), 1);
+
+        for _ in 0..ACKS / BATCH {
+            for _ in 0..BATCH {
+                let ack = protocol::serialize(
+                    PacketType::Ack,
+                    now_secs(),
+                    &crypto::random_nonce(),
+                    &origin_pub,
+                    &hex::encode(crypto::random_nonce()),
+                    |msg| crypto::sign(&origin_key, msg),
+                );
+                origin.send_to(&ack, node_addr).unwrap();
+            }
+            // The listener reads in order: the ACK of this retry shows it
+            // has read the batch.
+            kill_again();
+        }
+        kill_again();
 
         thread::sleep(Duration::from_millis(100));
         assert_eq!(kills.load(Ordering::SeqCst), 1);
