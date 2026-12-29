@@ -11,8 +11,9 @@
 
 use std::fmt;
 use std::str::FromStr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::clock::BootInstant;
 use crate::edid::EdidId;
 use crate::sdcard::SdCardDeviceId;
 use crate::thunderbolt::ThunderboltDeviceId;
@@ -183,9 +184,9 @@ impl fmt::Display for Grant {
 #[derive(Debug, Clone)]
 pub struct Allowance {
     pub id: DeviceRef,
-    pub expires_at: Option<Instant>,
+    pub expires_at: Option<BootInstant>,
     pub granted_by: Grant,
-    pub granted_at: Instant,
+    pub granted_at: BootInstant,
     /// Friendly name when the daemon knew one when it granted this.
     pub name: Option<String>,
     /// Set once the approaching-expiry warning has been logged. Spec C2.
@@ -193,15 +194,25 @@ pub struct Allowance {
 }
 
 impl Allowance {
-    pub fn new(id: DeviceRef, granted_by: Grant, now: Instant, ttl: Option<Duration>) -> Self {
-        Self {
+    /// `None` when `now + ttl` does not fit on the clock.
+    pub fn new(
+        id: DeviceRef,
+        granted_by: Grant,
+        now: BootInstant,
+        ttl: Option<Duration>,
+    ) -> Option<Self> {
+        let expires_at = match ttl {
+            Some(d) => Some(now.checked_add(d)?),
+            None => None,
+        };
+        Some(Self {
             id,
-            expires_at: ttl.map(|d| now + d),
+            expires_at,
             granted_by,
             granted_at: now,
             name: None,
             warned: false,
-        }
+        })
     }
 
     pub fn with_name(mut self, name: Option<String>) -> Self {
@@ -209,15 +220,15 @@ impl Allowance {
         self
     }
 
-    pub fn is_active(&self, now: Instant) -> bool {
+    pub fn is_active(&self, now: BootInstant) -> bool {
         self.expires_at.is_none_or(|e| e > now)
     }
 
-    pub fn age(&self, now: Instant) -> Duration {
+    pub fn age(&self, now: BootInstant) -> Duration {
         now.saturating_duration_since(self.granted_at)
     }
 
-    pub fn expires_in(&self, now: Instant) -> Option<Duration> {
+    pub fn expires_in(&self, now: BootInstant) -> Option<Duration> {
         self.expires_at.map(|e| e.saturating_duration_since(now))
     }
 }
@@ -255,7 +266,7 @@ impl AllowanceTable {
     }
 
     /// Drop expired entries and hand them back so the caller can log them.
-    pub fn sweep(&mut self, now: Instant) -> Vec<Allowance> {
+    pub fn sweep(&mut self, now: BootInstant) -> Vec<Allowance> {
         let (keep, dropped) = std::mem::take(&mut self.entries)
             .into_iter()
             .partition(|a| a.is_active(now));
@@ -269,7 +280,7 @@ impl AllowanceTable {
     }
 
     /// Entries that have not expired at `now`.
-    pub fn active(&self, now: Instant) -> impl Iterator<Item = &Allowance> {
+    pub fn active(&self, now: BootInstant) -> impl Iterator<Item = &Allowance> {
         self.entries.iter().filter(move |a| a.is_active(now))
     }
 
@@ -283,7 +294,7 @@ impl AllowanceTable {
 
     /// Entries whose expiry is within `ahead` and that have not been warned
     /// about yet, flagged as warned so each one warns once. Spec C2.
-    pub fn due_to_warn(&mut self, now: Instant, ahead: Duration) -> Vec<(String, Duration)> {
+    pub fn due_to_warn(&mut self, now: BootInstant, ahead: Duration) -> Vec<(String, Duration)> {
         let mut due = Vec::new();
         for a in &mut self.entries {
             if let Some(left) = a.expires_in(now)
@@ -308,7 +319,7 @@ mod tests {
 
     /// What the daemon builds out of the table before it matches. Matching
     /// lives in the daemon, so the table is only asserted on what it hands out.
-    fn active(table: &AllowanceTable, now: Instant) -> Vec<DeviceRef> {
+    fn active(table: &AllowanceTable, now: BootInstant) -> Vec<DeviceRef> {
         table.active(now).map(|a| a.id.clone()).collect()
     }
 
@@ -319,6 +330,43 @@ mod tests {
             serial,
             name: String::new(),
         }
+    }
+
+    fn grant(id: DeviceRef, by: Grant, now: BootInstant, ttl: Option<Duration>) -> Allowance {
+        Allowance::new(id, by, now, ttl).expect("expiry fits on the clock")
+    }
+
+    fn after(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    /// A machine suspended for two hours with a ten minute allowance: the
+    /// monotonic clock did not move, the boot clock did, and the boot clock
+    /// is the one the table goes by.
+    #[test]
+    fn test_an_allowance_expires_on_boot_time_across_a_suspend() {
+        let mono_before = std::time::Instant::now();
+        let t0 = BootInstant::now();
+        let mut table = AllowanceTable::new();
+        table.add(grant(
+            r("usb:1d6b:0002"),
+            Grant::Paired,
+            t0,
+            Some(Duration::from_secs(600)),
+        ));
+
+        let resumed = after(t0, 7200);
+        assert!(mono_before.elapsed() < Duration::from_secs(600));
+        assert!(active(&table, resumed).is_empty());
+        assert_eq!(table.sweep(resumed).len(), 1);
+    }
+
+    #[test]
+    fn test_an_expiry_past_the_end_of_the_clock_is_refused() {
+        let t0 = BootInstant::now();
+        assert!(
+            Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, Some(Duration::MAX)).is_none()
+        );
     }
 
     #[test]
@@ -387,18 +435,18 @@ mod tests {
 
     #[test]
     fn test_sweep_drops_expired_and_reports_them() {
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
+        table.add(grant(
             r("usb:1d6b:0002"),
             Grant::Paired,
             t0,
             Some(Duration::from_secs(60)),
         ));
-        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table.add(grant(r("sdcard:abc"), Grant::Promoted, t0, None));
 
-        let later = t0 + Duration::from_secs(61);
-        assert!(active(&table, t0 + Duration::from_secs(59)).contains(&r("usb:1d6b:0002")));
+        let later = after(t0, 61);
+        assert!(active(&table, after(t0, 59)).contains(&r("usb:1d6b:0002")));
         assert!(
             !active(&table, later).contains(&r("usb:1d6b:0002")),
             "expired before sweep too"
@@ -417,15 +465,15 @@ mod tests {
     /// C2: the deadline is warned about once, not on every poll.
     #[test]
     fn test_an_approaching_expiry_warns_once() {
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
+        table.add(grant(
             r("usb:1d6b:0002"),
             Grant::Paired,
             t0,
             Some(Duration::from_secs(90)),
         ));
-        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table.add(grant(r("sdcard:abc"), Grant::Promoted, t0, None));
 
         let ahead = Duration::from_secs(60);
         assert!(
@@ -433,7 +481,7 @@ mod tests {
             "90s out is not approaching"
         );
 
-        let close = t0 + Duration::from_secs(31);
+        let close = after(t0, 31);
         let due = table.due_to_warn(close, ahead);
         assert_eq!(due.len(), 1, "only the timed one warns: {due:?}");
         assert_eq!(due[0].0, "usb:1d6b:0002");
@@ -447,15 +495,10 @@ mod tests {
 
     #[test]
     fn test_add_replaces_and_remove_takes_one() {
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, None));
-        let old = table.add(Allowance::new(
-            r("usb:1d6b:0002"),
-            Grant::Promoted,
-            t0,
-            None,
-        ));
+        table.add(grant(r("usb:1d6b:0002"), Grant::Paired, t0, None));
+        let old = table.add(grant(r("usb:1d6b:0002"), Grant::Promoted, t0, None));
         assert_eq!(old.map(|a| a.granted_by), Some(Grant::Paired));
         assert_eq!(table.len(), 1);
 
@@ -468,9 +511,9 @@ mod tests {
     /// Spec G11: identity, not port.
     #[test]
     fn test_display_matches_the_monitor_not_the_connector() {
-        let t0 = Instant::now();
+        let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
+        table.add(grant(
             r("display:SAM:772d:811021873"),
             Grant::Paired,
             t0,
