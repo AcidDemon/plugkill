@@ -259,7 +259,7 @@ ignore = []                      # connectors to ignore, e.g. "eDP" (no effect o
 [destruction]
 files_to_remove = []             # shredded with a 3-pass random overwrite
 folders_to_remove = []           # shredded recursively
-melt_self = false                # delete the binary, the dir holding this config, and /var/log/plugkill
+melt_self = false                # delete the binary, the dir holding this config, and /var/log/plugkill (not the journal or syslog, see below)
 do_sync = true
 do_wipe_swap = false
 # swap_device = "/dev/sda2"      # required when do_wipe_swap = true
@@ -384,6 +384,8 @@ It always passes `--socket-group`, set from `services.plugkill.socketGroup` (def
 
 Under the module, `melt_self` removes only the contents of the log directory: plugkill refuses to remove the config directory because the module passes a `/nix/store` config path, and it cannot remove its own binary because that is a read-only store path too.
 
+The systemd journal keeps plugkill's output, and `melt_self` does not remove it. See [What the journal keeps after a kill](#what-the-journal-keeps-after-a-kill).
+
 ### systemd on other distributions
 
 Build and install as in the quick start. If you want the tray, or any non-root client, to reach the control socket, create the group and add yourself to it first:
@@ -434,6 +436,12 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now plugkill.service
 ```
+
+### What the journal keeps after a kill
+
+Under the NixOS module and under the unit above, plugkill's output goes to the systemd journal: every violation and allowance with its device, the kill reason, and with `RUST_LOG=debug` the whitelist and every connected device. `melt_self` does not remove it. Members of `systemd-journal`, `wheel` and `adm` can read it without a password. The kernel's own log of attached USB devices is in the same journal.
+
+To keep the journal off the disk, set `Storage=volatile` in the `[Journal]` section of `/etc/systemd/journald.conf` and restart `systemd-journald`. On NixOS, set `services.journald.settings.Journal.Storage = "volatile";`, or `services.journald.storage = "volatile";` on 26.05 and earlier. The price is that the journal of the whole machine, not only plugkill's, is gone at every reboot and power-off, including the record of why a kill ran. The setting does not delete journal files already in `/var/log/journal`; remove them after the switch. Deleted files, `/var/log/plugkill` included, can be recovered from an unencrypted disk. Only full-disk encryption makes them unreadable once the machine is off.
 
 ### FreeBSD
 
