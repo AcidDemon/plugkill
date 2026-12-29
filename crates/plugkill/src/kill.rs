@@ -451,6 +451,12 @@ const MIB: u64 = 1 << 20;
 /// and no `of=`, so it can neither create nor truncate anything, and every dd
 /// run has a count, so none runs without end.
 ///
+/// Each dd run starts on a descriptor at offset 0 and places itself with
+/// `seek=`: GNU and FreeBSD dd seek from the current offset, and uutils dd
+/// rewinds a block device before it seeks. The first run writes the whole
+/// MiBs. A tail of less than 1 MiB gets a second run, in blocks of the largest
+/// power of two that divides it, so an odd-sized swap file gets 1-byte blocks.
+///
 /// When the size is not a multiple of 1 MiB, the daemon holds the target open
 /// during the first dd run. The descriptor for the last run is moved into the
 /// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
@@ -479,27 +485,42 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
     }
     file.rewind()
         .map_err(|e| fail("cannot seek to the start of", &e))?;
-    clear_nonblock(&file).map_err(|e| fail("cannot clear O_NONBLOCK on", &e))?;
+    match clear_nonblock(&file) {
+        Ok(()) => {}
+        // FreeBSD hands the flag to the driver as FIONBIO, which a disk does
+        // not answer. The flag stays set, and a write to a disk there does
+        // not return EAGAIN; if one did, dd would fail and so would the wipe.
+        #[cfg(target_os = "freebsd")]
+        Err(nix::errno::Errno::ENOTTY)
+            if std::os::unix::fs::FileTypeExt::is_char_device(&meta.file_type()) => {}
+        Err(e) => return Err(fail("cannot clear O_NONBLOCK on", &e)),
+    }
 
     let (whole, rest) = (size / MIB, size % MIB);
-    if whole > 0 && rest > 0 {
-        // A clone shares the file offset, so the last dd starts where this
-        // one stopped.
-        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
-        overwrite_part(clone, MIB, whole, path)?;
+    if rest == 0 {
+        return overwrite_part(file, MIB, whole, 0, path);
     }
-    let (bs, count) = if rest > 0 { (rest, 1) } else { (MIB, whole) };
-    overwrite_part(file, bs, count, path)
+    if whole > 0 {
+        // The clone shares the file offset, which the rewind puts back at 0.
+        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+        overwrite_part(clone, MIB, whole, 0, path)?;
+        file.rewind()
+            .map_err(|e| fail("cannot seek to the start of", &e))?;
+    }
+    let bs = 1 << rest.trailing_zeros();
+    overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)
 }
 
-/// Overwrite `count` blocks of `bs` bytes of a swap target from its current
-/// offset. `iflag=fullblock` makes a short read from /dev/urandom still count
-/// as a full block, and `conv=fsync` gets the data to disk before power-off,
-/// which does not sync. Any exit status other than success is an error.
-fn overwrite_part(file: File, bs: u64, count: u64, path: &Path) -> Result<(), Error> {
+/// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
+/// blocks after the start. `file` must be at offset 0. `iflag=fullblock`
+/// makes a short read from /dev/urandom still count as a full block, and
+/// `conv=fsync` gets the data to disk before power-off, which does not sync.
+/// Any exit status other than success is an error.
+fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
     let args = [
         format!("bs={bs}"),
         format!("count={count}"),
+        format!("seek={seek}"),
         "iflag=fullblock".to_string(),
         "conv=fsync".to_string(),
     ];
@@ -1165,6 +1186,20 @@ mod tests {
         assert_eq!(data.len(), len);
         assert!(has_no_zero_block(&data[..1 << 20]));
         assert!(data[len - 4097..].iter().any(|&b| b != 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_under_one_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        zero_file(&path, 6144);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 6144);
+        assert!(data.chunks(2048).all(|b| b.iter().any(|&b| b != 0)));
     }
 
     #[cfg(target_os = "linux")]
