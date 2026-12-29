@@ -2,7 +2,8 @@
 
 use assert_cmd::Command;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixListener;
 use tempfile::TempDir;
 
 /// Helper: create a temp config file with given TOML content and return (dir, path).
@@ -278,6 +279,63 @@ fn test_client_error_stderr_has_error_prefix() {
         .assert()
         .failure()
         .stderr(predicates::str::starts_with("Error: cannot connect"));
+}
+
+/// Helper: a daemon that answers one request with `response`. Joining the
+/// handle gives back the request line it read.
+fn fake_daemon(
+    response: &'static str,
+) -> (TempDir, std::path::PathBuf, std::thread::JoinHandle<String>) {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("plugkill.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let daemon = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        let mut writer = &stream;
+        writeln!(writer, "{response}").unwrap();
+        request
+    });
+    (dir, path, daemon)
+}
+
+/// W10: a reload the daemon refuses fails at the shell too, with its reason.
+#[test]
+fn test_client_reload_exits_non_zero_on_an_error_reply() {
+    let (_dir, socket, daemon) = fake_daemon(
+        r#"{"ok":false,"error":"not reloaded, the running config is unchanged: configuration error: bad"}"#,
+    );
+
+    Command::cargo_bin("plugkill")
+        .unwrap()
+        .arg("--reload")
+        .arg("--socket")
+        .arg(&socket)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Error: not reloaded, the running config is unchanged: configuration error: bad",
+        ));
+
+    let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+    assert_eq!(request, serde_json::json!({"command": "reload"}));
+}
+
+#[test]
+fn test_client_reload_exits_zero_on_an_ok_reply() {
+    let (_dir, socket, daemon) =
+        fake_daemon(r#"{"ok":true,"data":{"message":"reload scheduled"}}"#);
+
+    Command::cargo_bin("plugkill")
+        .unwrap()
+        .arg("--reload")
+        .arg("--socket")
+        .arg(&socket)
+        .assert()
+        .success()
+        .stdout("reload scheduled\n");
+    daemon.join().unwrap();
 }
 
 // --- Docs match the code ---
