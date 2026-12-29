@@ -150,6 +150,10 @@ in
         assertion = config.services.plugkill.enable or false;
         message = "plugkill-relay requires services.plugkill.enable = true";
       }
+      {
+        assertion = cfg.listenOnly || lib.any (p: p.addresses != [ ]) cfg.peers;
+        message = "plugkill-relay: no peer in services.plugkill-relay.peers has an address. Add one, or set services.plugkill-relay.listenOnly = true for a node that sends no KILLs.";
+      }
     ];
 
     systemd.tmpfiles.rules = [
