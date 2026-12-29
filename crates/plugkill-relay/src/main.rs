@@ -180,22 +180,24 @@ fn main() {
     resolve::start(&cfg.peers);
 
     let last_relayed = Arc::new(notify::LastRelayed::default());
+    let local_kills = Arc::new(listener::LocalKills::default());
     let listener_handle = {
         let cfg = cfg.clone();
         let shutdown = shutdown.clone();
         let last_relayed = last_relayed.clone();
+        let local_kills = local_kills.clone();
         thread::Builder::new()
             .name("listener".to_string())
             .spawn(move || {
-                listener::run(
-                    &udp,
-                    &cfg,
-                    &private_key,
-                    &our_pubkey,
-                    shutdown,
+                let node = listener::Node {
+                    config: &cfg,
+                    private_key: &private_key,
+                    our_pubkey: &our_pubkey,
                     dry_run,
-                    &last_relayed,
-                );
+                    last_relayed: &last_relayed,
+                    local_kills: &local_kills,
+                };
+                listener::run(&udp, &node, &shutdown);
             })
     };
     let listener_handle = listener_handle.unwrap_or_else(|e| {
@@ -225,29 +227,32 @@ fn main() {
 
     trigger::warn_if_daemon_dry_run(&plugkill_socket, dry_run);
 
-    while !shutdown.load(Ordering::Relaxed) {
+    let failure = loop {
         thread::sleep(Duration::from_millis(100));
         // A listener that saw the shutdown flag has ended on purpose.
         if shutdown.load(Ordering::Relaxed) {
-            break;
+            break None;
         }
         if listener_handle.is_finished() {
-            exit_removing(
-                &notify_path,
-                "the UDP listener stopped, peers' KILLs no longer reach this machine",
-            );
+            break Some("the UDP listener stopped, peers' KILLs no longer reach this machine");
         }
         if notify_handle.is_finished() {
-            exit_removing(
-                &notify_path,
-                "the notify thread stopped, local kills no longer reach any peer",
-            );
+            break Some("the notify thread stopped, local kills no longer reach any peer");
         }
-    }
+    };
 
-    info!("shutting down");
-    let _ = listener_handle.join();
+    match failure {
+        None => {
+            info!("shutting down");
+            let _ = listener_handle.join();
+        }
+        Some(why) => error!("{why}"),
+    }
+    listener::join_local_kills(&local_kills);
     let _ = std::fs::remove_file(&notify_path);
+    if failure.is_some() {
+        std::process::exit(1);
+    }
 }
 
 /// Log `why`, remove the notify socket this relay bound, and exit non-zero.

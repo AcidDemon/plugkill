@@ -7,7 +7,7 @@ use crate::trigger;
 use log::{error, info, warn};
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,11 @@ const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 /// Starts this machine's kill sequence with a peer's reason.
 type LocalKill = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// The threads of the local kills this listener started. `main` owns the
+/// list and waits for them before the relay exits: each may still have to
+/// power off.
+pub type LocalKills = Mutex<Vec<thread::JoinHandle<()>>>;
+
 /// Bind the UDP socket the listener serves.
 pub fn bind(port: u16) -> Result<UdpSocket, String> {
     let bind_addr = format!("0.0.0.0:{port}");
@@ -29,38 +34,24 @@ pub fn bind(port: u16) -> Result<UdpSocket, String> {
 /// early when the socket cannot be served.
 /// When `dry_run` is true, KILL packets are validated and ACKed but
 /// no local kill or chain propagation is triggered.
-pub fn run(
-    socket: &UdpSocket,
-    config: &Config,
-    private_key: &[u8; 32],
-    our_pubkey: &[u8; 32],
-    shutdown: Arc<AtomicBool>,
-    dry_run: bool,
-    last_relayed: &LastRelayed,
-) {
-    let node = Node {
-        config,
-        private_key,
-        our_pubkey,
-        dry_run,
-        last_relayed,
-    };
-    let plugkill_socket = config.general.plugkill_socket.clone();
+pub fn run(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool) {
+    let plugkill_socket = node.config.general.plugkill_socket.clone();
     let local_kill: LocalKill = Arc::new(move |reason: &str| {
         trigger::trigger_local_kill(&plugkill_socket, reason, &trigger::force_poweroff)
     });
-    if let Err(e) = serve(socket, &node, &shutdown, &local_kill) {
+    if let Err(e) = serve(socket, node, shutdown, &local_kill) {
         error!("UDP listener: {e}");
     }
 }
 
 /// What the listener acts with.
-struct Node<'a> {
-    config: &'a Config,
-    private_key: &'a [u8; 32],
-    our_pubkey: &'a [u8; 32],
-    dry_run: bool,
-    last_relayed: &'a LastRelayed,
+pub struct Node<'a> {
+    pub config: &'a Config,
+    pub private_key: &'a [u8; 32],
+    pub our_pubkey: &'a [u8; 32],
+    pub dry_run: bool,
+    pub last_relayed: &'a LastRelayed,
+    pub local_kills: &'a LocalKills,
 }
 
 /// Answer datagrams on `socket` until `shutdown` is set. `local_kill` starts
@@ -78,7 +69,6 @@ fn serve(
 
     let mut nonce_cache = NonceCache::new();
     let mut recv_buf = [0u8; protocol::MAX_PACKET_SIZE];
-    let mut local_kills = Vec::new();
 
     while !shutdown.load(Ordering::Relaxed) {
         let (len, src) = match socket.recv_from(&mut recv_buf) {
@@ -157,7 +147,7 @@ fn serve(
                 } else if node.last_relayed.claim() {
                     // Claimed before the local kill: the daemon's notice of
                     // that kill must find this KILL already passed on.
-                    local_kills.extend(start_local_kill(local_kill, &packet.reason));
+                    start_local_kill(local_kill, &packet.reason, node.local_kills);
                     relay(node, &packet.reason, packet.sender_id);
                 } else {
                     info!(
@@ -169,12 +159,22 @@ fn serve(
             PacketType::Ack => {}
         }
     }
-    // A shutdown waits for a local kill under way, which may still have to
-    // power off.
-    for handle in local_kills {
-        let _ = handle.join();
-    }
     Ok(())
+}
+
+/// Wait for every local kill in `local_kills`, also those started while
+/// waiting.
+pub fn join_local_kills(local_kills: &LocalKills) {
+    loop {
+        let started =
+            std::mem::take(&mut *local_kills.lock().unwrap_or_else(PoisonError::into_inner));
+        if started.is_empty() {
+            return;
+        }
+        for handle in started {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Seconds since the Unix epoch, 0 for a clock set before it. A KILL then
@@ -187,9 +187,9 @@ fn unix_now() -> u64 {
 
 /// Call `local_kill` on a thread of its own and return once that thread is
 /// calling it. Asking the daemon and watching it start takes seconds, and the
-/// listener keeps answering retries meanwhile. Returns the thread, if it
-/// started.
-fn start_local_kill(local_kill: &LocalKill, reason: &str) -> Option<thread::JoinHandle<()>> {
+/// listener keeps answering retries meanwhile. The thread is in `local_kills`
+/// when this returns.
+fn start_local_kill(local_kill: &LocalKill, reason: &str, local_kills: &LocalKills) {
     let (calling, called) = mpsc::channel();
     let kill = Arc::clone(local_kill);
     let owned_reason = reason.to_string();
@@ -201,13 +201,15 @@ fn start_local_kill(local_kill: &LocalKill, reason: &str) -> Option<thread::Join
         });
     match spawned {
         Ok(handle) => {
+            local_kills
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(handle);
             let _ = called.recv();
-            Some(handle)
         }
         Err(e) => {
             error!("cannot start the local kill thread, killing from the listener: {e}");
             local_kill(reason);
-            None
         }
     }
 }
@@ -329,6 +331,7 @@ mod tests {
     struct Running {
         shutdown: Arc<AtomicBool>,
         handle: Option<JoinHandle<()>>,
+        local_kills: Arc<LocalKills>,
     }
 
     impl Drop for Running {
@@ -350,6 +353,8 @@ mod tests {
         let local_kill: LocalKill = Arc::new(local_kill);
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = shutdown.clone();
+        let local_kills = Arc::new(LocalKills::default());
+        let kills = local_kills.clone();
         let our_pubkey = ed25519_dalek::SigningKey::from_bytes(&private_key)
             .verifying_key()
             .to_bytes();
@@ -360,12 +365,14 @@ mod tests {
                 our_pubkey: &our_pubkey,
                 dry_run: false,
                 last_relayed: &last_relayed,
+                local_kills: &kills,
             };
             serve(&socket, &node, &flag, &local_kill).unwrap();
         });
         Running {
             shutdown,
             handle: Some(handle),
+            local_kills,
         }
     }
 
@@ -385,8 +392,10 @@ mod tests {
             && crypto::verify(pubkey, msg, &sig)
     }
 
-    /// The local kill has been called before the KILL goes on to the next
-    /// peer, and after the window was claimed.
+    /// The local kill thread has started before the KILL goes on to the next
+    /// peer, and the kill is called after the window was claimed. The thread
+    /// signals just before it calls the kill, so the call itself can come
+    /// after the datagram on a busy machine.
     #[test]
     fn local_kill_comes_before_the_first_forwarded_datagram() {
         let (origin_key, origin_pub) = crypto::generate_keypair();
@@ -396,10 +405,11 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let node_addr = socket.local_addr().unwrap();
 
-        let events = Arc::new(Mutex::new(Vec::new()));
+        let (called, calls) = mpsc::channel();
+        let called = Mutex::new(called);
         let last_relayed = Arc::new(LastRelayed::default());
-        let (seen, marked) = (events.clone(), last_relayed.clone());
-        let _node = listen(
+        let marked = last_relayed.clone();
+        let node = listen(
             socket,
             config(vec![
                 peer("origin", &origin_pub, None),
@@ -408,30 +418,33 @@ mod tests {
             node_key,
             last_relayed,
             move |_| {
-                seen.lock().unwrap().push(if marked.covers_now() {
-                    "local kill"
-                } else {
-                    "local kill before mark"
-                });
+                let _ = called.lock().unwrap().send(marked.covers_now());
             },
         );
 
-        let seen = events.clone();
+        let local_kills = node.local_kills.clone();
         let forwarded = thread::spawn(move || {
             next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
-            if next.recv(&mut buf).is_ok() {
-                seen.lock().unwrap().push("forwarded");
-            }
+            next.recv(&mut buf).ok()?;
+            Some(local_kills.lock().unwrap().len())
         });
 
         let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
         let nonce = crypto::random_nonce();
         let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
         origin.send_to(&kill, node_addr).unwrap();
-        forwarded.join().unwrap();
 
-        assert_eq!(*events.lock().unwrap(), ["local kill", "forwarded"]);
+        assert_eq!(
+            forwarded.join().unwrap(),
+            Some(1),
+            "no KILL went on, or before the local kill thread started"
+        );
+        assert_eq!(
+            calls.recv_timeout(Duration::from_secs(3)),
+            Ok(true),
+            "the local kill was not called, or before the window was claimed"
+        );
     }
 
     /// A local kill that has not returned holds up neither the pass-on nor
@@ -496,8 +509,8 @@ mod tests {
         release.send(()).unwrap();
     }
 
-    /// A shutdown while the local kill runs waits for it: it may still have
-    /// to power off.
+    /// A local kill still runs when the listener has ended. `main` waits for
+    /// it in the list the listener puts it in: it may still have to power off.
     #[test]
     fn shutdown_waits_for_the_local_kill() {
         let (origin_key, origin_pub) = crypto::generate_keypair();
@@ -522,9 +535,46 @@ mod tests {
         let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
         origin.send_to(&kill, node_addr).unwrap();
         assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
+        let local_kills = node.local_kills.clone();
         drop(node);
+        join_local_kills(&local_kills);
 
-        assert!(done.load(Ordering::SeqCst), "the listener ended first");
+        assert!(done.load(Ordering::SeqCst), "the wait ended first");
+    }
+
+    #[test]
+    fn join_local_kills_waits_for_a_kill_that_takes_700_ms() {
+        let done = Arc::new(AtomicBool::new(false));
+        let finished = done.clone();
+        let local_kills = LocalKills::default();
+        local_kills.lock().unwrap().push(thread::spawn(move || {
+            thread::sleep(Duration::from_millis(700));
+            finished.store(true, Ordering::SeqCst);
+        }));
+
+        join_local_kills(&local_kills);
+
+        assert!(done.load(Ordering::SeqCst), "the wait ended first");
+        assert!(local_kills.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn started_local_kill_is_in_the_shared_list() {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let local_kill: LocalKill = Arc::new(move |_| {
+            let _ = released
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+        });
+        let local_kills = LocalKills::default();
+
+        start_local_kill(&local_kill, "usb", &local_kills);
+
+        assert_eq!(local_kills.lock().unwrap().len(), 1);
+        release.send(()).unwrap();
+        join_local_kills(&local_kills);
     }
 
     /// The sender resends because the ACK got lost. The node answers both
