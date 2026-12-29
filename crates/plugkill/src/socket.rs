@@ -618,6 +618,7 @@ fn handle_status(
         "violations_logged": st.violations_logged,
         "last_poll_ms_ago": last_poll_ms_ago,
         "dry_run": cfg.general.dry_run,
+        "sleep_ms": cfg.general.sleep_ms,
         "kill_started": crate::kill::kill_started(),
         "pending_violation": pending_violation,
         "power_state": power_state,
@@ -2335,6 +2336,19 @@ mod tests {
 
         assert_eq!(data["kill_started"], crate::kill::kill_started(), "{data}");
         assert!(data["kill_started"].is_boolean(), "{data}");
+    }
+
+    /// A relay waits for `kill_started` at least as long as the poll loop
+    /// sleeps.
+    #[test]
+    fn test_status_reports_the_poll_interval() {
+        let mut config = Config::default();
+        config.general.sleep_ms = 2500;
+        let (_dir, socket_path, _state) =
+            start_test_listener_with(config, Arc::new(FakeAuthority::refusing()));
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+
+        assert_eq!(resp["data"]["sleep_ms"], 2500, "{resp}");
     }
 
     /// Authorization is checked before mode, so a non-root kill is refused as

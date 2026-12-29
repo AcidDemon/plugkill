@@ -8,8 +8,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// How long the daemon has, once it accepted the kill command, to report that
-/// its kill sequence started.
+/// its kill sequence started, unless its poll loop sleeps longer.
 const KILL_START_BUDGET: Duration = Duration::from_secs(2);
+
+/// What the wait adds to the daemon's poll interval: the poll loop takes the
+/// queued kill only when it wakes.
+const POLL_GRACE: Duration = Duration::from_secs(1);
+
+/// The longest poll interval the daemon allows for `general.sleep_ms`.
+const MAX_DAEMON_SLEEP: Duration = Duration::from_secs(10);
 
 /// The pause between two `status` requests while waiting for that start.
 const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,8 +40,9 @@ enum Outcome {
 /// watch that it starts.
 ///
 /// Calls `power_off` when the daemon is unreachable, refuses, runs in dry run,
-/// or has not reported `kill_started` within [`KILL_START_BUDGET`]. Once it
-/// has, the daemon's own sequence and deadline apply.
+/// or has not reported `kill_started` within [`KILL_START_BUDGET`], or within
+/// its poll interval and [`POLL_GRACE`] when that is longer. Once it has, the
+/// daemon's own sequence and deadline apply.
 pub fn trigger_local_kill(socket_path: &Path, reason: &str, power_off: &dyn Fn()) {
     trigger_within(socket_path, reason, KILL_START_BUDGET, power_off);
 }
@@ -78,17 +86,20 @@ fn classify(resp: Result<serde_json::Value, String>) -> Outcome {
     Outcome::Poweroff(format!("daemon refused the kill command: {err}"))
 }
 
-/// Ask `status` until the daemon reports `kill_started` or `budget` has
-/// passed. A daemon in dry run never starts a kill, so that ends the wait.
+/// Ask `status` until the daemon reports `kill_started` or the wait has
+/// passed: `budget`, or the `sleep_ms` of the last answer plus
+/// [`POLL_GRACE`] when that is longer. A daemon in dry run never starts a
+/// kill, so that ends the wait.
 fn wait_for_kill_start(socket_path: &Path, budget: Duration) -> Result<(), String> {
-    let deadline = Instant::now() + budget;
+    let start = Instant::now();
+    let mut wait = budget;
     let mut last = "no status answer".to_string();
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = (start + wait).saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(format!(
                 "plugkill has not started its kill sequence after {} ms ({last})",
-                budget.as_millis()
+                wait.as_millis()
             ));
         }
         match status(socket_path, left) {
@@ -96,11 +107,25 @@ fn wait_for_kill_start(socket_path: &Path, budget: Duration) -> Result<(), Strin
             Ok(data) if flag(&data, "dry_run") => {
                 return Err("plugkill runs in dry run and will not kill".to_string());
             }
-            Ok(_) => last = "kill_started is not true".to_string(),
+            Ok(data) => {
+                wait = start_wait(budget, data.get("sleep_ms").and_then(|v| v.as_u64()));
+                last = "kill_started is not true".to_string();
+            }
             Err(e) => last = e,
         }
-        thread::sleep(STATUS_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+        let left = (start + wait).saturating_duration_since(Instant::now());
+        thread::sleep(STATUS_POLL_INTERVAL.min(left));
     }
+}
+
+/// How long to wait for the start of a kill: `budget`, or the daemon's poll
+/// interval `sleep_ms` plus [`POLL_GRACE`] when that is longer. A `sleep_ms`
+/// above what the daemon allows counts as that maximum.
+fn start_wait(budget: Duration, sleep_ms: Option<u64>) -> Duration {
+    let Some(ms) = sleep_ms else {
+        return budget;
+    };
+    budget.max(Duration::from_millis(ms).min(MAX_DAEMON_SLEEP) + POLL_GRACE)
 }
 
 fn flag(data: &serde_json::Value, key: &str) -> bool {
@@ -271,6 +296,12 @@ mod tests {
             kill_started: bool,
             dry_run: bool,
         },
+        /// Polls every `sleep_ms` and reports `kill_started` from `started_after`
+        /// past the `kill` command on, or never.
+        SlowPoll {
+            sleep_ms: u64,
+            started_after: Option<Duration>,
+        },
         /// Reads the request and never answers.
         Silent,
     }
@@ -294,6 +325,7 @@ mod tests {
             let stopped = stop.clone();
             let handle = thread::spawn(move || {
                 let mut held = Vec::new();
+                let mut killed_at: Option<Instant> = None;
                 while !stopped.load(Ordering::Relaxed) {
                     let Ok((stream, _)) = listener.accept() else {
                         thread::sleep(Duration::from_millis(5));
@@ -304,7 +336,24 @@ mod tests {
                     BufReader::new(&stream).read_line(&mut line).unwrap();
                     let request: serde_json::Value = serde_json::from_str(&line).unwrap();
                     let answer = match (request["command"].as_str(), status) {
-                        (Some("kill"), _) => serde_json::json!({"ok": true, "data": {}}),
+                        (Some("kill"), _) => {
+                            killed_at.get_or_insert_with(Instant::now);
+                            serde_json::json!({"ok": true, "data": {}})
+                        }
+                        (
+                            Some("status"),
+                            Status::SlowPoll {
+                                sleep_ms,
+                                started_after,
+                            },
+                        ) => {
+                            let started = killed_at
+                                .zip(started_after)
+                                .is_some_and(|(at, after)| at.elapsed() >= after);
+                            serde_json::json!({"ok": true, "data": {
+                                "kill_started": started, "dry_run": false, "sleep_ms": sleep_ms,
+                            }})
+                        }
                         (
                             Some("status"),
                             Status::Reports {
@@ -403,6 +452,42 @@ mod tests {
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert!(calls[0] >= budget, "{calls:?}");
         assert!(calls[0] < Duration::from_secs(1), "{calls:?}");
+    }
+
+    /// A poll loop that sleeps 2.5 s may take the kill 2.5 s after it was
+    /// queued. The relay waits for that and does not power off.
+    #[test]
+    fn slow_poll_loop_that_starts_late_does_not_power_off() {
+        let daemon = FakeDaemon::start(Status::SlowPoll {
+            sleep_ms: 2500,
+            started_after: Some(Duration::from_millis(2800)),
+        });
+
+        assert!(trigger(&daemon, KILL_START_BUDGET).is_empty());
+    }
+
+    #[test]
+    fn slow_poll_loop_that_never_starts_powers_off_after_its_interval() {
+        let daemon = FakeDaemon::start(Status::SlowPoll {
+            sleep_ms: 2500,
+            started_after: None,
+        });
+
+        let calls = trigger(&daemon, KILL_START_BUDGET);
+
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0] >= Duration::from_millis(3500), "{calls:?}");
+        assert!(calls[0] < Duration::from_millis(4500), "{calls:?}");
+    }
+
+    #[test]
+    fn start_wait_is_the_budget_or_the_poll_interval_and_a_second() {
+        let budget = KILL_START_BUDGET;
+
+        assert_eq!(start_wait(budget, None), budget);
+        assert_eq!(start_wait(budget, Some(250)), budget);
+        assert_eq!(start_wait(budget, Some(2500)), Duration::from_millis(3500));
+        assert_eq!(start_wait(budget, Some(u64::MAX)), Duration::from_secs(11));
     }
 
     #[test]
