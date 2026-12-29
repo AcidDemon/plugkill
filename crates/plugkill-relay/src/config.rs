@@ -185,7 +185,7 @@ fn validate(config: &Config) -> Result<(), String> {
     if !config.general.listen_only && config.peers.iter().all(|p| p.addresses.is_empty()) {
         return Err(
             "no peer has an address, so a kill on this node reaches no one. \
-             Add one, or set general.listen_only = true for a node that only receives"
+             Add one, or set general.listen_only = true to allow that"
                 .into(),
         );
     }
@@ -251,8 +251,8 @@ private_key_file = "/etc/plugkill-relay/key.priv"
 # /run/plugkill-relay on Linux, /var/run/plugkill-relay on FreeBSD.
 # notify_socket = "/run/plugkill-relay/notify.sock"
 
-# A node that only receives KILLs and sends none. Without it, at least one
-# peer needs an address.
+# Allow a config in which no peer has an address. A peer that has one still
+# gets KILLs. Without it, at least one peer needs an address.
 # listen_only = false
 
 [retry]

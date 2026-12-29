@@ -68,8 +68,9 @@ in
       type = types.bool;
       default = false;
       description = ''
-        This node only receives KILLs. Without it, at least one peer needs an
-        address, or the relay does not start.
+        Allow a config in which no peer has an address. A peer that has one
+        still gets KILLs. Without it, at least one peer needs an address, or
+        the build fails.
       '';
     };
 
@@ -152,7 +153,7 @@ in
       }
       {
         assertion = cfg.listenOnly || lib.any (p: p.addresses != [ ]) cfg.peers;
-        message = "plugkill-relay: no peer in services.plugkill-relay.peers has an address. Add one, or set services.plugkill-relay.listenOnly = true for a node that sends no KILLs.";
+        message = "plugkill-relay: no peer in services.plugkill-relay.peers has an address. Add one, or set services.plugkill-relay.listenOnly = true to allow that.";
       }
     ];
 
