@@ -1077,10 +1077,12 @@ struct WakeState {
 
 impl PollWake {
     /// A logind `PrepareForSleep`: `true` before sleep, `false` after resume.
+    /// A resume leaves the flag set when no check took it before the machine
+    /// slept, so the first check after the resume still sees the suspend.
     fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
         let mut st = self.lock();
         st.woken = true;
-        st.going_to_sleep = going_to_sleep;
+        st.going_to_sleep |= going_to_sleep;
         self.woken.notify_all();
     }
 
@@ -1905,12 +1907,17 @@ fn check_lid_violation_with(
 
     if !closed {
         let mut st = daemon_state.lock().unwrap();
-        if st.lid_close_at.is_some() {
+        // The machine slept before any check saw the suspend, so the grace
+        // could only run out during the sleep. A lid that reads open after
+        // the resume does not cancel it.
+        let fire =
+            cfg.lid.policy != LidPolicy::Monitor && ends_for_sleep(going_to_sleep, &st.lid_grace);
+        if st.lid_close_at.is_some() && !fire {
             info!("lid reopened during grace period");
-            st.lid_close_at = None;
         }
+        st.lid_close_at = None;
         st.lid_grace = None;
-        return None;
+        return fire.then(|| "LID VIOLATION: laptop lid closed".to_string());
     }
 
     // Already closed when the baseline was taken, so nothing closed.
@@ -3788,7 +3795,113 @@ mod tests {
 
         wake.on_prepare_for_sleep(true);
         wake.on_prepare_for_sleep(false);
-        assert!(!wake.take_going_to_sleep(), "the resume came first");
+        assert!(
+            wake.take_going_to_sleep(),
+            "no check took the flag before the resume"
+        );
+        assert!(!wake.take_going_to_sleep());
+    }
+
+    /// The lid closes and its grace starts. The machine sleeps and resumes
+    /// before any check runs, and the lid reads open at the next check. The
+    /// suspend still ends the grace. Without the suspend, the lid that reads
+    /// open drops the grace as before.
+    #[test]
+    fn test_a_lid_grace_ends_on_a_suspend_that_no_check_saw() {
+        for suspended in [true, false] {
+            let (config, baselines, state) =
+                grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+            let wake = PollWake::default();
+            let t0 = BootInstant::now();
+
+            let fired = check_lid_violation_with(
+                || LidState::Closed,
+                &config,
+                &baselines,
+                &state,
+                || t0,
+                wake.take_going_to_sleep(),
+            );
+            assert_eq!(fired, None, "the grace period holds the kill back");
+            assert!(state.lock().unwrap().lid_grace.is_some());
+
+            if suspended {
+                wake.on_prepare_for_sleep(true);
+                wake.on_prepare_for_sleep(false);
+            }
+            let fired = check_lid_violation_with(
+                || LidState::Open,
+                &config,
+                &baselines,
+                &state,
+                move || after(t0, 1),
+                wake.take_going_to_sleep(),
+            );
+            if suspended {
+                assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+            } else {
+                assert_eq!(fired, None, "a lid that reopens drops the grace");
+            }
+            let st = state.lock().unwrap();
+            assert!(st.lid_grace.is_none());
+            assert!(st.lid_close_at.is_none());
+        }
+    }
+
+    /// A reload switched the lid to monitor while its grace ran. The lid
+    /// that reads open after the suspend fires nothing.
+    #[test]
+    fn test_a_lid_grace_under_monitor_does_not_fire_after_a_suspend() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        running_grace(&state, "lid closed");
+        state.lock().unwrap().lid_close_at = Some(BootInstant::now());
+        config.write().unwrap().lid.policy = LidPolicy::Monitor;
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        let fired = check_lid_violation_with(
+            || LidState::Open,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            wake.take_going_to_sleep(),
+        );
+        assert_eq!(fired, None);
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_power_grace_ends_on_a_suspend_that_no_check_saw() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_power_violation_with(
+                || PowerState::Battery,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, wake.take_going_to_sleep()), None);
+        assert!(state.lock().unwrap().power_grace.is_some());
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        assert!(
+            check(after(t0, 1), wake.take_going_to_sleep())
+                .is_some_and(|d| d.starts_with("POWER VIOLATION"))
+        );
+        assert!(state.lock().unwrap().power_grace.is_none());
     }
 
     /// A resume cuts the poll loop's wait short, so the first check after
