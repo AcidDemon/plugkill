@@ -31,8 +31,14 @@ static KILL_STARTED: AtomicBool = AtomicBool::new(false);
 /// off.
 ///
 /// `config_path` is the `--config` path this config was loaded from; `melt_self`
-/// removes that directory rather than a hardcoded one.
-pub fn execute_kill_sequence(config: &Config, config_path: &Path, reason: &str) {
+/// removes that directory rather than a hardcoded one. `power` is
+/// [`SystemPowerOff`] everywhere but in tests.
+pub(crate) fn execute_kill_sequence(
+    config: &Config,
+    config_path: &Path,
+    reason: &str,
+    power: &dyn PowerOff,
+) {
     let dry_run = config.general.dry_run;
 
     if !dry_run {
@@ -92,7 +98,7 @@ pub fn execute_kill_sequence(config: &Config, config_path: &Path, reason: &str) 
     }
 
     info!("shutting down system");
-    power_off(&SystemPowerOff)
+    power_off(power)
 }
 
 /// Write kill event to log file.
@@ -491,9 +497,7 @@ impl PowerOff for SystemPowerOff {
             PowerOffMethod::RebootPowerOff => reboot_syscall(RebootTarget::PowerOff),
             PowerOffMethod::Command => poweroff_command(),
             #[cfg(target_os = "linux")]
-            PowerOffMethod::Sysrq => {
-                fs::write("/proc/sysrq-trigger", b"o").map_err(|e| e.to_string())
-            }
+            PowerOffMethod::Sysrq => sysrq_power_off(Path::new("/proc/sysrq-trigger")),
             PowerOffMethod::RebootAutoboot => reboot_syscall(RebootTarget::Autoboot),
         }
     }
@@ -549,6 +553,17 @@ fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
 fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
     let (RebootTarget::PowerOff | RebootTarget::Autoboot) = target;
     Err("no reboot syscall on this platform".to_string())
+}
+
+/// Write `o` to the sysrq trigger. Opens without `O_CREAT`, so with /proc not
+/// mounted this fails rather than leaving a regular file at `trigger`.
+#[cfg(target_os = "linux")]
+fn sysrq_power_off(trigger: &Path) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .open(trigger)
+        .and_then(|mut f| f.write_all(b"o"))
+        .map_err(|e| e.to_string())
 }
 
 /// Run the platform power-off command, killing it if it outlives
@@ -615,6 +630,24 @@ impl SignalsBlocked {
                 error!("cannot block signals before starting helper threads: {e}");
                 Self(None)
             }
+        }
+    }
+
+    /// Sleep with the mask this guard replaced, then block every signal
+    /// again. A thread holding the guard takes signals only while it sleeps
+    /// here, and any thread it starts, a library's included, gets the full
+    /// mask.
+    pub(crate) fn sleep_unblocked(&self, duration: Duration) {
+        let Some(old) = self.0 else {
+            std::thread::sleep(duration);
+            return;
+        };
+        if let Err(e) = old.thread_set_mask() {
+            error!("cannot restore the signal mask: {e}");
+        }
+        std::thread::sleep(duration);
+        if let Err(e) = block_all_signals() {
+            error!("cannot block signals again after sleeping: {e}");
         }
     }
 }
@@ -887,18 +920,87 @@ mod tests {
         }
     }
 
+    /// Directory a child works in, set by [`run_child`] when given one.
+    const CHILD_DIR: &str = "PLUGKILL_KILL_TEST_DIR";
+
     /// Run `test` alone in a fresh copy of this test binary with
     /// [`CHILD_TEST`] set, so a panic hook is only installed there.
-    fn run_child(test: &str) -> std::process::Output {
-        Command::new(std::env::current_exe().unwrap())
-            .args([test, "--exact", "--nocapture", "--test-threads=1"])
-            .env(CHILD_TEST, test)
-            .output()
-            .unwrap()
+    fn run_child(test: &str, dir: Option<&Path>) -> std::process::Output {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test);
+        if let Some(dir) = dir {
+            cmd.env(CHILD_DIR, dir);
+        }
+        cmd.output().unwrap()
     }
 
     fn is_child(test: &str) -> bool {
         std::env::var(CHILD_TEST).is_ok_and(|t| t == test)
+    }
+
+    /// Reports what the kill sequence had done by the time it reached
+    /// power-off, then "powers off" by exiting with [`POWERED_OFF`].
+    struct CheckingPowerOff;
+
+    impl PowerOff for CheckingPowerOff {
+        fn attempt(&self, _: PowerOffMethod) -> Result<(), String> {
+            use nix::sys::signal::Signal;
+            let mask = SigSet::thread_get_mask().unwrap();
+            println!(
+                "kill started: {}, SIGHUP blocked: {}, SIGTERM blocked: {}",
+                KILL_STARTED.load(Ordering::SeqCst),
+                mask.contains(Signal::SIGHUP),
+                mask.contains(Signal::SIGTERM),
+            );
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    #[test]
+    fn test_the_kill_sequence_sets_the_flag_and_blocks_signals() {
+        const NAME: &str = "kill::tests::test_the_kill_sequence_sets_the_flag_and_blocks_signals";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.do_sync = false;
+            // Nothing to destroy: the defaults name no files, folders or
+            // commands, and leave melt_self off.
+            assert!(config.destruction.files_to_remove.is_empty());
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &CheckingPowerOff,
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("kill started: true, SIGHUP blocked: true, SIGTERM blocked: true"),
+            "{stdout}"
+        );
+        let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
+        assert!(log.contains("KILL: test violation"), "{log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sysrq_power_off_does_not_create_the_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = dir.path().join("sysrq-trigger");
+        assert!(sysrq_power_off(&trigger).is_err());
+        assert!(!trigger.exists(), "sysrq power-off created {trigger:?}");
     }
 
     fn fake_destruction_step() {
@@ -915,7 +1017,7 @@ mod tests {
             unreachable!();
         }
 
-        let out = run_child(NAME);
+        let out = run_child(NAME, None);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
         assert!(
@@ -934,7 +1036,7 @@ mod tests {
             unreachable!();
         }
 
-        let out = run_child(NAME);
+        let out = run_child(NAME, None);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.signal(), Some(libc::SIGABRT), "child: {out:?}");
         assert!(!stdout.contains("fake power-off"), "{stdout}");
@@ -1006,6 +1108,41 @@ mod tests {
         ] {
             assert!(helper_mask.contains(sig), "{sig} not blocked in helper");
         }
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+    }
+
+    /// Whether the thread `tid` of this process blocks `sig`, from its
+    /// `SigBlk` line in /proc.
+    #[cfg(target_os = "linux")]
+    fn thread_blocks(tid: nix::unistd::Pid, sig: libc::c_int) -> bool {
+        let status = fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+        let mask = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigBlk:"))
+            .unwrap()
+            .trim();
+        u64::from_str_radix(mask, 16).unwrap() & (1 << (sig - 1)) != 0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sleep_unblocked_opens_the_mask_only_while_sleeping() {
+        use nix::sys::signal::Signal;
+        let before = SigSet::thread_get_mask().unwrap();
+        assert!(!before.contains(Signal::SIGTERM) && !before.contains(Signal::SIGHUP));
+        let tid = nix::unistd::gettid();
+
+        let signals = SignalsBlocked::new();
+        let observer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            [libc::SIGHUP, libc::SIGTERM].map(|sig| thread_blocks(tid, sig))
+        });
+        signals.sleep_unblocked(Duration::from_millis(500));
+        assert_eq!(observer.join().unwrap(), [false, false], "blocked in sleep");
+
+        let after = SigSet::thread_get_mask().unwrap();
+        assert!(after.contains(Signal::SIGHUP) && after.contains(Signal::SIGTERM));
+        drop(signals);
         assert_eq!(SigSet::thread_get_mask().unwrap(), before);
     }
 }

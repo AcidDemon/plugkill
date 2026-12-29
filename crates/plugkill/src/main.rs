@@ -22,7 +22,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const BANNER: &str = concat!(
@@ -463,10 +462,13 @@ fn main() {
         }
     };
 
-    // Every thread started from here to the patrol loop (the socket listener,
-    // the FreeBSD devd listeners) keeps every signal blocked. A signal sent
-    // during startup stays pending until the mask is restored below.
-    let startup_signals = kill::SignalsBlocked::new();
+    // From here until the patrol loop ends, this thread blocks every signal
+    // except while it sleeps between polls. Every thread it starts gets the
+    // full mask, ours (the socket listener, the FreeBSD devd listeners) and a
+    // library's (zbus starts some on the first D-Bus call). A signal sent to
+    // the process therefore waits for the next sleep, and cannot reach a
+    // thread the kill sequence does not control.
+    let signals = kill::SignalsBlocked::new();
 
     let initial_mode = if cli.learn_mode {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
@@ -675,8 +677,6 @@ fn main() {
         initial_mode,
     );
 
-    drop(startup_signals);
-
     // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
         // One lock acquisition for everything this iteration reads off the
@@ -780,8 +780,6 @@ fn main() {
                         // accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
                         let mut bl = baselines.write().unwrap();
-                        // A newly enabled bus can start a listener thread.
-                        let _blocked = kill::SignalsBlocked::new();
                         capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
                     }
                     Err(e) => {
@@ -799,7 +797,7 @@ fn main() {
         // below with none of them held.
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
-                thread::sleep(sleep_duration);
+                signals.sleep_unblocked(sleep_duration);
                 continue;
             }
             PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
@@ -834,7 +832,12 @@ fn main() {
             let description = violation.description.clone();
             daemon_state.lock().unwrap().record_violation(violation);
             if handle_violation(&daemon_state, &description, &config_arc.read().unwrap()) {
-                kill::execute_kill_sequence(&config_arc.read().unwrap(), &cli.config, &description);
+                kill::execute_kill_sequence(
+                    &config_arc.read().unwrap(),
+                    &cli.config,
+                    &description,
+                    &kill::SystemPowerOff,
+                );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
                 }
@@ -851,9 +854,11 @@ fn main() {
         }
 
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
-        thread::sleep(sleep_duration);
+        signals.sleep_unblocked(sleep_duration);
     }
 
+    // A second SIGINT or SIGTERM during the shutdown takes the default action.
+    drop(signals);
     stop_patrol(&cli.socket, &daemon_state);
 }
 
@@ -1982,6 +1987,7 @@ fn build_sdcard_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) ->
 mod tests {
     use super::*;
     use plugkill_core::allowances::{Allowance, Grant};
+    use std::thread;
 
     /// Only the display bus is on. Display is the one bus a unit test can
     /// drive: `display_snapshot` reports whatever sysfs offers and cannot
@@ -3068,21 +3074,20 @@ mod tests {
             let socket_path = dir.join("plugkill.sock");
             let stopping = register_stop_signals().unwrap();
             let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-            {
-                let _blocked = kill::SignalsBlocked::new();
-                socket::start_socket_listener(
-                    socket_path.clone(),
-                    None,
-                    Arc::clone(&state),
-                    Arc::new(RwLock::new(config::Config::default())),
-                    Arc::new(RwLock::new(empty_baselines())),
-                    Arc::new(plugkill_core::authz::PolkitAuthority),
-                )
-                .unwrap();
-            }
+            let signals = kill::SignalsBlocked::new();
+            socket::start_socket_listener(
+                socket_path.clone(),
+                None,
+                Arc::clone(&state),
+                Arc::new(RwLock::new(config::Config::default())),
+                Arc::new(RwLock::new(empty_baselines())),
+                Arc::new(plugkill_core::authz::PolkitAuthority),
+            )
+            .unwrap();
             while !stopping.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(10));
+                signals.sleep_unblocked(Duration::from_millis(10));
             }
+            drop(signals);
             stop_patrol(&socket_path, &state);
             return;
         }
@@ -3105,10 +3110,12 @@ mod tests {
         const NAME: &str = "tests::test_a_second_sigterm_takes_the_default_action";
         if let Some(dir) = child_dir(NAME) {
             let stopping = register_stop_signals().unwrap();
+            let signals = kill::SignalsBlocked::new();
             std::fs::write(dir.join("ready"), "").unwrap();
             while !stopping.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(10));
+                signals.sleep_unblocked(Duration::from_millis(10));
             }
+            drop(signals);
             std::fs::write(dir.join("stopping"), "").unwrap();
             // A shutdown that hangs.
             loop {
@@ -3126,5 +3133,61 @@ mod tests {
         let status = child.wait();
 
         assert_eq!(status.signal(), Some(libc::SIGTERM), "child: {status}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_ids() -> HashSet<String> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_threads_a_dbus_call_from_the_patrol_loop_starts_block_signals() {
+        const NAME: &str =
+            "tests::test_threads_a_dbus_call_from_the_patrol_loop_starts_block_signals";
+        if child_dir(NAME).is_some() {
+            // The patrol loop's mask: blocked from startup, open only while
+            // sleeping between polls.
+            let signals = kill::SignalsBlocked::new();
+            signals.sleep_unblocked(Duration::from_millis(1));
+            let before = thread_ids();
+            // What a power unplug with require_locked calls from the loop.
+            // zbus starts its threads whether or not there is a system bus.
+            let _ = power::is_session_locked();
+            let started: Vec<_> = thread_ids().difference(&before).cloned().collect();
+            assert!(!started.is_empty(), "the D-Bus call started no thread");
+            for tid in started {
+                // A blocking-pool thread may have exited already.
+                let Ok(status) = std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+                else {
+                    continue;
+                };
+                let field = |name: &str| {
+                    status
+                        .lines()
+                        .find_map(|l| l.strip_prefix(name))
+                        .unwrap()
+                        .trim()
+                        .to_string()
+                };
+                let blocked = u64::from_str_radix(&field("SigBlk:"), 16).unwrap();
+                for sig in [libc::SIGHUP, libc::SIGTERM] {
+                    assert!(
+                        blocked & (1 << (sig - 1)) != 0,
+                        "thread {tid} ({}) takes signal {sig}: SigBlk {blocked:016x}",
+                        field("Name:")
+                    );
+                }
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
     }
 }
