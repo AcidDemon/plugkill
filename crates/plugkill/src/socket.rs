@@ -1,4 +1,4 @@
-use crate::daemon_state::{DaemonState, PairingWindow};
+use crate::daemon_state::{DaemonState, Mutex, PairingWindow, RwLock};
 use log::{debug, error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
@@ -14,12 +14,33 @@ use plugkill_core::state::{Baselines, DaemonMode};
 use plugkill_core::thunderbolt::{self, ThunderboltDeviceInfo};
 use plugkill_core::usb::{self, UsbDeviceInfo};
 use plugkill_core::{display, pci};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// Connections served at once. Each holds a thread and two descriptors, and a
+/// kill that finds the descriptors used up cannot open what it should shred.
+const MAX_CONNECTIONS: usize = 32;
+
+/// Every request is one short JSON object.
+const MAX_REQUEST_LINE: usize = 4096;
+
+/// How long a connection may sit without sending anything.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After this no further request is read. One already being handled, such as
+/// a polkit prompt waiting on a person, still gets its answer.
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keeps an accept error that repeats, such as running out of descriptors,
+/// from spinning the listener thread.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// Spawn a background thread that accepts connections on the Unix domain socket
 /// and dispatches commands.
@@ -52,19 +73,35 @@ pub fn start_socket_listener(
 
     info!("control socket listening on {}", socket_path.display());
 
+    let open = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new()
         .name("socket-listener".into())
         .spawn(move || {
+            // Set while connections are turned away, so a flood logs once
+            // rather than once per connection.
+            let mut refusing = false;
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
+                        let Some(slot) = Slot::take(&open) else {
+                            if !refusing {
+                                warn!(
+                                    "control socket has {MAX_CONNECTIONS} connections open, refusing more"
+                                );
+                                refusing = true;
+                            }
+                            refuse(&stream);
+                            continue;
+                        };
+                        refusing = false;
                         let state = Arc::clone(&state);
                         let config = Arc::clone(&config);
                         let baselines = Arc::clone(&baselines);
                         let authority = Arc::clone(&authority);
-                        std::thread::Builder::new()
+                        let spawned = std::thread::Builder::new()
                             .name("socket-handler".into())
                             .spawn(move || {
+                                let _slot = slot;
                                 if let Err(e) = handle_connection(
                                     stream,
                                     &state,
@@ -74,17 +111,115 @@ pub fn start_socket_listener(
                                 ) {
                                     warn!("socket connection error: {e}");
                                 }
-                            })
-                            .ok();
+                            });
+                        if let Err(e) = spawned {
+                            error!("cannot start a socket handler thread, connection dropped: {e}");
+                        }
                     }
                     Err(e) => {
                         error!("socket accept error: {e}");
+                        std::thread::sleep(ACCEPT_ERROR_PAUSE);
                     }
                 }
             }
         })?;
 
     Ok(())
+}
+
+/// One of the `MAX_CONNECTIONS` places. The handler thread owns it, so it is
+/// given back when the handler ends, whether it returns or panics.
+struct Slot(Arc<AtomicUsize>);
+
+impl Slot {
+    fn take(open: &Arc<AtomicUsize>) -> Option<Self> {
+        open.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONNECTIONS).then_some(n + 1)
+        })
+        .ok()?;
+        Some(Self(Arc::clone(open)))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Turn a connection away with one error line. Non-blocking, so a client
+/// that does not read cannot stall the accept loop; it only loses the line.
+fn refuse(stream: &UnixStream) {
+    let _ = stream.set_nonblocking(true);
+    let _ = write_response(
+        stream,
+        &Response::err(format!(
+            "too many connections, at most {MAX_CONNECTIONS} at a time"
+        )),
+    );
+}
+
+fn write_response(mut stream: &UnixStream, response: &Response) -> io::Result<()> {
+    let mut resp_json = serde_json::to_string(response)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
+    resp_json.push('\n');
+    stream.write_all(resp_json.as_bytes())?;
+    stream.flush()
+}
+
+/// The connection's stream, each read waiting at most `IDLE_TIMEOUT` and none
+/// starting after `until`. A client that trickles a byte at a time cannot
+/// keep its connection past the lifetime either.
+struct Deadline<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection lifetime is over",
+            ));
+        }
+        self.stream.set_read_timeout(Some(left.min(IDLE_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
+/// What reading one request line found.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    /// A line is in the buffer, without its newline.
+    Request,
+    /// The client closed the connection.
+    Closed,
+    /// More than `MAX_REQUEST_LINE` bytes and no newline.
+    TooLong,
+}
+
+/// Read one request line into `buf`. Takes at most `MAX_REQUEST_LINE + 1`
+/// bytes, so a client that never sends a newline cannot make the daemon hold
+/// more than that.
+fn read_request_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Line> {
+    buf.clear();
+    let read = reader
+        .by_ref()
+        .take(MAX_REQUEST_LINE as u64 + 1)
+        .read_until(b'\n', buf)?;
+    if read == 0 {
+        Ok(Line::Closed)
+    } else if buf.last() == Some(&b'\n') {
+        buf.pop();
+        Ok(Line::Request)
+    } else if buf.len() > MAX_REQUEST_LINE {
+        Ok(Line::TooLong)
+    } else {
+        // The client closed right after a last line with no newline.
+        Ok(Line::Request)
+    }
 }
 
 fn set_socket_permissions(path: &Path) -> std::io::Result<()> {
@@ -231,8 +366,8 @@ fn handle_connection(
     baselines: &Arc<RwLock<Baselines>>,
     authority: &dyn Authority,
 ) -> std::io::Result<()> {
-    // Set a read timeout so we don't hang forever on misbehaving clients
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let closes_at = Instant::now() + CONNECTION_LIFETIME;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
     // Read once here: handle_request no longer has the stream to ask. The
     // pidfd is owned for the life of the connection so the borrow the creds
@@ -240,35 +375,44 @@ fn handle_connection(
     let peer_process = peer_pidfd(&stream);
     let creds = peer_creds(&stream, peer_process.as_ref().map(AsFd::as_fd));
 
-    let reader = BufReader::new(&stream);
-    let mut writer = &stream;
+    let mut reader = BufReader::new(Deadline {
+        stream: &stream,
+        until: closes_at,
+    });
+    let mut buf = Vec::with_capacity(MAX_REQUEST_LINE + 1);
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(e) => {
-                // Timeout or connection closed
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    break;
-                }
-                return Err(e);
+    loop {
+        match read_request_line(&mut reader, &mut buf) {
+            Ok(Line::Request) => {}
+            Ok(Line::Closed) => break,
+            Ok(Line::TooLong) => {
+                let refusal = format!("request longer than {MAX_REQUEST_LINE} bytes");
+                let _ = write_response(&stream, &Response::err(refusal.as_str()));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
             }
-        };
+            // Silent for IDLE_TIMEOUT, or at the end of its lifetime.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
 
+        let line =
+            std::str::from_utf8(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if line.trim().is_empty() {
             continue;
         }
 
-        let response = match serde_json::from_str::<Request>(&line) {
+        let response = match serde_json::from_str::<Request>(line) {
             Ok(req) => handle_request(req, state, config, baselines, creds, authority),
             Err(e) => Response::err(format!("invalid request: {e}")),
         };
-
-        let mut resp_json = serde_json::to_string(&response)
-            .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
-        resp_json.push('\n');
-        writer.write_all(resp_json.as_bytes())?;
-        writer.flush()?;
+        write_response(&stream, &response)?;
     }
 
     Ok(())
@@ -919,6 +1063,30 @@ fn handle_reload(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Resp
 /// The pairing window cap, the same hour disarm has (B1).
 const MAX_PAIR_SECS: u64 = 3600;
 
+/// The longest expiry `--for` may set (W9).
+const MAX_FOR_SECS: u64 = 30 * 24 * 3600;
+
+/// `window_secs`, or the refusal. The CLI checks `--pair` with this too, so
+/// it refuses the same values before it sends them.
+pub(crate) fn check_window_secs(secs: u64) -> Result<u64, String> {
+    if secs > MAX_PAIR_SECS {
+        return Err(format!("window_secs must be <= {MAX_PAIR_SECS} (1 hour)"));
+    }
+    Ok(secs)
+}
+
+/// `for_secs`, or the refusal. Shared with the CLI the same way. Zero would
+/// grant something already expired.
+pub(crate) fn check_for_secs(secs: u64) -> Result<u64, String> {
+    if secs == 0 {
+        return Err("for_secs must be > 0".to_string());
+    }
+    if secs > MAX_FOR_SECS {
+        return Err(format!("for_secs must be <= {MAX_FOR_SECS} (30 days)"));
+    }
+    Ok(secs)
+}
+
 /// Whether this platform reports which monitor is attached. FreeBSD reports a
 /// display event counter with no connector data, so a display allowance could
 /// never match there (A2b).
@@ -935,13 +1103,12 @@ pub(crate) fn display_limit(id: &DeviceRef, has_identity: bool) -> Option<String
     })
 }
 
-/// `--for`, as an expiry. `Some(0)` would grant something already expired.
+/// `--for`, as an expiry.
 fn ttl(for_secs: Option<u64>) -> Result<Option<Duration>, Response> {
-    match for_secs {
-        Some(0) => Err(Response::err("for_secs must be > 0")),
-        Some(secs) => Ok(Some(Duration::from_secs(secs))),
-        None => Ok(None),
-    }
+    for_secs
+        .map(|secs| check_for_secs(secs).map(Duration::from_secs))
+        .transpose()
+        .map_err(Response::err)
 }
 
 /// `" (Kingston DataTraveler)"`, or nothing when no name is known.
@@ -977,8 +1144,8 @@ fn handle_pair(
     for_secs: Option<u64>,
     peer_uid: Option<u32>,
 ) -> Response {
-    if window_secs > MAX_PAIR_SECS {
-        return Response::err(format!("window_secs must be <= {MAX_PAIR_SECS} (1 hour)"));
+    if let Err(refusal) = check_window_secs(window_secs) {
+        return Response::err(refusal);
     }
     let ttl = match ttl(for_secs) {
         Ok(ttl) => ttl,
@@ -1041,8 +1208,10 @@ fn handle_allow_last(
     }
 
     let selector = id.selector();
-    let allowance =
-        Allowance::new(id, Grant::Promoted, Instant::now(), ttl).with_name(last.name.clone());
+    let allowance = match Allowance::new(id, Grant::Promoted, Instant::now(), ttl) {
+        Ok(allowance) => allowance.with_name(last.name.clone()),
+        Err(e) => return Response::err(e),
+    };
     st.allowances.add(allowance);
     info!(
         "allowed {selector}{} promoted from the last violation, asked for by {}",
@@ -1730,6 +1899,181 @@ mod tests {
             st.rebaseline_pending,
             "arm must schedule a baseline re-capture"
         );
+    }
+
+    /// W9: connections are capped, so clients holding them open cannot use
+    /// up the descriptors a kill needs. The one over the cap is told why and
+    /// closed at once, and a place that frees up is taken again.
+    #[test]
+    fn test_the_connection_over_the_cap_is_refused_until_one_closes() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let mut held: Vec<UnixStream> = (0..MAX_CONNECTIONS)
+            .map(|_| UnixStream::connect(&socket_path).unwrap())
+            .collect();
+
+        // Accepted in order, so every connection above holds a place by the
+        // time this one is accepted.
+        let over = UnixStream::connect(&socket_path).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&over);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("too many connections"),
+            "{refused}"
+        );
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "closed at once");
+
+        drop(held.pop());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resp = plugkill_core::ipc::send_request(
+                &socket_path,
+                &serde_json::json!({"command": "violations"}),
+            );
+            if matches!(&resp, Ok(r) if r["ok"] == true) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the freed place was never taken: {resp:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// W9: bytes with no newline grew the daemon's heap until it was killed.
+    /// A line over the cap closes the connection, with the reason first.
+    #[test]
+    fn test_a_line_over_the_cap_closes_the_connection() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let mut client = UnixStream::connect(&socket_path).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let error = client
+            .write_all(&vec![b'x'; 1 << 20])
+            .expect_err("the daemon stops reading, so a MiB cannot go through");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "closed by the daemon, not stalled: {error}"
+        );
+
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        assert!(line.contains("longer than 4096 bytes"), "{line}");
+    }
+
+    /// The other half of the line cap: the daemon never holds more than it.
+    /// The whole MiB is ready to read here, the worst case for the buffer.
+    #[test]
+    fn test_an_endless_line_is_read_no_further_than_the_cap() {
+        let mut source = io::Cursor::new(vec![b'x'; 1 << 20]);
+        let mut reader = BufReader::new(&mut source);
+        let buffered = reader.capacity();
+        let mut buf = Vec::with_capacity(MAX_REQUEST_LINE + 1);
+        let allocated = buf.capacity();
+
+        let read = read_request_line(&mut reader, &mut buf).unwrap();
+
+        assert_eq!(read, Line::TooLong);
+        assert_eq!(buf.len(), MAX_REQUEST_LINE + 1);
+        assert_eq!(buf.capacity(), allocated, "the line buffer never grew");
+        drop(reader);
+        assert!(
+            source.position() as usize <= MAX_REQUEST_LINE + 1 + buffered,
+            "read {} bytes off the client",
+            source.position()
+        );
+    }
+
+    /// A client that sends a byte now and then never trips the idle timeout,
+    /// so the lifetime ends it, in the middle of a line if need be.
+    #[test]
+    fn test_a_trickling_client_is_cut_off_at_the_end_of_its_lifetime() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let trickle = std::thread::spawn(move || {
+            while (&client).write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let mut reader = BufReader::new(Deadline {
+            stream: &server,
+            until: started + Duration::from_millis(300),
+        });
+        let mut buf = Vec::new();
+
+        let error = read_request_line(&mut reader, &mut buf).expect_err("the lifetime ends it");
+
+        // TimedOut when the deadline had passed before a read, WouldBlock when
+        // it passed during one: that read's timeout is what was left of it.
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "{error}"
+        );
+        assert!(!buf.is_empty(), "bytes kept coming the whole time");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cut off at the deadline, not later: {:?}",
+            started.elapsed()
+        );
+        drop(reader);
+        drop(server);
+        trickle.join().unwrap();
+    }
+
+    /// Each line gets its answer, the last one too when the client closes
+    /// right after it with no newline, and every answer is written with a
+    /// timeout so a client that stops reading cannot hold the thread.
+    #[test]
+    fn test_a_connection_answers_every_line_and_writes_with_a_timeout() {
+        let (st, cfg, bl) = parts(false);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let probe = server.try_clone().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connection(server, &st, &cfg, &bl, &FakeAuthority::refusing())
+        });
+
+        (&client)
+            .write_all(b"{\"command\":\"violations\"}\n{\"command\":\"violations\"}")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let answers: Vec<String> = BufReader::new(&client)
+            .lines()
+            .take(2)
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(
+            answers.iter().all(|a| a.contains("\"ok\":true")),
+            "{answers:?}"
+        );
+        assert_eq!(probe.write_timeout().unwrap(), Some(WRITE_TIMEOUT));
+        handler
+            .join()
+            .unwrap()
+            .expect("the client closing ends the connection cleanly");
     }
 
     fn state() -> Arc<Mutex<DaemonState>> {
@@ -2509,6 +2853,60 @@ mod tests {
 
         let zero = run(Request::AllowLast { for_secs: Some(0) }, &st, &cfg, &bl);
         assert!(!zero.ok, "an allowance that expires at once is refused");
+    }
+
+    /// W9: both requests used to panic a thread on an expiry past the end of
+    /// the clock, allow_last with the state lock held. Both are refused now,
+    /// the lock is not poisoned, and the same commands within the cap work.
+    #[test]
+    fn test_an_expiry_past_the_cap_is_refused_and_the_state_stays_usable() {
+        let (_dir, socket_path, state) = start_test_listener();
+        // Something to promote, so allow_last gets as far as the expiry.
+        seen(&state, usb_ref(), "Kingston DataTraveler");
+
+        for request in [
+            serde_json::json!({"command": "allow_last", "for_secs": u64::MAX}),
+            serde_json::json!({"command": "pair", "window_secs": 60, "for_secs": u64::MAX}),
+        ] {
+            let resp = plugkill_core::ipc::send_request(&socket_path, &request)
+                .unwrap_or_else(|e| panic!("{request}: no answer: {e}"));
+            assert_eq!(resp["ok"], false, "{request}: {resp}");
+            assert!(
+                resp["error"].as_str().unwrap().contains("30 days"),
+                "{request}: the refusal names the cap: {resp}"
+            );
+        }
+
+        assert!(!state.is_poisoned(), "no handler panicked holding the lock");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.allowances.is_empty(), "nothing was allowed");
+            assert!(st.pairing.is_none(), "no window was opened");
+        }
+        send(
+            &socket_path,
+            serde_json::json!({"command": "allow_last", "for_secs": MAX_FOR_SECS}),
+        );
+        send(
+            &socket_path,
+            serde_json::json!({"command": "pair", "window_secs": 60, "for_secs": MAX_FOR_SECS}),
+        );
+    }
+
+    /// The caps the daemon enforces and the CLI checks before it sends.
+    #[test]
+    fn test_for_secs_and_window_secs_have_a_cap() {
+        assert_eq!(check_for_secs(MAX_FOR_SECS), Ok(30 * 24 * 3600));
+        for over in [MAX_FOR_SECS + 1, u64::MAX] {
+            let refusal = check_for_secs(over).unwrap_err();
+            assert!(refusal.contains("<= 2592000 (30 days)"), "{refusal}");
+        }
+        assert!(check_for_secs(0).unwrap_err().contains("> 0"));
+
+        assert_eq!(check_window_secs(MAX_PAIR_SECS), Ok(3600));
+        assert_eq!(check_window_secs(0), Ok(0), "zero closes a window");
+        let refusal = check_window_secs(MAX_PAIR_SECS + 1).unwrap_err();
+        assert!(refusal.contains("<= 3600 (1 hour)"), "{refusal}");
     }
 
     /// G6: nothing recorded, and a recorded event with no device behind it.

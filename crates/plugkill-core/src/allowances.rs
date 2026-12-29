@@ -193,15 +193,28 @@ pub struct Allowance {
 }
 
 impl Allowance {
-    pub fn new(id: DeviceRef, granted_by: Grant, now: Instant, ttl: Option<Duration>) -> Self {
-        Self {
+    /// Refuses a `ttl` whose deadline the clock cannot hold, where `now + ttl`
+    /// would panic.
+    pub fn new(
+        id: DeviceRef,
+        granted_by: Grant,
+        now: Instant,
+        ttl: Option<Duration>,
+    ) -> Result<Self, String> {
+        let expires_at = ttl
+            .map(|d| {
+                now.checked_add(d)
+                    .ok_or_else(|| format!("an expiry of {}s is out of range", d.as_secs()))
+            })
+            .transpose()?;
+        Ok(Self {
             id,
-            expires_at: ttl.map(|d| now + d),
+            expires_at,
             granted_by,
             granted_at: now,
             name: None,
             warned: false,
-        }
+        })
     }
 
     pub fn with_name(mut self, name: Option<String>) -> Self {
@@ -389,13 +402,16 @@ mod tests {
     fn test_sweep_drops_expired_and_reports_them() {
         let t0 = Instant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
-            r("usb:1d6b:0002"),
-            Grant::Paired,
-            t0,
-            Some(Duration::from_secs(60)),
-        ));
-        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table.add(
+            Allowance::new(
+                r("usb:1d6b:0002"),
+                Grant::Paired,
+                t0,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap(),
+        );
+        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None).unwrap());
 
         let later = t0 + Duration::from_secs(61);
         assert!(active(&table, t0 + Duration::from_secs(59)).contains(&r("usb:1d6b:0002")));
@@ -414,18 +430,35 @@ mod tests {
         );
     }
 
+    /// W9: the daemon builds allowances with its state lock held, so an
+    /// expiry the clock cannot hold must be an error and not a panic.
+    #[test]
+    fn test_an_expiry_the_clock_cannot_hold_is_an_error() {
+        let error = Allowance::new(
+            r("usb:1d6b:0002"),
+            Grant::Promoted,
+            Instant::now(),
+            Some(Duration::from_secs(u64::MAX)),
+        )
+        .expect_err("an expiry past the end of the clock is refused");
+        assert!(error.contains("out of range"), "{error}");
+    }
+
     /// C2: the deadline is warned about once, not on every poll.
     #[test]
     fn test_an_approaching_expiry_warns_once() {
         let t0 = Instant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
-            r("usb:1d6b:0002"),
-            Grant::Paired,
-            t0,
-            Some(Duration::from_secs(90)),
-        ));
-        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table.add(
+            Allowance::new(
+                r("usb:1d6b:0002"),
+                Grant::Paired,
+                t0,
+                Some(Duration::from_secs(90)),
+            )
+            .unwrap(),
+        );
+        table.add(Allowance::new(r("sdcard:abc"), Grant::Promoted, t0, None).unwrap());
 
         let ahead = Duration::from_secs(60);
         assert!(
@@ -449,13 +482,8 @@ mod tests {
     fn test_add_replaces_and_remove_takes_one() {
         let t0 = Instant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, None));
-        let old = table.add(Allowance::new(
-            r("usb:1d6b:0002"),
-            Grant::Promoted,
-            t0,
-            None,
-        ));
+        table.add(Allowance::new(r("usb:1d6b:0002"), Grant::Paired, t0, None).unwrap());
+        let old = table.add(Allowance::new(r("usb:1d6b:0002"), Grant::Promoted, t0, None).unwrap());
         assert_eq!(old.map(|a| a.granted_by), Some(Grant::Paired));
         assert_eq!(table.len(), 1);
 
@@ -470,12 +498,8 @@ mod tests {
     fn test_display_matches_the_monitor_not_the_connector() {
         let t0 = Instant::now();
         let mut table = AllowanceTable::new();
-        table.add(Allowance::new(
-            r("display:SAM:772d:811021873"),
-            Grant::Paired,
-            t0,
-            None,
-        ));
+        table
+            .add(Allowance::new(r("display:SAM:772d:811021873"), Grant::Paired, t0, None).unwrap());
 
         // The same panel, read from another port: same EDID, different name
         // padding, still allowed.

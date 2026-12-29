@@ -3,7 +3,7 @@ mod kill;
 mod socket;
 
 use clap::Parser;
-use daemon_state::{DaemonState, Grace, Violation};
+use daemon_state::{DaemonState, Grace, Mutex, RwLock, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
 use plugkill_core::config::{
@@ -20,8 +20,8 @@ use plugkill_core::usb::{self, DeviceChange, DeviceSnapshot, UsbDeviceId};
 use plugkill_core::{display, ipc, network, pci};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -307,7 +307,7 @@ fn main() {
     let for_secs = match cli
         .r#for
         .as_deref()
-        .map(ipc::parse_duration_secs)
+        .map(|s| ipc::parse_duration_secs(s).and_then(socket::check_for_secs))
         .transpose()
     {
         Ok(secs) => secs,
@@ -317,6 +317,10 @@ fn main() {
         }
     };
     if let Some(window_secs) = cli.pair {
+        if let Err(e) = socket::check_window_secs(window_secs) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
         let req = serde_json::json!({
             "command": "pair", "window_secs": window_secs, "for_secs": for_secs
         });
@@ -908,15 +912,18 @@ fn admit_or_keep(
     let id = violation.id.clone()?;
     let mut st = state.lock().unwrap();
     // admit_paired logs what it took in, so there is nothing to add here.
-    if st.admit_paired(
+    match st.admit_paired(
         id,
         violation.name.clone(),
         now,
         crate::socket::DISPLAY_IDENTITY,
     ) {
-        None
-    } else {
-        Some(violation)
+        Ok(true) => None,
+        Ok(false) => Some(violation),
+        Err(e) => {
+            error!("pairing window closed: {e}");
+            Some(violation)
+        }
     }
 }
 
@@ -2025,12 +2032,11 @@ mod tests {
     }
 
     fn granted(state: &Arc<Mutex<DaemonState>>, id: DeviceRef) {
-        state.lock().unwrap().allowances.add(Allowance::new(
-            id,
-            Grant::Promoted,
-            Instant::now(),
-            None,
-        ));
+        state
+            .lock()
+            .unwrap()
+            .allowances
+            .add(Allowance::new(id, Grant::Promoted, Instant::now(), None).unwrap());
     }
 
     /// A state with an open pairing window, which is what `admit_or_keep` is
@@ -2277,6 +2283,53 @@ mod tests {
         );
     }
 
+    /// W9: a window whose expiry the clock cannot hold panicked the poll
+    /// thread when the next device appeared. The device stays a violation.
+    #[test]
+    fn test_a_window_that_cannot_build_its_expiry_keeps_the_violation() {
+        let now = Instant::now();
+        let stick = DeviceRef::Usb(usb_id("0781", "5583"));
+        let st = window_state(now, Duration::from_secs(60));
+        st.lock().unwrap().pairing.as_mut().unwrap().ttl = Some(Duration::from_secs(u64::MAX));
+
+        let appeared = Violation::device("USB VIOLATION".to_string(), stick, None, true);
+        assert!(
+            admit_or_keep(&st, appeared, now).is_some(),
+            "nothing was admitted, so the kill goes ahead"
+        );
+        let st = st.lock().unwrap();
+        assert!(st.allowances.is_empty());
+        assert!(st.pairing.is_none(), "the window is closed");
+    }
+
+    /// W9: a socket handler that panicked with the state lock held poisoned
+    /// it, and the poll loop died on its next lock. The calls the poll loop
+    /// makes still get the state.
+    #[test]
+    fn test_the_poll_loop_gets_the_state_from_a_poisoned_lock() {
+        let now = Instant::now();
+        let st = window_state(now, Duration::from_secs(60));
+        let handler = Arc::clone(&st);
+        let died = thread::spawn(move || {
+            let _held = handler.lock().unwrap();
+            panic!("a socket handler panicking with the state lock held");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(st.is_poisoned(), "the lock under test is poisoned");
+
+        let stick = DeviceRef::Usb(usb_id("0781", "5583"));
+        let appeared = Violation::device("USB VIOLATION".to_string(), stick.clone(), None, true);
+        assert!(
+            admit_or_keep(&st, appeared, now).is_none(),
+            "the window still admits"
+        );
+        assert!(
+            allowed_ids(&st, now).contains(&stick),
+            "and the bus checkers see the allowance"
+        );
+    }
+
     /// G11 on the path a grant runs: the change has to carry the monitor it
     /// names, or `pair` and `allow_last` are inert for the display bus.
     #[test]
@@ -2384,7 +2437,10 @@ mod tests {
             until: now + Duration::from_secs(60),
             ttl: Some(Duration::from_secs(30)),
         });
-        assert!(st.admit_paired(DeviceRef::Usb(stick.clone()), None, now, true));
+        assert_eq!(
+            st.admit_paired(DeviceRef::Usb(stick.clone()), None, now, true),
+            Ok(true)
+        );
 
         let live: HashSet<_> = st.allowances.active(now).map(|a| a.id.clone()).collect();
         let current = snapshot_of(&[(&stick, 1)]);
