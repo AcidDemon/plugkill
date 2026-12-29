@@ -849,6 +849,9 @@ mod tests {
         let (first, second) = (crypto::random_nonce(), crypto::random_nonce());
 
         t.kill(&first);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(t.kills.load(Ordering::SeqCst), 1);
+
         t.kill(&second);
         // The ACK of this retry shows the node is done with the second KILL.
         t.kill(&second);
