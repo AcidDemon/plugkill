@@ -4,6 +4,7 @@ use plugkill_core::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 use std::process::Command;
 use std::time::Duration;
@@ -175,6 +176,15 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
         return Ok(());
     }
 
+    // Opening a FIFO blocks until a reader appears, and writing to a device
+    // node overwrites the device. Only regular files are overwritten.
+    let file_type = metadata.file_type();
+    if !file_type.is_file() && !file_type.is_dir() {
+        fs::remove_file(path)
+            .map_err(|e| Error::Kill(format!("cannot remove {}: {e}", path.display())))?;
+        return Ok(());
+    }
+
     // Warn on hardlinked files
     {
         use std::os::unix::fs::MetadataExt;
@@ -200,12 +210,18 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     // One fd for every pass: reopening between passes would let the path be
     // swapped for another file under us.
-    let mut file = OpenOptions::new().write(true).open(path).map_err(|e| {
-        Error::Kill(format!(
-            "cannot open file for shredding {}: {e}",
-            path.display()
-        ))
-    })?;
+    // If the path was swapped for a symlink or a FIFO since the stat above,
+    // fail instead of following it or blocking.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            Error::Kill(format!(
+                "cannot open file for shredding {}: {e}",
+                path.display()
+            ))
+        })?;
 
     let mut buf = vec![0u8; SHRED_BUF_SIZE];
 
@@ -245,6 +261,9 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 }
 
 /// Recursively shred all files in a directory, then remove the directory tree.
+///
+/// If `path` itself is a symlink to a directory, the target is resolved once
+/// and walked. Below that, symlinks are removed and never followed.
 fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -260,34 +279,49 @@ fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     debug!("shredding directory: {}", path.display());
 
-    if path.is_dir() {
-        let entries = fs::read_dir(path)
-            .map_err(|e| Error::Kill(format!("cannot read directory {}: {e}", path.display())))?;
+    let dir = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) => return Ok(()),
+        },
+        Ok(_) => path.to_path_buf(),
+        Err(_) => return Ok(()),
+    };
 
-        for entry in entries {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!("error reading directory entry in {}: {e}", path.display());
-                    continue;
-                }
-            };
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => shred_tree(&dir),
+        _ => Ok(()),
+    }
+}
 
-            let entry_path = entry.path();
-            if entry_path.is_dir() {
-                if let Err(e) = shred_directory(&entry_path, dry_run) {
-                    error!("failed to shred subdirectory {}: {e}", entry_path.display());
-                }
-            } else if let Err(e) = shred_file(&entry_path, dry_run) {
-                error!("failed to shred file {}: {e}", entry_path.display());
+/// Shred everything below the directory `path`, then remove it.
+/// `DirEntry::file_type` does not follow symlinks, so a link is handed to
+/// `shred_file`, which removes it without touching the target.
+fn shred_tree(path: &Path) -> Result<(), Error> {
+    let entries = fs::read_dir(path)
+        .map_err(|e| Error::Kill(format!("cannot read directory {}: {e}", path.display())))?;
+
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warn!("error reading directory entry in {}: {e}", path.display());
+                continue;
             }
-        }
+        };
 
-        fs::remove_dir(path)
-            .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))?;
+        let entry_path = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if let Err(e) = shred_tree(&entry_path) {
+                error!("failed to shred subdirectory {}: {e}", entry_path.display());
+            }
+        } else if let Err(e) = shred_file(&entry_path, false) {
+            error!("failed to shred file {}: {e}", entry_path.display());
+        }
     }
 
-    Ok(())
+    fs::remove_dir(path)
+        .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
 }
 
 /// Execute a command safely without shell interpolation.
@@ -571,6 +605,112 @@ mod tests {
         let result = shred_directory(&target, false);
         assert!(result.is_ok());
         assert!(!target.exists());
+    }
+
+    /// Run `shred_directory` on a thread and give up after one second, so a
+    /// walk that loops or blocks fails the test instead of hanging it.
+    fn shred_directory_within_one_second(
+        path: &Path,
+    ) -> Result<Result<(), Error>, std::sync::mpsc::RecvTimeoutError> {
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(shred_directory(&path, false));
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+    }
+
+    #[test]
+    fn test_shred_directory_does_not_follow_symlink_to_outside_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("secret.txt"), "secret").unwrap();
+        let link = target.join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        shred_directory(&target, false).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(fs::symlink_metadata(&target).is_err());
+    }
+
+    #[test]
+    fn test_shred_directory_symlink_cycle_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let cycle = dir.path().join("cycle");
+        fs::create_dir(&cycle).unwrap();
+        std::os::unix::fs::symlink(".", cycle.join("a")).unwrap();
+        std::os::unix::fs::symlink(".", cycle.join("b")).unwrap();
+        fs::set_permissions(&cycle, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&cycle, target.join("link")).unwrap();
+
+        let result = shred_directory_within_one_second(&target);
+
+        fs::set_permissions(&cycle, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        result
+            .expect("shred_directory did not return within one second")
+            .unwrap();
+        assert!(fs::symlink_metadata(&target).is_err());
+        assert!(fs::symlink_metadata(cycle.join("a")).is_ok());
+        assert!(fs::symlink_metadata(cycle.join("b")).is_ok());
+    }
+
+    #[test]
+    fn test_shred_directory_configured_path_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        fs::create_dir(real.join("sub")).unwrap();
+        fs::write(real.join("sub").join("secret2.txt"), "secret2").unwrap();
+        std::os::unix::fs::symlink(&outside, real.join("link")).unwrap();
+
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_directory(&configured, false).unwrap();
+
+        assert!(!real.join("secret.txt").exists());
+        assert!(!real.join("sub").exists());
+        assert!(fs::symlink_metadata(real.join("link")).is_err());
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+    }
+
+    #[test]
+    fn test_shred_directory_removes_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secrets");
+        fs::create_dir(&target).unwrap();
+        let fifo = target.join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        shred_directory_within_one_second(&target)
+            .expect("shred_directory did not return within one second")
+            .unwrap();
+
+        assert!(fs::symlink_metadata(&fifo).is_err());
+        assert!(fs::symlink_metadata(&target).is_err());
     }
 
     #[test]

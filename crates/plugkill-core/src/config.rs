@@ -650,10 +650,41 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
         ))
     })?;
 
-    parse(&contents).map_err(|e| match e {
+    let config = parse(&contents).map_err(|e| match e {
         Error::Config(msg) => Error::Config(format!("config file {}: {msg}", path.display())),
         other => other,
-    })
+    })?;
+
+    for (field, target) in symlinked_destruction_paths(&config) {
+        warn!(
+            "{field} is a symlink: {} (a file entry removes only the link, a folder entry shreds the directory it points to)",
+            target.display()
+        );
+    }
+
+    Ok(config)
+}
+
+/// Entries of `files_to_remove` and `folders_to_remove` that are symlinks
+/// right now, with the config field each one came from.
+fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path)> {
+    let files = config
+        .destruction
+        .files_to_remove
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("destruction.files_to_remove[{i}]"), p));
+    let folders = config
+        .destruction
+        .folders_to_remove
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("destruction.folders_to_remove[{i}]"), p));
+    files
+        .chain(folders)
+        .filter(|(_, p)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+        .map(|(field, p)| (field, p.as_path()))
+        .collect()
 }
 
 /// Parse and validate a config from TOML text, the same way a file is loaded.
@@ -1048,6 +1079,38 @@ kill_commands = [
         assert!(config.destruction.melt_self);
         assert!(!config.destruction.do_sync);
         assert_eq!(config.commands.kill_commands.len(), 2);
+    }
+
+    #[test]
+    fn test_symlinked_destruction_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        let real_dir = dir.path().join("real");
+        std::fs::write(&real_file, "").unwrap();
+        std::fs::create_dir(&real_dir).unwrap();
+        let file_link = dir.path().join("file-link");
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&real_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+
+        let mut config = Config::default();
+        config.destruction.files_to_remove = vec![real_file, file_link.clone()];
+        config.destruction.folders_to_remove =
+            vec![dir_link.clone(), real_dir, dir.path().join("missing")];
+
+        assert_eq!(
+            symlinked_destruction_paths(&config),
+            vec![
+                (
+                    "destruction.files_to_remove[1]".to_string(),
+                    file_link.as_path()
+                ),
+                (
+                    "destruction.folders_to_remove[0]".to_string(),
+                    dir_link.as_path()
+                ),
+            ]
+        );
     }
 
     #[test]
