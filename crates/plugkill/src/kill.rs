@@ -188,7 +188,7 @@ fn file_type(st: &FileStat) -> libc::mode_t {
 /// Security notes:
 /// - Refuses to follow symlinks (lstat, then O_NOFOLLOW)
 /// - Overwrites only the file the lstat saw, see [`overwrite_open_file`]
-/// - Warns on hardlinked files (nlink > 1) but proceeds
+/// - Does not overwrite files with more than one hard link (nlink > 1)
 /// - Opens file once and reuses fd across passes to prevent TOCTOU
 /// - Not effective against COW/journaling filesystems; use full disk encryption
 fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
@@ -287,7 +287,8 @@ fn open_for_shredding<P: ?Sized + NixPath>(dir: Option<RawFd>, path: &P) -> io::
 /// `expected` is the file the caller looked at before it opened `path`. The
 /// name can be pointed at another file between the look and the open, for
 /// example a hard link to a file outside the folder. If `file` is not
-/// `expected`, or not a regular file, nothing is written.
+/// `expected`, or not a regular file, nothing is written. A regular file with
+/// more than one hard link is not written either.
 fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result<(), Error> {
     let st = fstat(file.as_raw_fd()).map_err(|e| {
         Error::Kill(format!(
@@ -309,11 +310,12 @@ fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result
     }
 
     if st.st_nlink > 1 {
-        warn!(
-            "file {} has {} hardlinks, data may remain accessible via other links",
+        error!(
+            "{} has {} hard links, removing the name without overwriting because the data is reachable under another name",
             path.display(),
             st.st_nlink
         );
+        return Ok(());
     }
 
     let file_size = usize::try_from(st.st_size).unwrap_or(0);
@@ -1278,6 +1280,38 @@ mod tests {
         let own_id = FileId::of(&lstat(&path).unwrap());
         overwrite_open_file(&mut file, &path, own_id).unwrap();
         assert_ne!(fs::read(&path).unwrap(), b"content before");
+    }
+
+    #[test]
+    fn test_overwrite_open_file_leaves_file_with_second_hard_link_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.txt");
+        let other = dir.path().join("other-name.txt");
+        fs::write(&path, "content before").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let own_id = FileId::of(&lstat(&path).unwrap());
+        overwrite_open_file(&mut file, &path, own_id).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"content before");
+        assert_eq!(fs::read(&other).unwrap(), b"content before");
+    }
+
+    #[test]
+    fn test_overwrite_open_file_rewrites_second_hard_link_after_first_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.txt");
+        let other = dir.path().join("other-name.txt");
+        fs::write(&path, "content before").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let mut file = OpenOptions::new().write(true).open(&other).unwrap();
+        let own_id = FileId::of(&lstat(&other).unwrap());
+        overwrite_open_file(&mut file, &other, own_id).unwrap();
+
+        assert_ne!(fs::read(&other).unwrap(), b"content before");
     }
 
     #[test]
