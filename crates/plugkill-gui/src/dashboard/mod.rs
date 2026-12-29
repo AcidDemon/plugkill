@@ -112,7 +112,6 @@ impl Dashboard {
         root.add_css_class("dashboard");
         window.set_child(Some(&root));
 
-        // Header: icon, title and detail, pill.
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         let icon = gtk::Image::new();
         icon.set_pixel_size(30);
@@ -140,7 +139,6 @@ impl Dashboard {
         notice.set_visible(false);
         root.append(&notice);
 
-        // Mode switch.
         let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         mode_row.add_css_class("segm");
         mode_row.set_homogeneous(true);
@@ -165,7 +163,6 @@ impl Dashboard {
             });
         }
 
-        // Body: one page per state.
         let body = gtk::Stack::new();
         // Size the body by the visible page only. A homogeneous stack also measures
         // hidden pages, and when the window shrinks GTK measures its width for the
@@ -239,7 +236,6 @@ impl Dashboard {
         body.add_named(&down_message, Some("down"));
         root.append(&body);
 
-        // Buses.
         let watching = label(&["section"]);
         root.append(&watching);
         let grid = gtk::Grid::builder()
@@ -276,7 +272,6 @@ impl Dashboard {
         }
         root.append(&grid);
 
-        // Footer.
         let foot = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         foot.add_css_class("foot");
         let footer = label(&["state-detail"]);
