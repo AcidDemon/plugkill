@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use log::info;
 #[cfg(any(target_os = "linux", test))]
 use log::warn;
 use std::fmt;
@@ -59,8 +61,13 @@ const TIMEOUT_WARN_EVERY: Duration = Duration::from_secs(60);
 /// zbus waits for a reply forever unless told otherwise.
 #[cfg(target_os = "linux")]
 pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
+    logind_connection_within(LOGIND_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn logind_connection_within(timeout: Duration) -> zbus::Result<zbus::blocking::Connection> {
     zbus::blocking::connection::Builder::system()?
-        .method_timeout(LOGIND_TIMEOUT)
+        .method_timeout(timeout)
         .build()
 }
 
@@ -79,6 +86,8 @@ pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) struct BoundedRead {
     what: &'static str,
+    /// What the caller does without an answer, for the warning.
+    fallback: &'static str,
     timeout: Duration,
     /// The `finished` flags of reads that timed out and may still be running.
     stuck: Mutex<Vec<Arc<AtomicBool>>>,
@@ -88,8 +97,17 @@ pub(crate) struct BoundedRead {
 #[cfg(any(target_os = "linux", test))]
 impl BoundedRead {
     pub(crate) const fn new(what: &'static str, timeout: Duration) -> Self {
+        Self::with_fallback(what, "reading it as unknown", timeout)
+    }
+
+    pub(crate) const fn with_fallback(
+        what: &'static str,
+        fallback: &'static str,
+        timeout: Duration,
+    ) -> Self {
         Self {
             what,
+            fallback,
             timeout,
             stuck: Mutex::new(Vec::new()),
             last_warn: Mutex::new(None),
@@ -151,7 +169,7 @@ impl BoundedRead {
         let now = Instant::now();
         if last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY) {
             *last = Some(now);
-            warn!("{}: {why}, reading it as unknown", self.what);
+            warn!("{}: {why}, {}", self.what, self.fallback);
         }
     }
 }
@@ -250,12 +268,14 @@ pub(crate) fn read_lid_state_from_proc(path: &Path) -> LidState {
 /// Acquire a sleep inhibitor so plugkill gets a window to act before suspend.
 ///
 /// The returned `OwnedFd` holds the inhibitor; dropping it releases the lock.
+/// The whole request, connecting to the bus included, gets `LOGIND_TIMEOUT`;
+/// without an answer by then the caller goes on without the inhibitor.
 /// FreeBSD has no logind inhibitor, so it returns `None` and relies on
 /// `hw.acpi.lid_switch_state=NONE` keeping the machine awake instead.
 pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
     #[cfg(target_os = "linux")]
     {
-        acquire_sleep_inhibitor_linux()
+        acquire_within(&INHIBITOR_DBUS, acquire_sleep_inhibitor_linux)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -264,49 +284,174 @@ pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
 }
 
 #[cfg(target_os = "linux")]
+static INHIBITOR_DBUS: BoundedRead = BoundedRead::with_fallback(
+    "sleep inhibitor from logind",
+    "going on without it",
+    LOGIND_TIMEOUT,
+);
+
+/// The acquisition's result if it comes within the bound's timeout. One that
+/// comes later is dropped on the worker thread, which releases it.
+#[cfg(any(target_os = "linux", test))]
+fn acquire_within<T: Send + 'static>(
+    bound: &BoundedRead,
+    acquire: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    bound.run(acquire).flatten()
+}
+
+#[cfg(target_os = "linux")]
 fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::OwnedFd;
-    use zbus::zvariant::OwnedFd as ZbusFd;
-
-    let conn = match logind_connection() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("failed to connect to system D-Bus for sleep inhibitor: {e}");
-            return None;
-        }
-    };
-
-    // Inhibit sleep so plugkill gets a window to act before lid-triggered suspend.
     // "delay" mode is only valid for "shutdown" and "sleep", not "handle-lid-switch".
-    let reply = conn.call_method(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1",
-        Some("org.freedesktop.login1.Manager"),
-        "Inhibit",
-        &(
-            "sleep",
-            "plugkill",
-            "hardware kill-switch monitoring before suspend",
-            "delay",
-        ),
-    );
-
-    match reply {
-        Ok(r) => match r.body().deserialize::<ZbusFd>() {
-            Ok(fd) => {
-                let owned: OwnedFd = fd.into();
-                Some(owned)
-            }
-            Err(e) => {
-                warn!("failed to deserialize sleep inhibitor fd: {e}");
-                None
-            }
-        },
+    match inhibit(
+        LOGIND_TIMEOUT,
+        "sleep",
+        "hardware kill-switch monitoring before suspend",
+        "delay",
+    ) {
+        Ok(fd) => Some(fd),
         Err(e) => {
             warn!("failed to acquire sleep inhibitor: {e}");
             None
         }
     }
+}
+
+/// What the kill sequence blocks: suspend and hibernate, and logind acting
+/// on the lid switch and the sleep keys. Not shutdown, which the sequence
+/// ends in.
+#[cfg(target_os = "linux")]
+const KILL_BLOCKS: &str = "sleep:handle-lid-switch:handle-suspend-key:handle-hibernate-key";
+
+/// How long logind may take to answer the kill sequence's request.
+#[cfg(target_os = "linux")]
+const BLOCK_SLEEP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Take a logind `block` inhibitor for the kill sequence, so the machine
+/// cannot be put to sleep with the sequence halfway. Waits for logind's
+/// answer, so call it from a thread the sequence does not wait on.
+pub fn block_sleep() -> Result<std::os::fd::OwnedFd, String> {
+    #[cfg(target_os = "linux")]
+    {
+        inhibit(
+            BLOCK_SLEEP_TIMEOUT,
+            KILL_BLOCKS,
+            "kill sequence running",
+            "block",
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("no logind on this platform".to_string())
+    }
+}
+
+/// logind's `Inhibit` call. Each method call fails after `timeout`.
+#[cfg(target_os = "linux")]
+fn inhibit(
+    timeout: Duration,
+    what: &str,
+    why: &str,
+    mode: &str,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use zbus::zvariant::OwnedFd as ZbusFd;
+
+    let conn = logind_connection_within(timeout)
+        .map_err(|e| format!("cannot connect to the system D-Bus: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, "plugkill", why, mode),
+        )
+        .map_err(|e| e.to_string())?;
+    let fd: ZbusFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("cannot read the inhibitor fd: {e}"))?;
+    Ok(fd.into())
+}
+
+/// How long the suspend watch waits before it connects again.
+#[cfg(target_os = "linux")]
+const SLEEP_WATCH_RETRY: Duration = Duration::from_secs(10);
+
+/// Start a thread that calls `on_event` for each logind `PrepareForSleep`
+/// signal: `true` just before the machine sleeps, `false` once it has
+/// resumed. The thread connects again when the bus goes away. FreeBSD has no
+/// logind, so nothing is started there.
+pub fn watch_sleep(on_event: impl Fn(bool) + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        let spawned = std::thread::Builder::new()
+            .name("plugkill-sleep".into())
+            .spawn(move || {
+                let mut warned = false;
+                loop {
+                    if let Err(e) = watch_sleep_linux(&on_event, &mut warned)
+                        && !std::mem::replace(&mut warned, true)
+                    {
+                        warn!("cannot watch logind for suspend and resume: {e}");
+                    }
+                    std::thread::sleep(SLEEP_WATCH_RETRY);
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("cannot start the suspend watch thread: {e}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = on_event;
+}
+
+/// Subscribe to `PrepareForSleep` and pass each signal on until the
+/// connection ends. Clears `warned` once subscribed, so the next failure is
+/// logged again.
+#[cfg(target_os = "linux")]
+fn watch_sleep_linux(on_event: &dyn Fn(bool), warned: &mut bool) -> zbus::Result<()> {
+    let conn = logind_connection()?;
+    let signals = zbus::blocking::MessageIterator::for_match_rule(
+        "type='signal',sender='org.freedesktop.login1',path='/org/freedesktop/login1',\
+         interface='org.freedesktop.login1.Manager',member='PrepareForSleep'",
+        &conn,
+        None,
+    )?;
+    info!("watching logind for suspend and resume");
+    *warned = false;
+    for msg in signals {
+        let msg = msg?;
+        // Any client on the bus can send this signal to us directly. Only
+        // the process that owns logind's name is believed.
+        let reply = conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.freedesktop.login1",),
+        )?;
+        let logind: String = reply.body().deserialize()?;
+        match prepare_for_sleep(&msg, &logind) {
+            Some(going) => on_event(going),
+            None => warn!("ignored a PrepareForSleep signal that logind did not send"),
+        }
+    }
+    Ok(())
+}
+
+/// The argument of a `PrepareForSleep` signal sent by `logind`, the unique
+/// bus name that owns org.freedesktop.login1. `None` for any other message.
+#[cfg(target_os = "linux")]
+fn prepare_for_sleep(msg: &zbus::message::Message, logind: &str) -> Option<bool> {
+    let header = msg.header();
+    if header.sender().map(|s| s.as_str()) != Some(logind)
+        || header.interface().map(|i| i.as_str()) != Some("org.freedesktop.login1.Manager")
+        || header.member().map(|m| m.as_str()) != Some("PrepareForSleep")
+    {
+        return None;
+    }
+    msg.body().deserialize::<bool>().ok()
 }
 
 /// Parse a devd event line for an ACPI lid notification.
@@ -586,5 +731,117 @@ mod tests {
             None
         );
         assert_eq!(parse_lid_devd_line("+uhub0 at ..."), None);
+    }
+
+    /// A logind that never answers the inhibitor request costs the caller
+    /// one timeout, and the caller goes on without an inhibitor.
+    #[test]
+    fn test_an_acquisition_that_never_returns_gives_none_within_the_timeout() {
+        static BOUND: BoundedRead =
+            BoundedRead::with_fallback("test inhibitor", "going on", Duration::from_millis(200));
+        let (release, blocked) = mpsc::channel::<()>();
+
+        let start = Instant::now();
+        let got = acquire_within(&BOUND, move || {
+            let _ = blocked.recv();
+            Some(7)
+        });
+        assert_eq!(got, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "gave up after {:?}",
+            start.elapsed()
+        );
+        drop(release);
+    }
+
+    /// Counts its drops, standing in for the inhibitor's fd.
+    struct Inhibitor(mpsc::Sender<()>);
+
+    impl Drop for Inhibitor {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// An inhibitor that logind hands over after the caller gave up is
+    /// released at once, not kept by a thread nobody waits for.
+    #[test]
+    fn test_an_inhibitor_that_comes_after_the_timeout_is_dropped() {
+        static BOUND: BoundedRead = BoundedRead::with_fallback(
+            "test late inhibitor",
+            "going on",
+            Duration::from_millis(200),
+        );
+        let (release, blocked) = mpsc::channel::<()>();
+        let (dropped_tx, dropped) = mpsc::channel::<()>();
+
+        let got = acquire_within(&BOUND, move || {
+            let _ = blocked.recv();
+            Some(Inhibitor(dropped_tx))
+        });
+        assert!(got.is_none());
+        assert!(dropped.try_recv().is_err(), "dropped before it was made");
+
+        drop(release);
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the late inhibitor was kept");
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(5)).is_err(),
+            "dropped twice"
+        );
+    }
+
+    #[test]
+    fn test_an_inhibitor_that_comes_in_time_is_handed_over() {
+        static BOUND: BoundedRead =
+            BoundedRead::with_fallback("test prompt inhibitor", "going on", Duration::from_secs(2));
+        let (dropped_tx, dropped) = mpsc::channel::<()>();
+        let got = acquire_within(&BOUND, move || Some(Inhibitor(dropped_tx)));
+        assert!(got.is_some());
+        assert!(
+            dropped.try_recv().is_err(),
+            "the caller's inhibitor was dropped"
+        );
+        drop(got);
+        assert!(dropped.try_recv().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sleep_signal(sender: &str, member: &str, going: bool) -> zbus::message::Message {
+        zbus::message::Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            member,
+        )
+        .unwrap()
+        .sender(sender)
+        .unwrap()
+        .build(&(going,))
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_prepare_for_sleep_is_believed_only_from_logind() {
+        let logind = ":1.4";
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForSleep", true), logind),
+            Some(true)
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForSleep", false), logind),
+            Some(false)
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(":1.99", "PrepareForSleep", true), logind),
+            None,
+            "another client sent it"
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForShutdown", true), logind),
+            None
+        );
     }
 }

@@ -127,13 +127,13 @@ A reload applies:
 - The `watch_*` switches. A bus you turn off stops being checked and drops its baseline, and a bus you turn on gets a fresh baseline captured during the reload. If that capture fails, the daemon warns and leaves the bus unmonitored instead of exiting
 - The `[power]`, `[network]`, `[lid]`, `[pci]` and `[display]` sections, from the next poll onward
 - The `[destruction]` and `[commands]` sections, read when a kill fires
+- Lid monitoring switched on by a reload takes the logind sleep inhibitor, as the startup does, if the daemon does not hold one yet
 
 A reload does not:
 
 - Re-capture baselines for buses that were already being watched. Use `--arm` for that
 - Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Follow such a change with `--arm`
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
-- Acquire the logind sleep inhibitor. Lid monitoring switched on by a reload still sees the lid close, but plugkill only takes the inhibitor at startup, so restart the daemon if you need it to act before suspend
 - Change the control socket path, which comes from `--socket` and has no config key
 
 ## Tray and dashboard
@@ -496,6 +496,8 @@ Once a bus has a baseline, plugkill treats USB, Thunderbolt or SD card enumerati
 
 Power monitoring tracks AC and battery transitions, with a grace period and optional session lock detection through logind. Network monitoring watches operstate on physical NICs for link-down. Lid monitoring takes a sleep inhibitor so it has a window to act before the machine suspends.
 
+On Linux the daemon also listens for logind's suspend signal. A power, network or lid grace period that is counting down when the machine goes to sleep ends there and fires, because nothing can be checked while the machine sleeps. A grace period that starts after the signal counts down as usual. After a resume the daemon checks at once instead of waiting for the next poll. Once a kill has started, plugkill asks logind to block suspend, hibernate and logind's handling of the lid switch and the sleep keys, without waiting for the answer. The inhibitor is held until the machine is off. A dry run asks for none.
+
 ## Platform support
 
 | Platform | Architecture | Status |
@@ -506,7 +508,7 @@ Power monitoring tracks AC and battery transitions, with a grace period and opti
 
 One codebase, hardware backend picked at compile time. Linux reads sysfs, asks logind about session lock and lid state, and shuts down through `reboot(2)`. FreeBSD reads USB through libusb, AC through `hw.acpi.acline`, link state through the `SIOCGIFMEDIA` ioctl, PCI through `pciconf -l`, lid and display through devd events, and shuts down through `reboot(RB_POWEROFF)`.
 
-Three things are missing on FreeBSD. Thunderbolt monitoring is unavailable, because there is no per-device `unique_id` to enumerate; the bus reports nothing, warns once, and `watch_thunderbolt` does nothing. `require_locked` depends on logind, so lock state always reads as unknown. And display monitoring has no connector identity: FreeBSD reports DRM hotplug through devd without naming the connector, so plugkill can tell that the display topology changed but not which connector moved or which monitor is attached.
+Four things are missing on FreeBSD. Thunderbolt monitoring is unavailable, because there is no per-device `unique_id` to enumerate; the bus reports nothing, warns once, and `watch_thunderbolt` does nothing. `require_locked` depends on logind, so lock state always reads as unknown. Display monitoring has no connector identity: FreeBSD reports DRM hotplug through devd without naming the connector, so plugkill can tell that the display topology changed but not which connector moved or which monitor is attached. And there is no logind, so plugkill takes no sleep inhibitor, does not see a suspend coming and cannot block one during a kill. `hw.acpi.lid_switch_state=NONE` keeps a lid close from suspending the machine, but a suspend started any other way freezes the daemon, a running kill included.
 
 plugkill does not talk to polkit on FreeBSD, whatever the ports tree has installed: the authorization check is compiled Linux-only, and the FreeBSD peer-credentials sockopt carries no pid to identify the caller with. So with `require_auth` on, every non-root disarm, learn, reload and allowance is refused there. That is the documented fallback rather than a bug. Run those as root on FreeBSD, or leave `require_auth` off.
 

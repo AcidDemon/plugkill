@@ -628,24 +628,8 @@ fn main() {
     };
 
     // Acquire sleep inhibitor if lid monitoring is enabled
-    let _sleep_inhibitor = if cfg.general.watch_lid {
-        match lid::acquire_sleep_inhibitor() {
-            Some(fd) => {
-                info!("acquired logind sleep inhibitor for lid monitoring");
-                Some(fd)
-            }
-            None => {
-                #[cfg(target_os = "linux")]
-                warn!(
-                    "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
-                );
-                #[cfg(target_os = "freebsd")]
-                info!(
-                    "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend"
-                );
-                None
-            }
-        }
+    let mut sleep_inhibitor = if cfg.general.watch_lid {
+        take_sleep_inhibitor()
     } else {
         None
     };
@@ -716,6 +700,19 @@ fn main() {
 
     let notify_socket = std::env::var_os("NOTIFY_SOCKET");
     let mut notify_warned = false;
+
+    let wake = Arc::new(PollWake::default());
+    lid::watch_sleep({
+        let wake = Arc::clone(&wake);
+        move |going_to_sleep| {
+            if going_to_sleep {
+                info!("the system is going to sleep, a running grace period ends now");
+            } else {
+                info!("the system has resumed, checking now");
+            }
+            wake.on_prepare_for_sleep(going_to_sleep);
+        }
+    });
 
     // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
@@ -814,8 +811,13 @@ fn main() {
                             new_cfg.general.watch_display = false;
                         }
 
+                        let lid_switched_on = new_cfg.general.watch_lid
+                            && !config_arc.read().unwrap().general.watch_lid;
                         *config_arc.write().unwrap() = new_cfg;
                         info!("configuration reloaded successfully");
+                        if lid_switched_on && sleep_inhibitor.is_none() {
+                            sleep_inhibitor = take_sleep_inhibitor();
+                        }
 
                         // A bus this reload switched on has no baseline yet and
                         // its checker short-circuits on None. Buses that already
@@ -841,25 +843,36 @@ fn main() {
 
         // The checkers hold read locks internally; the violation is processed
         // below with none of them held.
+        let going_to_sleep = wake.take_going_to_sleep();
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
                 ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
-                signals.sleep_unblocked(sleep_duration);
+                signals.unblocked(|| wake.wait(sleep_duration));
                 continue;
             }
             PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
             PollAction::Check => (
                 detect_violations(&config_arc, &baselines, &daemon_state, now)
                     .or_else(|| {
-                        check_power_violation(&config_arc, &baselines, &daemon_state)
-                            .map(|d| Violation::event("power", d))
+                        check_power_violation(
+                            &config_arc,
+                            &baselines,
+                            &daemon_state,
+                            going_to_sleep,
+                        )
+                        .map(|d| Violation::event("power", d))
                     })
                     .or_else(|| {
-                        check_network_violation(&config_arc, &baselines, &daemon_state)
-                            .map(|d| Violation::event("network", d))
+                        check_network_violation(
+                            &config_arc,
+                            &baselines,
+                            &daemon_state,
+                            going_to_sleep,
+                        )
+                        .map(|d| Violation::event("network", d))
                     })
                     .or_else(|| {
-                        check_lid_violation(&config_arc, &baselines, &daemon_state)
+                        check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
                             .map(|d| Violation::event("lid", d))
                     })
                     .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
@@ -892,6 +905,7 @@ fn main() {
                     &cli.config,
                     &description,
                     &kill::SystemPowerOff,
+                    &|| kill::block_sleep_in_background(lid::block_sleep),
                 );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
@@ -910,7 +924,7 @@ fn main() {
 
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
         ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
-        signals.sleep_unblocked(sleep_duration);
+        signals.unblocked(|| wake.wait(sleep_duration));
     }
 
     // A second SIGINT or SIGTERM during the shutdown takes the default action.
@@ -1023,6 +1037,77 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
         }
         None if is_armed => PollAction::Check,
         None => PollAction::Skip,
+    }
+}
+
+/// How the suspend watch reaches the poll loop. A suspend or a resume cuts
+/// the loop's wait short. A suspend also makes the next check end every
+/// grace that is already counting down, since no countdown can run while
+/// the machine sleeps.
+#[derive(Default)]
+struct PollWake {
+    state: std::sync::Mutex<WakeState>,
+    woken: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    woken: bool,
+    going_to_sleep: bool,
+}
+
+impl PollWake {
+    /// A logind `PrepareForSleep`: `true` before sleep, `false` after resume.
+    fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        let mut st = self.lock();
+        st.woken = true;
+        st.going_to_sleep = going_to_sleep;
+        self.woken.notify_all();
+    }
+
+    /// Wait until `timeout` has passed or an event has come since the last
+    /// wait, whichever is first.
+    fn wait(&self, timeout: Duration) {
+        let st = self.lock();
+        let (mut st, _) = self
+            .woken
+            .wait_timeout_while(st, timeout, |st| !st.woken)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.woken = false;
+    }
+
+    /// Whether the machine is about to sleep. True for one check per
+    /// suspend: a grace that starts after it counts down as usual.
+    fn take_going_to_sleep(&self) -> bool {
+        std::mem::take(&mut self.lock().going_to_sleep)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The startup's sleep inhibitor, also taken when a reload switches lid
+/// watching on. Gives up after `LOGIND_TIMEOUT` and goes on without one.
+fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
+    match lid::acquire_sleep_inhibitor() {
+        Some(fd) => {
+            info!("acquired logind sleep inhibitor for lid monitoring");
+            Some(fd)
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            warn!(
+                "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
+            );
+            #[cfg(target_os = "freebsd")]
+            info!(
+                "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend"
+            );
+            None
+        }
     }
 }
 
@@ -1452,6 +1537,7 @@ fn check_power_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
     check_power_violation_with(
         power::read_power_state,
@@ -1460,6 +1546,7 @@ fn check_power_violation(
         baselines,
         daemon_state,
         BootInstant::now,
+        going_to_sleep,
     )
 }
 
@@ -1473,6 +1560,7 @@ fn check_power_violation_with(
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_power {
@@ -1578,7 +1666,9 @@ fn check_power_violation_with(
                 }
             }
             Some(unplug_time) => {
-                if let Some(until) = grace_until(unplug_time, grace, now) {
+                if !ends_for_sleep(going_to_sleep, &st.power_grace)
+                    && let Some(until) = grace_until(unplug_time, grace, now)
+                {
                     // Still within grace period. Set rather than keep: a
                     // session that just locked starts its countdown here.
                     st.power_grace = Some(Grace {
@@ -1613,6 +1703,7 @@ fn check_network_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
     check_network_violation_with(
         network::enumerate_interfaces,
@@ -1620,6 +1711,7 @@ fn check_network_violation(
         baselines,
         daemon_state,
         BootInstant::now,
+        going_to_sleep,
     )
 }
 
@@ -1632,6 +1724,7 @@ fn check_network_violation_with(
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_network {
@@ -1689,7 +1782,9 @@ fn check_network_violation_with(
                 }
             }
             Some(down_time) => {
-                if let Some(until) = grace_until(down_time, grace, now) {
+                if !ends_for_sleep(going_to_sleep, &st.network_grace)
+                    && let Some(until) = grace_until(down_time, grace, now)
+                {
                     st.network_grace = Some(Grace { until, reason });
                     return None;
                 }
@@ -1709,6 +1804,7 @@ fn check_lid_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
     check_lid_violation_with(
         lid::read_lid_state,
@@ -1716,6 +1812,7 @@ fn check_lid_violation(
         baselines,
         daemon_state,
         BootInstant::now,
+        going_to_sleep,
     )
 }
 
@@ -1728,6 +1825,7 @@ fn check_lid_violation_with(
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_lid {
@@ -1783,7 +1881,9 @@ fn check_lid_violation_with(
                 }
             }
             Some(close_time) => {
-                if let Some(until) = grace_until(close_time, grace, now) {
+                if !ends_for_sleep(going_to_sleep, &st.lid_grace)
+                    && let Some(until) = grace_until(close_time, grace, now)
+                {
                     st.lid_grace = Some(Grace {
                         until,
                         reason: "lid closed".to_string(),
@@ -1805,6 +1905,12 @@ fn check_lid_violation_with(
 /// on the clock, so the violation fires rather than wait forever.
 fn grace_until(start: BootInstant, grace: Duration, now: BootInstant) -> Option<BootInstant> {
     start.checked_add(grace).filter(|&until| now < until)
+}
+
+/// Whether a grace that is counting down ends now, because the machine is
+/// about to sleep and nothing can check on it while it does.
+fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
+    going_to_sleep && grace.is_some()
 }
 
 /// Handle a violation according to the current daemon mode.
@@ -3028,6 +3134,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None, "the grace period must hold the kill back");
         assert!(
@@ -3042,6 +3149,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
@@ -3065,6 +3173,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
 
         assert_eq!(fired, None);
@@ -3092,6 +3201,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
 
         assert_eq!(fired, None, "an unlocked session is a present user");
@@ -3127,6 +3237,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
 
         assert!(
@@ -3164,6 +3275,7 @@ mod tests {
                 &baselines,
                 &state,
                 BootInstant::now,
+                false,
             );
 
             assert_eq!(
@@ -3196,6 +3308,7 @@ mod tests {
             &baselines,
             &state,
             move || after(t0, 61),
+            false,
         );
 
         assert!(
@@ -3222,6 +3335,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().network_grace.is_some());
@@ -3232,6 +3346,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
@@ -3247,6 +3362,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None);
         assert!(
@@ -3274,6 +3390,7 @@ mod tests {
             &baselines,
             &state,
             move || after(t0, 61),
+            false,
         );
 
         assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
@@ -3296,6 +3413,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().lid_grace.is_some());
@@ -3306,6 +3424,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
@@ -3321,6 +3440,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
+            false,
         );
         assert_eq!(fired, None);
         assert!(
@@ -3339,6 +3459,7 @@ mod tests {
             &baselines,
             &state,
             move || after(t0, 61),
+            false,
         );
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
         assert!(state.lock().unwrap().lid_grace.is_none());
@@ -3357,15 +3478,190 @@ mod tests {
         let mono_before = std::time::Instant::now();
         let t0 = BootInstant::now();
 
-        let fired =
-            check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state, || t0);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            false,
+        );
         assert_eq!(fired, None, "the grace period holds the kill back");
 
         let resumed = after(t0, 3600);
-        let fired =
-            check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state, || resumed);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || resumed,
+            false,
+        );
         assert!(mono_before.elapsed() < Duration::from_secs(60));
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    fn lid_kill_config(grace_secs: u64) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = grace_secs;
+        cfg
+    }
+
+    /// logind suspends a few seconds after the lid closes, and the grace
+    /// cannot count down while the machine sleeps. The next check after the
+    /// "going to sleep" event fires instead of letting the resume cancel it.
+    #[test]
+    fn test_a_pending_lid_grace_fires_when_the_system_goes_to_sleep() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            wake.take_going_to_sleep(),
+        );
+        assert_eq!(fired, None, "the grace period holds the kill back");
+        assert!(state.lock().unwrap().lid_grace.is_some());
+
+        wake.on_prepare_for_sleep(true);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 1),
+            wake.take_going_to_sleep(),
+        );
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_pending_power_grace_fires_when_the_system_goes_to_sleep() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_power_violation_with(
+                || PowerState::Battery,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, false), None);
+        assert!(state.lock().unwrap().power_grace.is_some());
+        assert!(check(after(t0, 1), true).is_some_and(|d| d.starts_with("POWER VIOLATION")));
+        assert!(state.lock().unwrap().power_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_pending_network_grace_fires_when_the_system_goes_to_sleep() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_network_violation_with(
+                |_| net(&[("eth0", "down")]),
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, false), None);
+        assert!(state.lock().unwrap().network_grace.is_some());
+        assert!(check(after(t0, 1), true).is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
+    }
+
+    /// Only a countdown that was already running ends. A link that goes
+    /// down after the event, as network managers do before a suspend,
+    /// starts its grace as usual.
+    #[test]
+    fn test_a_grace_that_starts_on_the_sleep_check_counts_down() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            true,
+        );
+        assert_eq!(fired, None);
+        assert!(state.lock().unwrap().network_grace.is_some());
+    }
+
+    #[test]
+    fn test_going_to_sleep_is_seen_by_one_check_and_cleared_on_resume() {
+        let wake = PollWake::default();
+        assert!(!wake.take_going_to_sleep());
+        wake.on_prepare_for_sleep(true);
+        assert!(wake.take_going_to_sleep());
+        assert!(!wake.take_going_to_sleep(), "a later grace must count down");
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        assert!(!wake.take_going_to_sleep(), "the resume came first");
+    }
+
+    /// A resume cuts the poll loop's wait short, so the first check after
+    /// it comes now and not one interval later.
+    #[test]
+    fn test_a_resume_wakes_a_sleeping_poll_loop() {
+        let wake = Arc::new(PollWake::default());
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let poll_loop = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                wake.wait(Duration::from_secs(3600));
+                done_tx.send(()).unwrap();
+            })
+        };
+        // Before the wait or during it, the resume ends the wait at once.
+        wake.on_prepare_for_sleep(false);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the poll loop slept on after the resume");
+        poll_loop.join().unwrap();
+        assert!(!wake.take_going_to_sleep());
+
+        // An event that came while the loop was checking ends the next wait
+        // at once.
+        wake.on_prepare_for_sleep(true);
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let poll_loop = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                wake.wait(Duration::from_secs(3600));
+                done_tx.send(()).unwrap();
+            })
+        };
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the poll loop slept through an event");
+        poll_loop.join().unwrap();
     }
 
     #[test]
