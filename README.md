@@ -382,6 +382,10 @@ The module runs plugkill as a hardened systemd service: restricted capabilities,
 
 It always passes `--socket-group`, set from `services.plugkill.socketGroup` (default `plugkill`). plugkill then chowns the socket to that group and sets it mode 0660, so the group is the intended way to reach the socket without root. The module ships `/run/plugkill` at mode 0755, so group members can traverse it and connect. The socket's own 0660 mode and group ownership are what restrict access.
 
+The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff`, `swapon` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` and grants `CAP_IPC_LOCK` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon 120 s to stop.
+
+Each destruction path goes into `ReadWritePaths` with a `-` prefix, so a missing file does not stop the unit from starting. The parent directories stay read-only, so under this unit a shredded file is overwritten but its directory entry may remain, and a shredded folder is emptied but not removed. The unit runs with `PrivateTmp`, so a destruction path under `/tmp` or `/var/tmp` would name the daemon's own empty copy; the module refuses such a path at evaluation.
+
 Under the module, `melt_self` removes only the contents of the log directory: plugkill refuses to remove the config directory because the module passes a `/nix/store` config path, and it cannot remove its own binary because that is a read-only store path too.
 
 ### systemd on other distributions
@@ -409,14 +413,21 @@ After=multi-user.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/plugkill --config /etc/plugkill/config.toml --socket-group plugkill
-Restart=on-failure
+Restart=always
 RestartSec=5
+TimeoutStopSec=120
+OOMScoreAdjust=-1000
+LimitNOFILE=4096
+LimitMEMLOCK=infinity
 RuntimeDirectory=plugkill
 RuntimeDirectoryMode=0755
 Environment=RUST_LOG=info
 
 ProtectSystem=strict
 ReadWritePaths=/var/log/plugkill /run/plugkill
+# One line per entry in files_to_remove, folders_to_remove and swap_device.
+# Keep the "-": without it the unit does not start once one of them is gone.
+#ReadWritePaths=-/home/user/secrets.tar.gpg
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectKernelTunables=true

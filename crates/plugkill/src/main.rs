@@ -453,6 +453,9 @@ fn main() {
         }
     );
 
+    lock_memory();
+    check_swap_tools(&cfg);
+
     // Set up signal handling for clean exit
     let running = Arc::new(AtomicBool::new(true));
 
@@ -773,6 +776,7 @@ fn main() {
                         // have one keep it: re-baselining an armed bus would
                         // accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
+                        check_swap_tools(&cfg);
                         let mut bl = baselines.write().unwrap();
                         capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
                     }
@@ -1955,6 +1959,84 @@ fn build_sdcard_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) ->
     )
 }
 
+/// Keep every page of the daemon in RAM, so the kill path still runs when the
+/// device being pulled is the one the system pages from.
+fn lock_memory() {
+    lock_memory_with(memlock_unlimited(), || {
+        // SAFETY: mlockall takes only flags and touches no Rust-visible memory.
+        if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    });
+}
+
+/// MCL_FUTURE under a finite RLIMIT_MEMLOCK makes every later allocation past
+/// the limit fail, which aborts the daemon, possibly in the middle of a kill.
+/// So the lock is only taken when the limit is unlimited. Returns whether the
+/// memory is locked; a refusal never stops the daemon.
+fn lock_memory_with(limit_unlimited: bool, mlockall: impl FnOnce() -> std::io::Result<()>) -> bool {
+    if !limit_unlimited {
+        warn!(
+            "memory not locked: RLIMIT_MEMLOCK is finite (set LimitMEMLOCK=infinity); the kill path may be paged out"
+        );
+        return false;
+    }
+    match mlockall() {
+        Ok(()) => {
+            info!("memory locked (mlockall)");
+            true
+        }
+        Err(e) => {
+            warn!("mlockall failed, the kill path may be paged out: {e}");
+            false
+        }
+    }
+}
+
+fn memlock_unlimited() -> bool {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes only into the rlimit passed to it.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) };
+    rc == 0 && lim.rlim_cur == libc::RLIM_INFINITY
+}
+
+/// The programs `wipe_swap` runs by bare name.
+const SWAP_TOOLS: [&str; 3] = ["swapoff", "swapon", "dd"];
+
+/// Log at error each swap tool the kill sequence would fail to find, so a
+/// unit without them on its PATH says so at start and reload rather than at
+/// the kill.
+fn check_swap_tools(cfg: &config::Config) {
+    if !cfg.destruction.do_wipe_swap {
+        return;
+    }
+    for tool in missing_swap_tools(std::env::var_os("PATH").as_deref()) {
+        error!("do_wipe_swap is on but {tool} is not in PATH; the swap wipe will not run");
+    }
+}
+
+fn missing_swap_tools(path: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    // execvp's search list when PATH is unset.
+    let path = path.unwrap_or_else(|| std::ffi::OsStr::new("/bin:/usr/bin"));
+    SWAP_TOOLS
+        .into_iter()
+        .filter(|tool| {
+            !std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| {
+                    std::fs::metadata(dir.join(tool))
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2973,5 +3055,60 @@ mod tests {
             Some(sentinel_display_baseline()),
             "monitor mode must rearm the baseline to the fresh capture"
         );
+    }
+
+    #[test]
+    fn test_a_failing_mlockall_does_not_stop_the_daemon() {
+        let locked = lock_memory_with(true, || Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+        assert!(
+            !locked,
+            "a refused mlockall is reported and the caller carries on"
+        );
+    }
+
+    #[test]
+    fn test_mlockall_is_not_called_under_a_finite_memlock_limit() {
+        let locked = lock_memory_with(false, || panic!("mlockall must not run"));
+        assert!(!locked);
+    }
+
+    #[test]
+    fn test_a_successful_mlockall_reports_locked() {
+        assert!(lock_memory_with(true, || Ok(())));
+    }
+
+    #[test]
+    fn test_an_empty_path_reports_every_swap_tool_missing() {
+        assert_eq!(
+            missing_swap_tools(Some(std::ffi::OsStr::new(""))),
+            vec!["swapoff", "swapon", "dd"]
+        );
+    }
+
+    #[test]
+    fn test_swap_tools_on_the_path_report_nothing_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        for tool in SWAP_TOOLS {
+            let p = bin.path().join(tool);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([empty.path(), bin.path()]).unwrap();
+        assert!(missing_swap_tools(Some(&path)).is_empty());
+    }
+
+    #[test]
+    fn test_a_non_executable_swap_tool_counts_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        for tool in SWAP_TOOLS {
+            let p = bin.path().join(tool);
+            std::fs::write(&p, "").unwrap();
+            let mode = if tool == "dd" { 0o644 } else { 0o755 };
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
     }
 }

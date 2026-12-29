@@ -88,3 +88,6 @@ jobs:
       # entry and icon that postInstall lays down.
       - name: Package
         run: nix build .#gui
+
+      - name: NixOS module check
+        run: nix build .#checks.x86_64-linux.module
