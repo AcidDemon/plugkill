@@ -474,7 +474,21 @@ Lid state comes from devd's event socket at `/var/run/devd.pipe`, and devd runs 
 
 `nix develop` opens a shell with the Rust toolchain, pkg-config, GTK 4 and gtk4-layer-shell.
 
-To evaluate the flake from a checkout or a git worktree, use the flake reference `.` on the command line, as in `nix eval .#packages.x86_64-linux.default.drvPath`, and `builtins.getFlake "git+file://$PWD"` inside an expression. Both copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which is over 1.5 GiB after a build. Git sees uncommitted edits to tracked files, but a new file is left out until you `git add` it.
+To evaluate the flake from a checkout or a git worktree, use the flake reference `.`:
+
+```sh
+nix eval .#packages.x86_64-linux.default.drvPath
+```
+
+To call `builtins.getFlake`, pass it a `git+file` reference and add `--impure`. In the command below the shell fills in `$PWD`, because the expression is in double quotes:
+
+```sh
+nix eval --impure --expr "(builtins.getFlake \"git+file://$PWD\").packages.x86_64-linux.default.drvPath"
+```
+
+Nix does not expand `$PWD` itself, so in a `.nix` file write `builtins.getFlake ("git+file://" + builtins.getEnv "PWD")` and evaluate it with `--impure`.
+
+All of these copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which is over 1.5 GiB after a build. Nix includes uncommitted edits to tracked files, but leaves a new file out until you `git add` it.
 
 ## How it works
 
