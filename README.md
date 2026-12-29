@@ -492,7 +492,7 @@ nix eval --impure --expr "(builtins.getFlake \"git+file://$PWD\").packages.x86_6
 
 Nix does not expand `$PWD` itself, so in a `.nix` file write `builtins.getFlake ("git+file://" + builtins.getEnv "PWD")` and evaluate it with `--impure`.
 
-All of these copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which is over 1.5 GiB after a build. Nix includes uncommitted edits to tracked files, but leaves a new file out until you `git add` it.
+All of these copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which can exceed 1.5 GiB after a build and test run. Nix includes uncommitted edits to tracked files, but leaves a new file out until you `git add` it.
 
 ## How it works
 
