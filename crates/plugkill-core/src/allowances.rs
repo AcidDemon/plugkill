@@ -194,18 +194,21 @@ pub struct Allowance {
 }
 
 impl Allowance {
-    /// `None` when `now + ttl` does not fit on the clock.
+    /// Refuses a `ttl` whose deadline the clock cannot hold, where `now + ttl`
+    /// would panic.
     pub fn new(
         id: DeviceRef,
         granted_by: Grant,
         now: BootInstant,
         ttl: Option<Duration>,
-    ) -> Option<Self> {
-        let expires_at = match ttl {
-            Some(d) => Some(now.checked_add(d)?),
-            None => None,
-        };
-        Some(Self {
+    ) -> Result<Self, String> {
+        let expires_at = ttl
+            .map(|d| {
+                now.checked_add(d)
+                    .ok_or_else(|| format!("an expiry of {}s is out of range", d.as_secs()))
+            })
+            .transpose()?;
+        Ok(Self {
             id,
             expires_at,
             granted_by,
@@ -460,6 +463,20 @@ mod tests {
             active(&table, later).contains(&r("sdcard:abc")),
             "no expiry means no drop"
         );
+    }
+
+    /// W9: the daemon builds allowances with its state lock held, so an
+    /// expiry the clock cannot hold must be an error and not a panic.
+    #[test]
+    fn test_an_expiry_the_clock_cannot_hold_is_an_error() {
+        let error = Allowance::new(
+            r("usb:1d6b:0002"),
+            Grant::Promoted,
+            Instant::now(),
+            Some(Duration::from_secs(u64::MAX)),
+        )
+        .expect_err("an expiry past the end of the clock is refused");
+        assert!(error.contains("out of range"), "{error}");
     }
 
     /// C2: the deadline is warned about once, not on every poll.

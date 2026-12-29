@@ -2,7 +2,10 @@ use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::clock::BootInstant;
 use plugkill_core::state::DaemonMode;
 use std::collections::VecDeque;
+use std::convert::Infallible;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many violations the daemon remembers. Memory only, gone on restart.
@@ -207,32 +210,34 @@ impl DaemonState {
     /// platform cannot identify, and the caller treats the change as the
     /// violation it would otherwise be. `has_identity` is `DISPLAY_IDENTITY` at
     /// the poll loop; a parameter so the non-Linux refusal is testable (G12).
+    ///
+    /// An error when the window's expiry cannot be built. The window closes
+    /// then too, since it would fail the same way on every later device, and
+    /// the caller keeps the violation.
     pub fn admit_paired(
         &mut self,
         id: DeviceRef,
         name: Option<String>,
         now: BootInstant,
         has_identity: bool,
-    ) -> bool {
+    ) -> Result<bool, String> {
         let Some(window) = self.pairing.filter(|w| w.until > now) else {
-            return false;
+            return Ok(false);
         };
         if let Some(limit) = crate::socket::display_limit(&id, has_identity) {
             log::warn!("not admitting {}: {limit}", id.selector());
-            return false;
+            return Ok(false);
         }
         let selector = id.selector();
-        let Some(allowance) = Allowance::new(id, Grant::Paired, now, window.ttl) else {
-            log::warn!("not admitting {selector}: its expiry does not fit on the clock");
-            return false;
-        };
-        self.allowances.add(allowance.with_name(name.clone()));
         self.pairing = None;
+        let allowance = Allowance::new(id, Grant::Paired, now, window.ttl)
+            .map_err(|e| format!("cannot admit {selector}: {e}"))?;
+        self.allowances.add(allowance.with_name(name.clone()));
         log::info!(
             "paired {selector}{}, pairing window closed",
             name.as_deref().map_or(String::new(), |n| format!(" ({n})"))
         );
-        true
+        Ok(true)
     }
 
     /// The running grace period that expires first, with the bus it belongs
@@ -252,9 +257,86 @@ impl DaemonState {
     }
 }
 
+/// `std::sync::Mutex` without the panic on poison.
+///
+/// A thread that panics while holding a std lock poisons it, and every later
+/// `lock().unwrap()` panics too: one bad socket request took the poll loop
+/// down that way (W9). This one hands out the guard anyway and logs the first
+/// time it does. `lock()` keeps the std signature so call sites read the same,
+/// but its error is `Infallible`, so the `unwrap()` there cannot panic.
+pub struct Mutex<T> {
+    inner: std::sync::Mutex<T>,
+    poison_logged: AtomicBool,
+}
+
+impl<T> Mutex<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(value),
+            poison_logged: AtomicBool::new(false),
+        }
+    }
+
+    pub fn lock(&self) -> Result<MutexGuard<'_, T>, Infallible> {
+        Ok(self.inner.lock().unwrap_or_else(|poisoned| {
+            log_poison::<T>(&self.poison_logged);
+            poisoned.into_inner()
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+}
+
+/// `std::sync::RwLock` without the panic on poison, as `Mutex` above.
+pub struct RwLock<T> {
+    inner: std::sync::RwLock<T>,
+    poison_logged: AtomicBool,
+}
+
+impl<T> RwLock<T> {
+    pub fn new(value: T) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(value),
+            poison_logged: AtomicBool::new(false),
+        }
+    }
+
+    pub fn read(&self) -> Result<RwLockReadGuard<'_, T>, Infallible> {
+        Ok(self.inner.read().unwrap_or_else(|poisoned| {
+            log_poison::<T>(&self.poison_logged);
+            poisoned.into_inner()
+        }))
+    }
+
+    pub fn write(&self) -> Result<RwLockWriteGuard<'_, T>, Infallible> {
+        Ok(self.inner.write().unwrap_or_else(|poisoned| {
+            log_poison::<T>(&self.poison_logged);
+            poisoned.into_inner()
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+}
+
+fn log_poison<T>(logged: &AtomicBool) {
+    if !logged.swap(true, Ordering::Relaxed) {
+        log::error!(
+            "a thread panicked while holding the {} lock; carrying on with the state it left",
+            std::any::type_name::<T>()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::time::Duration;
 
     fn grace_at(now: BootInstant, secs: u64, reason: &str) -> Grace {
@@ -290,9 +372,13 @@ mod tests {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         window_open(&mut st, now, 60);
 
-        assert!(st.admit_paired(stick("5583"), Some("DataTraveler".to_string()), now, true));
-        assert!(
-            !st.admit_paired(stick("aaaa"), None, now, true),
+        assert_eq!(
+            st.admit_paired(stick("5583"), Some("DataTraveler".to_string()), now, true),
+            Ok(true)
+        );
+        assert_eq!(
+            st.admit_paired(stick("aaaa"), None, now, true),
+            Ok(false),
             "the window closed on the first admission"
         );
 
@@ -313,7 +399,7 @@ mod tests {
         window_open(&mut st, now, 60);
         let display: DeviceRef = "display:SAM:772d:811021873".parse().unwrap();
 
-        assert!(!st.admit_paired(display, None, now, false));
+        assert_eq!(st.admit_paired(display, None, now, false), Ok(false));
 
         assert!(st.allowances.is_empty());
         assert!(st.pairing.is_some(), "the window is not spent on a refusal");
@@ -326,7 +412,10 @@ mod tests {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         window_open(&mut st, now, 60);
 
-        assert!(!st.admit_paired(stick("5583"), None, after(now, 61), true));
+        assert_eq!(
+            st.admit_paired(stick("5583"), None, after(now, 61), true),
+            Ok(false)
+        );
 
         assert!(
             st.allowances.is_empty(),
@@ -346,6 +435,69 @@ mod tests {
         st.disarm_until = Some(after(now, 3600));
         assert!(!st.is_disarm_expired(after(now, 3599)));
         assert!(st.is_disarm_expired(after(now, 3600)));
+    }
+
+    /// W9: a window whose expiry the clock cannot hold panicked the poll
+    /// thread on the next new device. It admits nothing now and closes.
+    #[test]
+    fn test_a_window_whose_expiry_cannot_be_built_admits_nothing() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.pairing = Some(PairingWindow {
+            until: after(now, 60),
+            ttl: Some(Duration::from_secs(u64::MAX)),
+        });
+
+        let error = st
+            .admit_paired(stick("5583"), None, now, true)
+            .expect_err("an expiry past the end of the clock is an error");
+
+        assert!(error.contains("usb:0781:5583"), "{error}");
+        assert!(st.allowances.is_empty());
+        assert!(
+            st.pairing.is_none(),
+            "a window that cannot admit anything closes"
+        );
+    }
+
+    /// W9: a socket handler that panicked with the state lock held poisoned
+    /// it, and the poll loop died on its next `lock().unwrap()`. What the poll
+    /// loop does with the lock on every pass has to keep working.
+    #[test]
+    fn test_a_poisoned_state_lock_still_hands_out_the_state() {
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        let handler = Arc::clone(&state);
+        let died = std::thread::spawn(move || {
+            let _held = handler.lock().unwrap();
+            panic!("a socket handler panicking with the state lock held");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(state.is_poisoned(), "the lock under test is poisoned");
+
+        state.lock().unwrap().last_poll = Some(Instant::now());
+        let st = state.lock().unwrap();
+        assert!(st.armed);
+        assert!(st.last_poll.is_some(), "the write went through");
+    }
+
+    /// The config and baselines locks: a panic poisons them while it holds
+    /// the write side, and both sides have to keep working.
+    #[test]
+    fn test_a_poisoned_rwlock_still_reads_and_writes() {
+        let lock = Arc::new(RwLock::new(7));
+        let writer = Arc::clone(&lock);
+        let died = std::thread::spawn(move || {
+            let _held = writer.write().unwrap();
+            panic!("a thread panicking with the write side held");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(lock.is_poisoned(), "the lock under test is poisoned");
+
+        assert_eq!(*lock.read().unwrap(), 7);
+        *lock.write().unwrap() = 8;
+        assert_eq!(*lock.read().unwrap(), 8);
     }
 
     /// I3. The history is bounded and the oldest entry is the one that goes.
