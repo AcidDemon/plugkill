@@ -172,7 +172,7 @@ mod freebsd {
             }
         };
 
-        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+        let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
         if sock < 0 {
             warn!("cannot open socket for SIOCGIFMEDIA");
             return NetworkSnapshot { interfaces };
