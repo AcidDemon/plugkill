@@ -1,6 +1,7 @@
 //! Peer addresses, resolved off the kill path. Background threads look up
-//! each hostname at start and every minute. A fan-out only reads the last
-//! good answer and never waits for DNS.
+//! each hostname at start and every minute, and sooner while a hostname has
+//! no answer yet. A fan-out only reads the last good answer and never waits
+//! for DNS.
 
 use crate::config::PeerConfig;
 use log::{error, info, warn};
@@ -12,6 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 const REFRESH: Duration = Duration::from_secs(60);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
 
 static ANSWERS: LazyLock<Answers> = LazyLock::new(Answers::default);
 
@@ -32,15 +34,28 @@ pub fn start(peers: &[PeerConfig]) {
         let spawned = thread::Builder::new()
             .name("resolve".to_string())
             .spawn(move || {
+                let mut wait = Duration::ZERO;
                 loop {
                     let found = lookup.to_socket_addrs().map(Iterator::collect);
                     answers().update(&lookup, found);
-                    thread::sleep(REFRESH);
+                    wait = next_wait(!answers().get(&lookup).is_empty(), wait);
+                    thread::sleep(wait);
                 }
             });
         if let Err(e) = spawned {
             error!("cannot start the lookup thread, '{address}' gets no KILL: {e}");
         }
+    }
+}
+
+/// How long to wait before the next lookup. Until a hostname has an answer,
+/// for example while the network comes up at boot, retry after 1 s and
+/// double the wait up to the refresh interval.
+fn next_wait(has_answer: bool, previous: Duration) -> Duration {
+    if has_answer {
+        REFRESH
+    } else {
+        (previous * 2).clamp(FIRST_RETRY, REFRESH)
     }
 }
 
@@ -87,6 +102,24 @@ mod tests {
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn lookup_without_an_answer_retries_sooner() {
+        let mut wait = Duration::ZERO;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            wait = next_wait(false, wait);
+            waits.push(wait.as_secs());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[test]
+    fn lookup_with_an_answer_waits_the_refresh_interval() {
+        assert_eq!(next_wait(true, Duration::ZERO), REFRESH);
+        assert_eq!(next_wait(true, FIRST_RETRY), REFRESH);
+        assert_eq!(next_wait(true, REFRESH), REFRESH);
     }
 
     #[test]
