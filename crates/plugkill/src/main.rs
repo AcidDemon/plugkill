@@ -3848,6 +3848,7 @@ mod tests {
                 &baselines,
                 &state,
                 move || at,
+                false,
             )
         };
 
@@ -3886,6 +3887,7 @@ mod tests {
                 &baselines,
                 &state,
                 move || at,
+                false,
             )
         };
 
@@ -3918,7 +3920,14 @@ mod tests {
         let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
         let t0 = BootInstant::now();
         let check = |reading: LidState, at: BootInstant| {
-            check_lid_violation_with(move || reading, &config, &baselines, &state, move || at)
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
         };
 
         assert_eq!(check(LidState::Unknown, t0), None);
@@ -3960,6 +3969,7 @@ mod tests {
                     &baselines,
                     &state,
                     BootInstant::now,
+                    false,
                 )
             };
             let case = format!("mode={mode:?} dry_run={dry_run}");
@@ -4001,6 +4011,7 @@ mod tests {
                 &baselines,
                 &state,
                 BootInstant::now,
+                false,
             )
         };
 
