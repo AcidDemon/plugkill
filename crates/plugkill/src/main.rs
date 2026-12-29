@@ -498,11 +498,11 @@ fn main() {
     let no_allowances = HashSet::new();
     let usb_whitelist = build_usb_whitelist(&cfg, &no_allowances);
     if !usb_whitelist.devices().is_empty() {
-        info!("USB whitelist:");
+        info!("USB whitelist: {} entries", usb_whitelist.devices().len());
         let mut entries: Vec<_> = usb_whitelist.devices().iter().collect();
         entries.sort_by_key(|&(id, _)| (id.vendor_id.clone(), id.product_id.clone()));
         for (id, count) in entries {
-            info!("  {id} (max count: {count})");
+            log::debug!("  {id} (max count: {count})");
         }
     }
 
@@ -515,11 +515,14 @@ fn main() {
 
     let tb_whitelist = build_thunderbolt_whitelist(&cfg, &no_allowances);
     if !tb_whitelist.devices().is_empty() {
-        info!("Thunderbolt whitelist:");
+        info!(
+            "Thunderbolt whitelist: {} entries",
+            tb_whitelist.devices().len()
+        );
         let mut ids: Vec<_> = tb_whitelist.devices().iter().collect();
         ids.sort_by_key(|id| id.unique_id.clone());
         for id in ids {
-            info!("  {id}");
+            log::debug!("  {id}");
         }
     }
 
@@ -532,11 +535,14 @@ fn main() {
 
     let sd_whitelist = build_sdcard_whitelist(&cfg, &no_allowances);
     if !sd_whitelist.devices().is_empty() {
-        info!("SD card whitelist:");
+        info!(
+            "SD card whitelist: {} entries",
+            sd_whitelist.devices().len()
+        );
         let mut ids: Vec<_> = sd_whitelist.devices().iter().collect();
         ids.sort_by_key(|id| id.serial.clone());
         for id in ids {
-            info!("  {id}");
+            log::debug!("  {id}");
         }
     }
 
