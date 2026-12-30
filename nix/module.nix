@@ -177,9 +177,6 @@ in
     };
   };
 
-  # For lid monitoring, set services.logind.lidSwitchIgnoreInhibited = false
-  # so that plugkill's delay inhibitor is respected by logind.
-
   config = lib.mkIf cfg.enable {
     assertions = [
       {
