@@ -449,7 +449,36 @@ fn put_bus<B, W>(
     })
 }
 
+/// The first start time later than `written_at`, by name. A grace period
+/// counts from its start, so a start in the future would put off the kill
+/// until then. The ends may be later: `disarm_until`, `learn_until`, the end of
+/// a pairing window and `expires_at`.
+fn start_after_written(s: &SavedState) -> Option<String> {
+    let late = |t: Option<BootInstant>| t.is_some_and(|t| t > s.written_at);
+    if late(s.power_unplug_at) {
+        return Some("power_unplug_at".to_owned());
+    }
+    if late(s.network_link_down_at) {
+        return Some("network_link_down_at".to_owned());
+    }
+    if late(s.lid_close_at) {
+        return Some("lid_close_at".to_owned());
+    }
+    s.allowances
+        .iter()
+        .find(|a| a.granted_at > s.written_at)
+        .map(|a| {
+            format!(
+                "the granted_at of allowance {:?}",
+                cut(&a.id.selector(), 24)
+            )
+        })
+}
+
 fn to_wire(s: &SavedState) -> Result<Wire, PersistError> {
+    if let Some(what) = start_after_written(s) {
+        return Err(not_writable(format!("{what} is later than written_at")));
+    }
     let b = &s.buses;
     let buses = WireBuses {
         usb: put_bus(&b.usb, |snap| {
@@ -853,7 +882,7 @@ fn from_wire(w: Wire) -> Result<SavedState, PersistError> {
         display: get_bus(b.display, get_display)?,
         display_ignore: get_ids("[display] ignore", b.display_ignore, MAX_SETTING_ENTRIES)?,
     };
-    Ok(SavedState {
+    let state = SavedState {
         boot_id,
         written_at: get_time(w.written_at)?,
         buses,
@@ -880,7 +909,11 @@ fn from_wire(w: Wire) -> Result<SavedState, PersistError> {
         network_link_down_at: get_opt_time(w.network_link_down_at)?,
         lid_close_at: get_opt_time(w.lid_close_at)?,
         power_trigger_once_fired: w.power_trigger_once_fired,
-    })
+    };
+    if let Some(what) = start_after_written(&state) {
+        return Err(bad(format!("{what} is later than written_at")));
+    }
+    Ok(state)
 }
 
 fn get_display(d: WireDisplay) -> Result<DisplaySnapshot, PersistError> {
@@ -1136,7 +1169,7 @@ mod tests {
             power_unplug_at: Some(at(NOW - 3)),
             network_link_down_at: Some(at(NOW - 2)),
             lid_close_at: Some(BootInstant::from_duration(Duration::new(
-                NOW - 1,
+                NOW - 2,
                 999_999_999,
             ))),
             power_trigger_once_fired: true,
@@ -1273,7 +1306,7 @@ mod tests {
                 }),
                 expires_at: Some(far),
                 granted_by: Grant::Promoted,
-                granted_at: far,
+                granted_at: s.written_at,
                 name: Some(name(i)),
                 warned: false,
             })
@@ -1761,6 +1794,82 @@ mod tests {
         assert!(matches!(decode(&bytes), Err(PersistError::FromTheFuture)));
         s.written_at = now();
         assert!(decode(&encode_state(&s).unwrap()).is_ok());
+    }
+
+    /// Each start time in turn set to `written_at` plus `by`.
+    fn with_late_starts(by: Duration) -> Vec<(&'static str, SavedState)> {
+        let base = full_state();
+        let late = base.written_at.checked_add(by).unwrap();
+        let mut power = base.clone();
+        power.power_unplug_at = Some(late);
+        let mut network = base.clone();
+        network.network_link_down_at = Some(late);
+        let mut lid = base.clone();
+        lid.lid_close_at = Some(late);
+        let mut granted = base.clone();
+        granted.allowances[1].granted_at = late;
+        vec![
+            ("power_unplug_at", power),
+            ("network_link_down_at", network),
+            ("lid_close_at", lid),
+            ("granted_at", granted),
+        ]
+    }
+
+    #[test]
+    fn test_a_start_time_at_written_at_loads_and_one_ns_later_is_refused() {
+        for (what, state) in with_late_starts(Duration::ZERO) {
+            assert_eq!(
+                decode(&encode_state(&state).unwrap()).unwrap(),
+                state,
+                "{what} at written_at"
+            );
+        }
+        // Built by hand, since the writer refuses these.
+        let base = json(&full_state());
+        let written = full_state().written_at.to_duration();
+        let late = serde_json::json!({
+            "secs": written.as_secs(),
+            "nanos": written.subsec_nanos() + 1,
+        });
+        for path in [
+            "/power_unplug_at",
+            "/network_link_down_at",
+            "/lid_close_at",
+            "/allowances/1/granted_at",
+        ] {
+            let mut v = base.clone();
+            set_at(&mut v, path, late.clone());
+            match decode_value(&v) {
+                Err(PersistError::Malformed(why)) => {
+                    assert!(why.contains("later than written_at"), "{path}: {why}")
+                }
+                other => panic!("{path} 1 ns after written_at: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_the_writer_refuses_a_start_time_later_than_written_at() {
+        for (what, state) in with_late_starts(Duration::from_nanos(1)) {
+            match encode_state(&state) {
+                Err(PersistError::NotWritable(why)) => {
+                    assert!(why.contains("later than written_at"), "{what}: {why}")
+                }
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    /// The ends may be later than `written_at`: they are deadlines.
+    #[test]
+    fn test_ends_later_than_written_at_load() {
+        let s = full_state();
+        assert!(s.disarm_until.unwrap() > s.written_at);
+        assert!(s.learn_until.unwrap() > s.written_at);
+        assert!(s.pairing.unwrap().until > s.written_at);
+        assert!(s.allowances[0].expires_at.unwrap() > s.written_at);
+        assert_round_trip(&s, Some(&boot_id(7)));
     }
 
     #[test]

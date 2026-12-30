@@ -525,6 +525,23 @@ fn format_status(data: &serde_json::Value) -> String {
     if data.get("kill_started").and_then(|v| v.as_bool()) == Some(true) {
         out.push("Kill:       started, the machine is going down".to_string());
     }
+    // An older daemon sends neither field and gets no line.
+    let str_of = |key: &str| data.get(key).and_then(|v| v.as_str());
+    if data.get("state_saved").and_then(|v| v.as_bool()) == Some(false) {
+        let why = str_of("state_not_saved_reason").unwrap_or("not saved");
+        out.push(format!("Saved:      {why}"));
+    }
+    let start_reason = str_of("state_start_reason").unwrap_or("");
+    match str_of("state_start") {
+        Some("loaded") => out.push("Started:    from the saved state".to_string()),
+        Some("unreadable") => out.push(format!(
+            "Started:    with fresh baselines, the saved state was not loaded: {start_reason}"
+        )),
+        Some("fresh") if start_reason != "no saved state" => {
+            out.push(format!("Started:    with fresh baselines: {start_reason}"))
+        }
+        _ => {}
+    }
     if let Some(pending) = data.get("pending_violation").filter(|v| v.is_object()) {
         let bus = pending
             .get("bus")
@@ -1124,6 +1141,46 @@ mod tests {
             "{started}"
         );
         assert!(!idle.contains("Kill:"), "{idle}");
+    }
+
+    #[test]
+    fn test_format_status_says_what_the_start_did_and_when_the_state_is_not_saved() {
+        let reason = "not saved: a crash now starts with a fresh baseline: disk full";
+        let out = format_status(&serde_json::json!({
+            "armed": true,
+            "state_saved": false,
+            "state_not_saved_reason": reason,
+            "state_start": "unreadable",
+            "state_start_reason": "malformed: expected value",
+        }));
+        assert!(out.contains(&format!("Saved:      {reason}")), "{out}");
+        assert!(
+            out.contains("the saved state was not loaded: malformed: expected value"),
+            "{out}"
+        );
+
+        let loaded = format_status(&serde_json::json!({
+            "armed": true, "state_saved": true, "state_start": "loaded",
+        }));
+        assert!(
+            loaded.contains("Started:    from the saved state"),
+            "{loaded}"
+        );
+        assert!(!loaded.contains("Saved:"), "{loaded}");
+
+        for quiet in [
+            serde_json::json!({"armed": true}),
+            serde_json::json!({
+                "armed": true, "state_saved": true,
+                "state_start": "fresh", "state_start_reason": "no saved state",
+            }),
+        ] {
+            let out = format_status(&quiet);
+            assert!(
+                !out.contains("Saved:") && !out.contains("Started:"),
+                "{out}"
+            );
+        }
     }
 
     /// The four shapes the spec writes out (D1). `for_secs` is optional, so

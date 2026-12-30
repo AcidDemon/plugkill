@@ -3,8 +3,9 @@
 //! An allowance names one device on one bus, the same identity the config
 //! whitelist for that bus already matches on, so the daemon can consult it at
 //! the point it consults the config and there is no second acceptance path.
-//! The table is memory only and never written to disk, so a restart is a clean
-//! slate. Spec A1, A2, A5.
+//! The daemon saves the table in its state file, so a crash keeps it, and
+//! removes that file at a deliberate stop, which starts with an empty table.
+//! Spec A1, A2, A5.
 //!
 //! Nothing here reads the clock. Matching and sweeping take `now` from the
 //! caller, which keeps expiry testable without sleeping.
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use crate::clock::BootInstant;
 use crate::edid::EdidId;
+use crate::persist::MAX_ALLOWANCES;
 use crate::sdcard::SdCardDeviceId;
 use crate::thunderbolt::ThunderboltDeviceId;
 use crate::usb::UsbDeviceId;
@@ -260,6 +262,22 @@ impl Allowance {
     }
 }
 
+/// `AllowanceTable::add` refused a new device: the table is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableFull;
+
+impl fmt::Display for TableFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the allowance table is full: it holds {MAX_ALLOWANCES}, the most the saved state \
+             can carry; revoke one first"
+        )
+    }
+}
+
+impl std::error::Error for TableFull {}
+
 /// The daemon's allowance table.
 // ponytail: a Vec, scanned linearly. A table holds a handful of entries; if it
 // ever holds thousands, key it by DeviceRef in a HashMap.
@@ -274,11 +292,22 @@ impl AllowanceTable {
     }
 
     /// Add one, replacing any existing allowance for the same device and
-    /// returning what it replaced.
-    pub fn add(&mut self, allowance: Allowance) -> Option<Allowance> {
-        let old = self.remove(&allowance.id);
+    /// returning what it replaced. A new device is refused once the table
+    /// holds `MAX_ALLOWANCES`, the most the state file can save. A device that
+    /// is already in the table is always replaced.
+    pub fn add(&mut self, allowance: Allowance) -> Result<Option<Allowance>, TableFull> {
+        let at = self.entries.iter().position(|a| a.id == allowance.id);
+        if at.is_none() && self.is_full() {
+            return Err(TableFull);
+        }
+        let old = at.map(|i| self.entries.remove(i));
         self.entries.push(allowance);
-        old
+        Ok(old)
+    }
+
+    /// Whether `add` refuses a new device.
+    pub fn is_full(&self) -> bool {
+        self.entries.len() >= MAX_ALLOWANCES
     }
 
     /// Drop the allowance for one device. Spec C6.
@@ -375,12 +404,14 @@ mod tests {
         let mono_before = std::time::Instant::now();
         let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(grant(
-            r("usb:1d6b:0002"),
-            Grant::Paired,
-            t0,
-            Some(Duration::from_secs(600)),
-        ));
+        table
+            .add(grant(
+                r("usb:1d6b:0002"),
+                Grant::Paired,
+                t0,
+                Some(Duration::from_secs(600)),
+            ))
+            .unwrap();
 
         let resumed = after(t0, 7200);
         assert!(mono_before.elapsed() < Duration::from_secs(600));
@@ -484,13 +515,17 @@ mod tests {
     fn test_sweep_drops_expired_and_reports_them() {
         let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(grant(
-            r("usb:1d6b:0002"),
-            Grant::Paired,
-            t0,
-            Some(Duration::from_secs(60)),
-        ));
-        table.add(grant(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table
+            .add(grant(
+                r("usb:1d6b:0002"),
+                Grant::Paired,
+                t0,
+                Some(Duration::from_secs(60)),
+            ))
+            .unwrap();
+        table
+            .add(grant(r("sdcard:abc"), Grant::Promoted, t0, None))
+            .unwrap();
 
         let later = after(t0, 61);
         assert!(active(&table, after(t0, 59)).contains(&r("usb:1d6b:0002")));
@@ -528,13 +563,17 @@ mod tests {
     fn test_an_approaching_expiry_warns_once() {
         let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(grant(
-            r("usb:1d6b:0002"),
-            Grant::Paired,
-            t0,
-            Some(Duration::from_secs(90)),
-        ));
-        table.add(grant(r("sdcard:abc"), Grant::Promoted, t0, None));
+        table
+            .add(grant(
+                r("usb:1d6b:0002"),
+                Grant::Paired,
+                t0,
+                Some(Duration::from_secs(90)),
+            ))
+            .unwrap();
+        table
+            .add(grant(r("sdcard:abc"), Grant::Promoted, t0, None))
+            .unwrap();
 
         let ahead = Duration::from_secs(60);
         assert!(
@@ -558,8 +597,12 @@ mod tests {
     fn test_add_replaces_and_remove_takes_one() {
         let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(grant(r("usb:1d6b:0002"), Grant::Paired, t0, None));
-        let old = table.add(grant(r("usb:1d6b:0002"), Grant::Promoted, t0, None));
+        table
+            .add(grant(r("usb:1d6b:0002"), Grant::Paired, t0, None))
+            .unwrap();
+        let old = table
+            .add(grant(r("usb:1d6b:0002"), Grant::Promoted, t0, None))
+            .unwrap();
         assert_eq!(old.map(|a| a.granted_by), Some(Grant::Paired));
         assert_eq!(table.len(), 1);
 
@@ -569,17 +612,46 @@ mod tests {
         assert_eq!(table.clear(), 0);
     }
 
+    /// The 257th device is refused and the table keeps its 256. A device
+    /// already in the table still replaces its old allowance.
+    #[test]
+    fn test_a_full_table_refuses_a_new_device_and_replaces_an_old_one() {
+        let t0 = BootInstant::now();
+        let mut table = AllowanceTable::new();
+        let pci = |i: usize| r(&format!("pci:0000:{:02x}:{:02x}.0", i / 32, i % 32));
+        for i in 0..MAX_ALLOWANCES {
+            table.add(grant(pci(i), Grant::Paired, t0, None)).unwrap();
+        }
+        assert_eq!(table.len(), 256);
+        assert!(table.is_full());
+
+        let refused = table
+            .add(grant(r("usb:1d6b:0002"), Grant::Promoted, t0, None))
+            .unwrap_err();
+        assert!(refused.to_string().contains("256"), "{refused}");
+        assert_eq!(table.len(), 256);
+        assert!(table.iter().all(|a| a.id != r("usb:1d6b:0002")));
+
+        let old = table
+            .add(grant(pci(7), Grant::Promoted, t0, None))
+            .expect("a device already in the table is replaced");
+        assert_eq!(old.map(|a| a.granted_by), Some(Grant::Paired));
+        assert_eq!(table.len(), 256);
+    }
+
     /// Spec G11: identity, not port.
     #[test]
     fn test_display_matches_the_monitor_not_the_connector() {
         let t0 = BootInstant::now();
         let mut table = AllowanceTable::new();
-        table.add(grant(
-            r("display:SAM:772d:811021873"),
-            Grant::Paired,
-            t0,
-            None,
-        ));
+        table
+            .add(grant(
+                r("display:SAM:772d:811021873"),
+                Grant::Paired,
+                t0,
+                None,
+            ))
+            .unwrap();
 
         // The same panel, read from another port: same EDID, different name
         // padding, still allowed.
