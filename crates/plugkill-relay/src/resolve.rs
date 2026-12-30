@@ -8,7 +8,7 @@ use log::{error, info, warn};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, ToSocketAddrs};
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,9 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 
 static ANSWERS: LazyLock<Answers> = LazyLock::new(Answers::default);
 
+/// Looks up one `host:port`.
+pub(crate) type Lookup = Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
 /// The answers this process sends to.
 pub fn answers() -> &'static Answers {
     &ANSWERS
@@ -26,21 +29,32 @@ pub fn answers() -> &'static Answers {
 
 /// Start one lookup thread per peer hostname. IPv4 literals need none.
 pub fn start(peers: &[PeerConfig]) {
+    start_with(
+        peers,
+        Arc::new(|address: &str| address.to_socket_addrs().map(Iterator::collect)),
+    );
+}
+
+/// [`start`] with `lookup` in place of the system resolver.
+pub(crate) fn start_with(peers: &[PeerConfig], lookup: Lookup) {
     let hostnames: HashSet<&String> = peers
         .iter()
         .flat_map(|p| &p.addresses)
         .filter(|a| a.parse::<SocketAddrV4>().is_err())
         .collect();
     for address in hostnames {
-        let lookup = address.clone();
+        answers().first_lookup_started(address);
+        let name = address.clone();
+        let lookup = Arc::clone(&lookup);
         let spawned = thread::Builder::new()
             .name("resolve".to_string())
             .spawn(move || {
                 let mut wait = Duration::ZERO;
                 let mut last_warning: Option<Instant> = None;
+                let mut first = true;
                 loop {
-                    let found = lookup.to_socket_addrs().map(Iterator::collect);
-                    match answers().update(&lookup, found) {
+                    let found = lookup(&name);
+                    match answers().update(&name, found) {
                         Ok(()) => last_warning = None,
                         Err(why) => {
                             if last_warning.is_none_or(|t| t.elapsed() >= WARN_EVERY) {
@@ -49,12 +63,17 @@ pub fn start(peers: &[PeerConfig]) {
                             }
                         }
                     }
-                    wait = next_wait(!answers().get(&lookup).is_empty(), wait);
+                    if first {
+                        answers().first_lookup_finished(&name);
+                        first = false;
+                    }
+                    wait = next_wait(!answers().get(&name).is_empty(), wait);
                     thread::sleep(wait);
                 }
             });
         if let Err(e) = spawned {
             error!("cannot start the lookup thread, '{address}' gets no KILL: {e}");
+            answers().first_lookup_finished(address);
         }
     }
 }
@@ -71,9 +90,13 @@ fn next_wait(has_answer: bool, previous: Duration) -> Duration {
     }
 }
 
-/// The last good IPv4 answer for each hostname.
+/// The last good IPv4 answer for each hostname, and the hostnames whose first
+/// lookup has not finished.
 #[derive(Default)]
-pub struct Answers(RwLock<HashMap<String, Vec<SocketAddr>>>);
+pub struct Answers {
+    table: RwLock<HashMap<String, Vec<SocketAddr>>>,
+    first_pending: Mutex<HashSet<String>>,
+}
 
 impl Answers {
     /// Where to send for `address`: the address itself if it is an IPv4
@@ -82,8 +105,27 @@ impl Answers {
         if let Ok(addr) = address.parse::<SocketAddrV4>() {
             return vec![addr.into()];
         }
-        let table = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let table = self.table.read().unwrap_or_else(|e| e.into_inner());
         table.get(address).cloned().unwrap_or_default()
+    }
+
+    /// Whether the first lookup [`start`] began for `address` is still
+    /// running. Once it has finished, with an answer or without one, the
+    /// next lookup of a hostname without an answer comes `FIRST_RETRY`
+    /// later.
+    pub fn first_lookup_pending(&self, address: &str) -> bool {
+        let pending = self.first_pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.contains(address)
+    }
+
+    fn first_lookup_started(&self, address: &str) {
+        let mut pending = self.first_pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.insert(address.to_string());
+    }
+
+    fn first_lookup_finished(&self, address: &str) {
+        let mut pending = self.first_pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.remove(address);
     }
 
     /// Record a lookup. A failure or an answer without an IPv4 address
@@ -107,7 +149,7 @@ impl Answers {
                 "'{address}' has no IPv4 address, keeping the last answer"
             ));
         }
-        let mut table = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.table.write().unwrap_or_else(|e| e.into_inner());
         if table.get(address) != Some(&ipv4) {
             info!("'{address}' resolves to {ipv4:?}");
             table.insert(address.to_string(), ipv4);
@@ -119,6 +161,7 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
 
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -212,5 +255,69 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(answers().get(&address), [addr("127.0.0.1:17654")]);
+    }
+
+    /// Start a lookup of `address` that gives `found` once the returned
+    /// sender sends or is dropped. Returns when the lookup has begun.
+    fn held_lookup(address: &str, found: io::Result<Vec<SocketAddr>>) -> mpsc::Sender<()> {
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let (entered, inside) = mpsc::channel::<()>();
+        let entered = Mutex::new(entered);
+        let found = Mutex::new(Some(found));
+        start_with(
+            &[PeerConfig {
+                name: "held".to_string(),
+                pubkey: String::new(),
+                addresses: vec![address.to_string(), "127.0.0.1:17657".to_string()],
+            }],
+            Arc::new(move |_: &str| {
+                let _ = entered.lock().unwrap().send(());
+                let _ = released.lock().unwrap().recv();
+                found
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| Err(io::Error::other("asked twice")))
+            }),
+        );
+        inside
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the lookup did not begin");
+        release
+    }
+
+    fn wait_until_not_pending(address: &str) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while answers().first_lookup_pending(address) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn hostname_is_pending_until_its_first_lookup_answers() {
+        let address = "pending-answer.test:17655";
+        let release = held_lookup(address, Ok(vec![addr("127.0.0.1:17655")]));
+
+        assert!(answers().first_lookup_pending(address));
+        assert!(!answers().first_lookup_pending("127.0.0.1:17657"));
+        release.send(()).unwrap();
+        wait_until_not_pending(address);
+
+        assert!(!answers().first_lookup_pending(address));
+        assert_eq!(answers().get(address), [addr("127.0.0.1:17655")]);
+    }
+
+    #[test]
+    fn hostname_is_pending_until_its_first_lookup_fails() {
+        let address = "pending-fail.test:17656";
+        let release = held_lookup(address, Err(io::Error::other("no such host")));
+
+        assert!(answers().first_lookup_pending(address));
+        release.send(()).unwrap();
+        wait_until_not_pending(address);
+
+        assert!(!answers().first_lookup_pending(address));
+        assert!(answers().get(address).is_empty());
     }
 }

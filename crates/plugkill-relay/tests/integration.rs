@@ -1,5 +1,11 @@
 use base64::prelude::*;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tempfile::NamedTempFile;
 
 #[test]
@@ -91,6 +97,105 @@ fn relay_config(body: &str) -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, config)
 }
 
+/// A `--trigger` test's config, with its plugkill socket in the temp directory.
+fn trigger_relay_config(body: &str) -> (tempfile::TempDir, PathBuf, FakePlugkill) {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key.priv");
+    std::fs::write(&key, BASE64_STANDARD.encode([7u8; 32])).unwrap();
+    let socket = dir.path().join("plugkill.sock");
+    let fake = FakePlugkill::start(&socket);
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[general]\nprivate_key_file = \"{}\"\nplugkill_socket = \"{}\"\n{body}",
+            key.display(),
+            socket.display()
+        ),
+    )
+    .unwrap();
+    (dir, config, fake)
+}
+
+struct FakePlugkill {
+    connections: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl FakePlugkill {
+    fn start(path: &Path) -> FakePlugkill {
+        let listener = UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        let handle = thread::spawn(move || {
+            let answer = serde_json::json!({
+                "ok": true,
+                "data": {"kill_started": true, "dry_run": false},
+            });
+            while !stopped.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_nonblocking(false);
+                let mut line = String::new();
+                let _ = BufReader::new(&stream).read_line(&mut line);
+                let _ = writeln!(&stream, "{answer}");
+            }
+        });
+        FakePlugkill {
+            connections,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FakePlugkill {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn fake_plugkill_answers_any_request_and_keeps_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("plugkill.sock");
+    let fake = FakePlugkill::start(&socket);
+    let expected = serde_json::json!({
+        "ok": true,
+        "data": {"kill_started": true, "dry_run": false},
+    });
+    let ask = |bytes: &[u8]| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.write_all(bytes).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        BufReader::new(&stream).read_line(&mut answer).unwrap();
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+    };
+
+    assert_eq!(ask(b"\xff\xfe not utf8 or json\n"), expected);
+    assert_eq!(ask(b"not json\n"), expected);
+    assert_eq!(
+        ask(b"{\"command\":\"kill\",\"reason\":\"test\"}\n"),
+        expected
+    );
+    assert_eq!(fake.connections(), 3);
+}
+
 fn peer_at(addr: std::net::SocketAddr) -> String {
     format!(
         "\n[retry]\nack_timeout_ms = 10\nmax_retries = 0\nretry_deadline_secs = 0\n\n\
@@ -105,7 +210,7 @@ fn relay() -> assert_cmd::Command {
 
 #[test]
 fn trigger_with_no_peer_to_send_to_exits_non_zero() {
-    let (_dir, config) = relay_config("listen_only = true\n");
+    let (_dir, config, fake) = trigger_relay_config("listen_only = true\n");
     let out = relay()
         .args(["--trigger", "test", "--peers-only", "--config"])
         .arg(&config)
@@ -114,11 +219,12 @@ fn trigger_with_no_peer_to_send_to_exits_non_zero() {
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     assert!(stderr.contains("went to no one"), "{stderr}");
     assert!(!stderr.contains("all peers acknowledged"), "{stderr}");
+    assert_eq!(fake.connections(), 0, "the trigger asked plugkill");
 }
 
 #[test]
 fn trigger_with_a_peerless_config_is_refused() {
-    let (_dir, config) = relay_config("");
+    let (_dir, config, fake) = trigger_relay_config("");
     let out = relay()
         .args(["--trigger", "test", "--peers-only", "--config"])
         .arg(&config)
@@ -126,6 +232,7 @@ fn trigger_with_a_peerless_config_is_refused() {
         .failure();
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
     assert!(stderr.contains("no peer has an address"), "{stderr}");
+    assert_eq!(fake.connections(), 0, "the trigger asked plugkill");
 }
 
 #[test]
@@ -133,7 +240,7 @@ fn dry_run_trigger_sends_nothing() {
     let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     peer.set_read_timeout(Some(std::time::Duration::from_millis(500)))
         .unwrap();
-    let (_dir, config) = relay_config(&peer_at(peer.local_addr().unwrap()));
+    let (_dir, config, fake) = trigger_relay_config(&peer_at(peer.local_addr().unwrap()));
     let mut buf = [0u8; 2048];
 
     relay()
@@ -142,6 +249,7 @@ fn dry_run_trigger_sends_nothing() {
         .assert()
         .success();
     assert!(peer.recv(&mut buf).is_err(), "a dry run sent a datagram");
+    assert_eq!(fake.connections(), 0, "the dry run asked plugkill");
 
     // The same command without --dry-run reaches the peer, and exits
     // non-zero because the peer never ACKs.
@@ -151,6 +259,7 @@ fn dry_run_trigger_sends_nothing() {
         .assert()
         .failure();
     assert!(peer.recv(&mut buf).is_ok(), "the KILL did not arrive");
+    assert_eq!(fake.connections(), 0, "the trigger asked plugkill");
 }
 
 #[test]

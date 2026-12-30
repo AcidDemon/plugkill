@@ -40,6 +40,33 @@ struct Out {
     readonly: gtk::Label,
 }
 
+/// What a pane was last filled from, kept to colour it again.
+enum Source {
+    Doc(highlight::Lang, String),
+    Diff(Vec<model::Line>),
+}
+
+impl Source {
+    fn markup(&self, palette: &highlight::Palette) -> String {
+        match self {
+            Source::Doc(lang, text) => highlight::markup(*lang, text, palette),
+            // A changed line keeps its B5 mark while it is coloured: the star
+            // is bold and the colour sits inside it (K3a).
+            Source::Diff(lines) => lines
+                .iter()
+                .map(|line| {
+                    highlight::diff_line_markup(
+                        highlight::Lang::Toml,
+                        &line.text,
+                        line.changed,
+                        palette,
+                    ) + "\n"
+                })
+                .collect(),
+        }
+    }
+}
+
 /// A code pane: the coloured text, the line numbers beside it, and the raw
 /// string the copy button hands over. The numbers live in a label of their
 /// own, so selecting or copying the code never picks them up (K3).
@@ -47,6 +74,8 @@ struct Pane {
     code: gtk::Label,
     gutter: gtk::Label,
     raw: Rc<RefCell<String>>,
+    /// What the code was last filled from, and the palette it is coloured in.
+    shown: RefCell<Option<(Source, highlight::Palette)>>,
 }
 
 impl Pane {
@@ -67,37 +96,43 @@ impl Pane {
             code,
             gutter,
             raw: Rc::new(RefCell::new(String::new())),
+            shown: RefCell::new(None),
         }
     }
 
     /// Fills the pane from one document: coloured code, a number per line,
     /// and the raw text kept aside for the clipboard.
-    fn set(&self, lang: highlight::Lang, text: &str) {
-        self.code.set_markup(&highlight::markup(lang, text));
+    fn set(&self, lang: highlight::Lang, text: &str, palette: highlight::Palette) {
         self.gutter
             .set_label(&highlight::gutter(text.lines().count()));
         *self.raw.borrow_mut() = text.to_string();
+        self.show(Source::Doc(lang, text.to_string()), palette);
     }
 
-    /// Fills the pane from the diff. A changed line keeps its B5 mark while
-    /// it is coloured: the star is bold and the colour sits inside it (K3a).
-    fn set_diff(&self, lines: &[model::Line]) {
-        let mut out = String::new();
-        for line in lines {
-            out.push_str(&highlight::diff_line_markup(
-                highlight::Lang::Toml,
-                &line.text,
-                line.changed,
-            ));
-            out.push('\n');
-        }
-        self.code.set_markup(&out);
+    /// Fills the pane from the diff.
+    fn set_diff(&self, lines: &[model::Line], palette: highlight::Palette) {
         self.gutter.set_label(&highlight::gutter(lines.len()));
         *self.raw.borrow_mut() = lines
             .iter()
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
+        self.show(Source::Diff(lines.to_vec()), palette);
+    }
+
+    fn show(&self, source: Source, palette: highlight::Palette) {
+        self.code.set_markup(&source.markup(&palette));
+        self.shown.replace(Some((source, palette)));
+    }
+
+    /// Colours the code again when `palette` is not the one it is in.
+    fn recolour(&self, palette: highlight::Palette) {
+        if let Some((source, used)) = self.shown.borrow_mut().as_mut()
+            && *used != palette
+        {
+            self.code.set_markup(&source.markup(&palette));
+            *used = palette;
+        }
     }
 
     /// The pane in its well: the numbers on the left, the code beside them,
@@ -115,6 +150,52 @@ impl Pane {
             .build();
         well.add_css_class("well");
         well
+    }
+}
+
+/// Six hidden labels, one per coloured token, that the stylesheet gives the
+/// syntax colours to (`.syn-key` and the rest). Markup cannot follow a theme,
+/// so the panes are coloured in what these resolve to. They sit in the panel
+/// because a label outside a window keeps the colours it was first given when
+/// the theme changes.
+struct Swatches {
+    comment: gtk::Label,
+    key: gtk::Label,
+    string: gtk::Label,
+    number: gtk::Label,
+    boolean: gtk::Label,
+    punctuation: gtk::Label,
+}
+
+impl Swatches {
+    fn new(parent: &gtk::Box) -> Self {
+        let swatch = |class: &str| {
+            let label = gtk::Label::new(None);
+            label.add_css_class(class);
+            label.set_visible(false);
+            parent.append(&label);
+            label
+        };
+        Self {
+            comment: swatch("syn-comment"),
+            key: swatch("syn-key"),
+            string: swatch("syn-string"),
+            number: swatch("syn-number"),
+            boolean: swatch("syn-boolean"),
+            punctuation: swatch("syn-punctuation"),
+        }
+    }
+
+    fn read(&self) -> highlight::Palette {
+        let colour = |label: &gtk::Label| gtk::prelude::WidgetExt::color(label);
+        highlight::Palette {
+            comment: colour(&self.comment),
+            key: colour(&self.key),
+            string: colour(&self.string),
+            number: colour(&self.number),
+            boolean: colour(&self.boolean),
+            punctuation: colour(&self.punctuation),
+        }
     }
 }
 
@@ -138,6 +219,8 @@ struct Ctx {
     /// Set while the controls are being filled, so a widget's own handler
     /// does not send that value back as an edit.
     syncing: Rc<Cell<bool>>,
+    /// The syntax colours last read off the swatches.
+    palette: Rc<Cell<highlight::Palette>>,
 }
 
 impl Ctx {
@@ -183,8 +266,13 @@ impl Ctx {
             true => String::new(),
             false => format!("{prefix}{text}"),
         };
-        self.out.toml.set(highlight::Lang::Toml, &pane(&out.toml));
-        self.out.nix.set(highlight::Lang::Nix, &pane(&out.nix));
+        let palette = self.palette.get();
+        self.out
+            .toml
+            .set(highlight::Lang::Toml, &pane(&out.toml), palette);
+        self.out
+            .nix
+            .set(highlight::Lang::Nix, &pane(&out.nix), palette);
         // The diff panes carry it too: they are selectable, and "as it is now"
         // over the defaults would otherwise read as the running config.
         let head: Vec<model::Line> = prefix
@@ -197,8 +285,12 @@ impl Ctx {
         let with_head = |lines: &[model::Line]| -> Vec<model::Line> {
             head.iter().cloned().chain(lines.iter().cloned()).collect()
         };
-        self.out.was.set_diff(&with_head(&out.loaded_lines));
-        self.out.now.set_diff(&with_head(&out.emitted_lines));
+        self.out
+            .was
+            .set_diff(&with_head(&out.loaded_lines), palette);
+        self.out
+            .now
+            .set_diff(&with_head(&out.emitted_lines), palette);
     }
 
     /// One line about what the last action refused to do, or nothing.
@@ -454,6 +546,7 @@ pub struct EditorPanel {
     root: gtk::Box,
     ctx: Ctx,
     attached: Attachments,
+    swatches: Swatches,
     /// The config path the editor last opened on, so a status every second
     /// does not re-read the file over a person's edits.
     path: RefCell<Option<String>>,
@@ -462,6 +555,7 @@ pub struct EditorPanel {
 impl EditorPanel {
     pub fn new(commands: async_channel::Sender<Command>) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        let swatches = Swatches::new(&root);
 
         let out = Rc::new(Out {
             origin: label(&["state-detail"]),
@@ -485,6 +579,7 @@ impl EditorPanel {
             read: Rc::new(Cell::new(false)),
             syncers: Rc::new(RefCell::new(Vec::new())),
             syncing: Rc::new(Cell::new(false)),
+            palette: Rc::new(Cell::new(swatches.read())),
         };
         let attached: Attachments = Rc::new(RefCell::new(None));
 
@@ -496,6 +591,7 @@ impl EditorPanel {
             root,
             ctx,
             attached,
+            swatches,
             path: RefCell::new(None),
         });
         // Defaults on screen until a status says which file the daemon loaded.
@@ -587,6 +683,14 @@ impl Panel for EditorPanel {
     }
 
     fn update(&self, data: &PanelData) {
+        // Markup keeps the colours it was made in, so this is where a theme
+        // change, or an edit to the user's own gtk.css, reaches the panes.
+        let palette = self.swatches.read();
+        self.ctx.palette.set(palette);
+        let out = &self.ctx.out;
+        for pane in [&out.toml, &out.nix, &out.was, &out.now] {
+            pane.recolour(palette);
+        }
         // The names and the nesting the tables show come from the devices
         // reply (K1, K2). Redrawn only when it says something new: a redraw
         // every second would take a half-made click with it.
@@ -904,6 +1008,7 @@ fn build_output(root: &gtk::Box, out: &Rc<Out>, commands: &async_channel::Sender
     let foot = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let reload = gtk::Button::with_label("Reload the daemon's own config file");
     reload.add_css_class("bigbtn");
+    reload.add_css_class("suggested-action");
     reload.set_halign(gtk::Align::Start);
     let commands = commands.clone();
     reload.connect_clicked(move |_| {
