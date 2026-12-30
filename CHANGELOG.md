@@ -49,13 +49,13 @@ change between minor versions, and any such change is listed here.
   half of `deadline_secs` has passed, 15 seconds by default, so that the
   kill commands and the swap wipe still get their turn, and the log names
   each listed path that was not finished. At the deadline plugkill tries
-  the `poweroff` command last, after the ways to power off that start no
-  program: on Linux `reboot(2)` power-off, sysrq and `reboot(2)` autoboot.
+  the power-off command last, after the ways to power off that start no
+  program: `reboot(2)` power-off, sysrq on Linux, and `reboot(2)` autoboot.
 - The steps of a kill have limits of their own. `sync` and `swapoff` are
   given up after 5 minutes each and each `dd` run of the swap wipe after
   30 minutes, and a kill command keeps its 30 seconds. The kill then goes
-  on with the next step. With the deadline on, the deadline comes first,
-  so these limits show only with `deadline_secs = 0`.
+  on with the next step. With the default deadline of 30 seconds the
+  deadline comes first. A longer deadline does not lift these limits.
 - A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
   is in, and a kill that pass starts runs to its end. A second signal ends
   the daemon at once, unless a kill has started. Stopping while armed logs
@@ -78,23 +78,29 @@ change between minor versions, and any such change is listed here.
 - Linux: a power, network or lid grace period that is counting down when
   the machine goes to sleep fires, and so does a lid close that suspends
   the machine. A suspend that no check saw before the machine slept still
-  ends a grace period at the first check after the resume, and a lid that
-  this check is the first to see closed fires without a grace period,
-  where it used to start one. A grace period fires at logind's suspend
-  signal even when logind then calls the suspend off. After a resume
-  plugkill checks at once. With `[network] policy = "kill"` and a
-  `grace_secs` above 0, a suspend mostly ends in a kill at the resume: the
-  network manager takes the link down before the machine sleeps, and the
-  check at the resume comes before the link is back.
-- Linux: a kill that has started blocks sleep. A kill that starts on the
-  way to sleep has only logind's `InhibitDelayMaxSec`, 5 seconds by
-  default, before the machine sleeps. What is left of it runs after the
-  resume, and until then the keys stay in memory. With
-  `general.relay_socket` set, up to 300 ms of that time go to the notice
-  for the relay. If the whole kill has to run before the sleep, raise
-  `InhibitDelayMaxSec` in `logind.conf`. A reload that switches lid
-  monitoring on takes the sleep inhibitor, which needed a restart before.
-  FreeBSD has no logind and behaves as before.
+  ends a grace period at the first check after the resume: a lid grace
+  period always, and a power or network one if the cable is still out or
+  the link still down then. A lid that this check is the first to see
+  closed fires without a grace period, where it used to start one. A grace
+  period fires at logind's suspend signal even when logind then calls the
+  suspend off. After a resume plugkill checks at once. With
+  `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly
+  ends in a kill at the resume: the network manager takes the link down
+  before the machine sleeps, and the check at the resume comes before the
+  link is back.
+- Linux: a kill that has started blocks sleep. With `watch_lid` on,
+  plugkill holds logind's delay inhibitor the whole time, so every suspend
+  waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill
+  that starts on the way to sleep has only that long before the machine
+  sleeps. What is left of it runs after the resume, and until then the
+  keys stay in memory. With `general.relay_socket` set, up to 300 ms
+  of that time go to the notice for the relay. If the whole kill has to
+  run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`, and
+  every suspend then waits that long. With `watch_lid` off, logind does
+  not wait for such a kill, which then runs after the resume, and raising
+  `InhibitDelayMaxSec` changes nothing. A reload that switches `watch_lid`
+  on takes the delay inhibitor, which needed a restart before. FreeBSD has
+  no logind and behaves as before.
 - With `[network] policy = "kill"` and an empty `network.interfaces`, a
   physical link that comes up after the baseline is watched from then on,
   such as a dock's Ethernet port, USB tethering or Wi-Fi switched on later.
@@ -134,13 +140,6 @@ change between minor versions, and any such change is listed here.
   reload that lowers protection logs a warning for each such change, such
   as `reload switched dry_run on`, `reload stopped watching USB` or
   `reload switched the kill deadline off`.
-- Under systemd, plugkill takes `NOTIFY_SOCKET` out of its environment at
-  start, so the kill commands and the other programs it starts no longer
-  get it. A watchdog ping waits for systemd for 1 second at most. Before, a
-  full notify queue could hold the poll loop for as long as it stayed full.
-  When the message that extends the watchdog for a kill does not go
-  through at once, the kill starts all the same, and a thread sends the
-  message again until it is taken.
 - NixOS module: the plugkill unit has `Restart=always`, a watchdog of 30
   seconds, 120 s to stop and `LimitCORE=0`, is exempt from the OOM killer,
   and lets plugkill lock its memory. It puts `swapoff` and `dd` on the
@@ -156,6 +155,15 @@ change between minor versions, and any such change is listed here.
   `Restart=always`, `WatchdogSec=30` with `NotifyAccess=main` and
   `WatchdogSignal=SIGKILL`, `LimitCORE=0`, `TimeoutStopSec=120`,
   `OOMScoreAdjust=-1000`, `LimitNOFILE=4096` and `LimitMEMLOCK=infinity`.
+- Under systemd, plugkill pings the watchdog on every round of its poll
+  loop, disarmed or not, so that a unit with `WatchdogSec` restarts a
+  daemon whose poll loop is stuck. A ping waits for systemd for 1 second
+  at most. When a kill starts, plugkill moves the watchdog's limit a day
+  out, so that the watchdog does not end the kill. When that message does not go
+  through at once, the kill starts all the same, and a thread sends it
+  again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
+  environment at start, so the kill commands and the other programs it
+  starts do not get it.
 - FreeBSD rc scripts: the output of plugkill and plugkill-relay goes to
   syslog at `authpriv`, so to `/var/log/auth.log`, which only root can
   read. Before, it went to the console. `service plugkill status` and
@@ -163,15 +171,16 @@ change between minor versions, and any such change is listed here.
   `plugkill_flags`, `plugkill_relay_flags` and a `flags=` override of
   `service -E` reach the program. The new `plugkill_socket_group` names
   the group for `--socket-group`.
-- The test suite needs `dbus-daemon` on the `PATH`: the tests of the
-  suspend watch fail without it. The flake adds `dbus` to the check
+- On Linux the test suite needs `dbus-daemon` on the `PATH`: the tests of
+  the suspend watch fail without it. The flake adds `dbus` to the check
   inputs; packagers who run the tests elsewhere need it as well.
 - plugkill tells plugkill-relay when a kill starts, over the relay's new
   `general.notify_socket`, so the peers hear of a kill in enforce mode. The
   relay no longer polls plugkill's status, and its
   `general.poll_interval_ms` and `services.plugkill-relay.pollIntervalMs`
-  are no longer used, though still accepted. Off NixOS, set
-  `general.relay_socket` in plugkill's config to the relay's
+  are no longer used. They are still accepted from 50 to 10000, as before,
+  and a value outside that range still keeps the relay from starting. Off
+  NixOS, set `general.relay_socket` in plugkill's config to the relay's
   `notify_socket`, by default `/run/plugkill-relay/notify.sock`, or
   `/var/run/plugkill-relay/notify.sock` on FreeBSD. Without it the peers do
   not hear of a kill that starts on this machine. The NixOS module sets it
@@ -192,8 +201,9 @@ change between minor versions, and any such change is listed here.
   non-zero when no peer has an address. When a peer is given by hostname,
   it waits before it sends until the first lookup of every peer hostname
   has finished, 1 second at most; with IP addresses only nothing changes.
-  A peer whose hostname has no answer by then gets the KILL on a retry,
-  and none when the command powers the machine off directly.
+  A peer whose hostname has no answer by then gets the KILL on a retry if
+  the name gets an answer before `retry_deadline_secs` runs out, and none
+  when the command powers the machine off directly.
 - A relay that gets a KILL from a peer powers the machine off directly when
   plugkill there runs in dry run, or does not report the kill as started
   within 2 seconds, or within `sleep_ms` plus 1 second when that is
@@ -206,8 +216,6 @@ change between minor versions, and any such change is listed here.
   with the default config, and 1 second at most, while the relay sends the
   KILL to its peers up to `max_retries + 1` times. That holds for
   `plugkill-relay --trigger` and for a relay that gets a KILL from a peer.
-  Before, each peer got one datagram before the power-off, and from a
-  relay that passed a peer's KILL on, possibly none.
 - plugkill-relay refuses a config in which no peer has an address, unless
   `general.listen_only = true` allows it; a peer with an address still gets
   KILLs then. A peer address needs a port from 1 to 65535. An IPv6 literal
@@ -313,9 +321,9 @@ change between minor versions, and any such change is listed here.
   signal but SIGKILL ends the daemon. Before, a failed power-off ended the
   daemon with an error, and only SIGINT and SIGTERM were ignored during
   the kill.
-- A power, lid or link state that plugkill cannot read no longer starts a
-  grace period and no longer ends one. Before, an unknown reading ended a
-  grace period that was counting down, which held off the kill.
+- A power, lid or link state that plugkill cannot read no longer ends a
+  grace period that is counting down. Before, an unknown reading ended it,
+  which held off the kill.
 - Linux: the `online` value of a mains supply decides whether AC is
   connected. A battery's status counts only when there is no mains supply,
   and the battery of a device such as a mouse never counts. Before, any
@@ -324,7 +332,7 @@ change between minor versions, and any such change is listed here.
   watched once the capture works, with a warning once a minute at most
   until then. Before, a Thunderbolt, SD card or PCI bus whose baseline
   failed, or a USB bus whose baseline failed on reload or re-arm, stayed
-  unmonitored until the next re-arm or restart.
+  unmonitored until the next re-arm, reload or restart.
 - A logind or, on FreeBSD, a `pciconf` that does not answer no longer
   holds the poll loop: plugkill gives up on it after 2 seconds.
 - The swap wipe keeps a swap file and its size. On Linux `swap_device` can
@@ -337,7 +345,7 @@ change between minor versions, and any such change is listed here.
   and a target of size 0 are refused before `dd` starts. The kill then
   logs `swap wipe failed: ...` at error and goes on with no swap
   overwritten. A `dd` that fails is logged the same way. Before, a `dd`
-  that failed on a partition was reported as a wiped swap.
+  that failed was not reported as a failure.
 - `plugkill --revoke` takes a PCI selector in the FreeBSD form, such as
   `pci:pci0:1:0:0`, and a Linux selector whose domain has five to eight hex
   digits, such as `pci:10000:01:00.0` for a device behind a VMD
@@ -378,7 +386,7 @@ change between minor versions, and any such change is listed here.
   out while the machine sleeps. Before, their time stood still during a
   suspend, so a disarm with ten minutes left when the lid closed still had
   ten minutes at the resume.
-- plugkill-relay no longer starts when the folder of its `notify_socket`
+- plugkill-relay does not start when the folder of its `notify_socket`
   belongs to another user or gives other users any access, because that
   user could put a socket of their own in its place. The folder must have
   mode 0700 and belong to the user the relay runs as, and the error names
