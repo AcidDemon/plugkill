@@ -2329,6 +2329,8 @@ mod tests {
             assert_eq!(places.take(Some(0)), Ok(()));
         }
         assert_eq!(places.take(Some(0)), Err(Full::All));
+        places.give_back(Some(0));
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
     }
 
     /// Root has no share of one user to run out of.

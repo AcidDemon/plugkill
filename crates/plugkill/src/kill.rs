@@ -2260,6 +2260,77 @@ mod tests {
         );
     }
 
+    /// Outside a dry run, the block on sleep is asked for before the relay
+    /// hears of the kill, so a suspend during the notice finds it in place.
+    #[test]
+    fn test_the_kill_sequence_blocks_sleep_before_notifying_the_relay() {
+        use std::os::unix::net::UnixListener;
+        const NAME: &str =
+            "kill::tests::test_the_kill_sequence_blocks_sleep_before_notifying_the_relay";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let marker = dir.join("block-sleep-ran");
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.general.relay_socket = Some(dir.join("notify.sock"));
+            config.destruction.do_sync = false;
+            assert!(config.destruction.files_to_remove.is_empty());
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &CheckingPowerOff,
+                &|| fs::write(&marker, b"ran").unwrap(),
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let marker = dir.path().join("block-sleep-ran");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let relay = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let notice = relay_notify::read_notice(&stream).unwrap();
+            let block_sleep_ran = marker.exists();
+            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
+            Some((notice, block_sleep_ran))
+        });
+
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let relayed = relay.join().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(POWERED_OFF),
+            "child: {out:?}\n{stdout}"
+        );
+        let (notice, block_sleep_ran) = relayed.expect("no notice reached the relay");
+        assert_eq!(notice.event, "kill");
+        assert_eq!(notice.reason, "test violation");
+        assert!(!notice.dry_run);
+        assert!(
+            block_sleep_ran,
+            "the relay was told before the sleep block was asked for"
+        );
+    }
+
     struct NoPowerOff;
 
     impl PowerOff for NoPowerOff {
@@ -2366,11 +2437,16 @@ mod tests {
     /// blocked, to keep a core dump out of the control case), and exits 0 if
     /// it is still alive. Returns the raw wait status.
     fn signal_self_in_forked_child(block: bool) -> libc::c_int {
-        // SAFETY: the child makes only async-signal-safe calls (sigprocmask
-        // via pthread_sigmask, getpid, kill, _exit) and never returns.
+        // SAFETY: the child makes only async-signal-safe calls (signal,
+        // sigprocmask via pthread_sigmask, getpid, kill, _exit) and never
+        // returns.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
+            // A parent started under `nohup` has SIGHUP ignored; the control
+            // below needs the default action to see SIGHUP end the child.
+            // SAFETY: signal is async-signal-safe.
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
             let signals: &[libc::c_int] = if block {
                 if block_all_signals().is_err() {
                     // SAFETY: _exit is async-signal-safe and ends the child.
