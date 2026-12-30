@@ -158,6 +158,10 @@ window.plugkill-dashboard .foot > button {
 .lamp.on {
   background-color: @success_color;
 }
+/* Switched on, but a change there is not killed for: the learning hue. */
+.lamp.warn {
+  background-color: @warning_color;
+}
 .tile-icon {
   color: inherit;
 }

@@ -4,10 +4,12 @@ use crate::commands::DISARM_PRESETS;
 use crate::icons;
 use crate::status::format_uptime;
 use crate::status::{Devices, Status, TrayState};
+use plugkill_core::ipc::BusState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
-    /// Armed, learning or dry run: pick a disarm duration.
+    /// Any state with a running daemon that is not disarmed or about to
+    /// kill: pick a disarm duration.
     Presets,
     /// Disarmed: a ring that empties towards re-arming.
     Countdown { secs_left: u64, total_secs: u64 },
@@ -21,12 +23,21 @@ pub enum Body {
     Down { message: String },
 }
 
+/// A tile's lamp: green while the bus is watched, amber while it is switched
+/// on but `monitor_only` or `no_baseline`, unlit while it is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lamp {
+    On,
+    Warn,
+    Off,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tile {
     pub icon: &'static str,
     pub name: &'static str,
     pub value: String,
-    pub watched: bool,
+    pub lamp: Lamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +56,16 @@ pub struct Model {
 }
 
 pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
-    let (title, detail) = state.title_and_detail(status);
+    let (title, detail) = state.title_and_detail();
     let pill = match state {
         TrayState::Down { .. } => ("offline", "pill-down"),
         TrayState::Disarmed { .. } => ("disarmed", "pill-disarmed"),
         TrayState::KillPending { .. } => ("kill pending", "pill-pending"),
         TrayState::DryRun => ("dry run", "pill-learning"),
         TrayState::Learning => ("learn", "pill-learning"),
+        TrayState::Pairing { .. } => ("pairing", "pill-learning"),
+        TrayState::Degraded { .. } => ("degraded", "pill-learning"),
+        TrayState::Starting => ("starting", "pill-learning"),
         TrayState::Armed => ("enforce", "pill-armed"),
     };
     let body = match state {
@@ -106,7 +120,11 @@ pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
                     name
                 },
                 value: tile_value(s, key, on),
-                watched: on,
+                lamp: match s.bus_state(key) {
+                    Some(BusState::MonitorOnly | BusState::NoBaseline) => Lamp::Warn,
+                    _ if on => Lamp::On,
+                    _ => Lamp::Off,
+                },
             })
             .collect();
         let violations = match s.violations_logged {
@@ -159,9 +177,15 @@ fn bus_icon(key: &str) -> &'static str {
     }
 }
 
-/// What a bus reads: its count or live state when watched, "off" when it is
-/// not. The menu shows the same wording.
+/// What a bus reads: its count or live state when watched, its `bus_states`
+/// value when it is switched on but not watched, "off" when it is switched
+/// off. The menu shows the same wording.
 pub fn tile_value(s: &Status, key: &str, watched: bool) -> String {
+    match s.bus_state(key) {
+        Some(BusState::MonitorOnly) => return "monitor only".into(),
+        Some(BusState::NoBaseline) => return "no baseline".into(),
+        _ => {}
+    }
     if !watched {
         return "off".into();
     }
@@ -346,20 +370,20 @@ mod tests {
                 icon: "plugkill-bus-usb-symbolic",
                 name: "USB",
                 value: "7".into(),
-                watched: true
+                lamp: Lamp::On
             }
         );
         assert!(m.tiles.contains(&Tile {
             icon: "plugkill-bus-power-symbolic",
             name: "Power",
             value: "on AC".into(),
-            watched: true
+            lamp: Lamp::On
         }));
         assert!(m.tiles.contains(&Tile {
             icon: "plugkill-bus-display-symbolic",
             name: "Display",
             value: "off".into(),
-            watched: false
+            lamp: Lamp::Off
         }));
         assert_eq!(m.footer, "Up 2h 7m\n1 violation");
     }
@@ -437,13 +461,13 @@ mod tests {
             icon: "plugkill-bus-network-symbolic",
             name: "Network",
             value: "2 down".into(),
-            watched: true
+            lamp: Lamp::On
         }));
         assert!(m.tiles.contains(&Tile {
             icon: "plugkill-bus-lid-symbolic",
             name: "Lid",
             value: "closed".into(),
-            watched: true
+            lamp: Lamp::On
         }));
     }
 
@@ -452,5 +476,97 @@ mod tests {
         assert_eq!(clock(252), "4:12");
         assert_eq!(clock(5), "0:05");
         assert_eq!(clock(3600), "60:00");
+    }
+
+    /// Every bus watched and polled: the state the dashboard derives itself.
+    fn watching_all(extra: serde_json::Value) -> Status {
+        let mut s = serde_json::json!({
+            "last_poll_ms_ago": 180, "usb_watching": true, "usb_devices": 7,
+            "pci_watching": true, "pci_devices": 23,
+            "bus_states": {
+                "usb": "watching", "thunderbolt": "off", "sdcard": "off", "power": "off",
+                "network": "off", "lid": "off", "pci": "watching", "display": "off"
+            }
+        });
+        s.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        status(s)
+    }
+
+    #[test]
+    fn test_learn_mode_says_why_in_the_header() {
+        let s = watching_all(serde_json::json!({"mode": "learn", "violations_logged": 3}));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(m.icon, "plugkill-learning-symbolic");
+        assert_eq!(m.title, "Learning");
+        assert_eq!(m.detail, "violations are logged, nothing is killed");
+        assert_eq!(m.pill, ("learn", "pill-learning"));
+        assert_eq!(m.mode_learn, Some(true));
+        assert_eq!(m.footer, "Up 2h 7m\n3 violations");
+    }
+
+    /// A bus switched on with policy `monitor` is listed with its state, and
+    /// it does not count as watched.
+    #[test]
+    fn test_a_monitor_only_bus_degrades_and_shows_its_state() {
+        let s = watching_all(serde_json::json!({
+            "power_watching": true, "power_state": "ac",
+            "bus_states": {
+                "usb": "watching", "thunderbolt": "off", "sdcard": "off", "power": "monitor_only",
+                "network": "off", "lid": "off", "pci": "no_baseline", "display": "off"
+            }
+        }));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(m.icon, "plugkill-learning-symbolic");
+        assert_eq!(m.title, "Degraded");
+        assert_eq!(
+            m.detail,
+            "changes on Power supply are only logged, no baseline for PCI"
+        );
+        assert_eq!(m.pill, ("degraded", "pill-learning"));
+        assert_eq!(m.watching, "Watching 1 of 8");
+        let tiles: Vec<(&str, &str, Lamp)> = m
+            .tiles
+            .iter()
+            .map(|t| (t.name, t.value.as_str(), t.lamp))
+            .collect();
+        assert_eq!(
+            tiles,
+            [
+                ("USB", "7", Lamp::On),
+                ("Thunderbolt", "off", Lamp::Off),
+                ("SD card", "off", Lamp::Off),
+                ("Power", "monitor only", Lamp::Warn),
+                ("Network", "off", Lamp::Off),
+                ("Lid", "off", Lamp::Off),
+                ("PCI", "no baseline", Lamp::Warn),
+                ("Display", "off", Lamp::Off),
+            ]
+        );
+    }
+
+    /// An older daemon sends no `bus_states`: the tiles follow the config
+    /// flags as before and nothing reads as degraded.
+    #[test]
+    fn test_a_reply_without_bus_states_still_renders() {
+        let s = status(serde_json::json!({
+            "last_poll_ms_ago": 180, "usb_watching": true, "usb_devices": 7,
+            "pci_watching": true, "pci_devices": 23
+        }));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(
+            (m.title.as_str(), m.pill),
+            ("Armed", ("enforce", "pill-armed"))
+        );
+        assert_eq!(m.watching, "Watching 2 of 8");
+        let lit: Vec<(&str, &str)> = m
+            .tiles
+            .iter()
+            .filter(|t| t.lamp == Lamp::On)
+            .map(|t| (t.name, t.value.as_str()))
+            .collect();
+        assert_eq!(lit, [("USB", "7"), ("PCI", "23")]);
+        assert!(m.tiles.iter().all(|t| t.lamp != Lamp::Warn));
     }
 }
