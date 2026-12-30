@@ -354,7 +354,7 @@ mod tests {
                 secs_left: 5,
             },
             TrayState::DryRun,
-            TrayState::Learning,
+            TrayState::Learning { secs_left: None },
             TrayState::Pairing { secs_left: 42 },
             TrayState::Degraded {
                 buses: vec![("PCI", plugkill_core::ipc::BusState::MonitorOnly)],

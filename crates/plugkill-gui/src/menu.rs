@@ -146,7 +146,7 @@ pub fn build(state: &TrayState, status: Option<&Status>, notice: Option<&str>) -
         // disarmed or pending daemon in enforce mode kills nothing, so the row
         // stays neutral rather than wearing the armed green.
         icon: match state {
-            TrayState::Learning | TrayState::DryRun => "shield-learn",
+            TrayState::Learning { .. } | TrayState::DryRun => "shield-learn",
             TrayState::Armed => "shield-enforce",
             _ => "shield",
         },
@@ -233,7 +233,7 @@ fn disarm_presets(label: &str, add: u64, icon: &'static str) -> Entry {
 fn state_icon(state: &TrayState) -> &'static str {
     match state {
         TrayState::Armed => "armed",
-        TrayState::Learning
+        TrayState::Learning { .. }
         | TrayState::DryRun
         | TrayState::Pairing { .. }
         | TrayState::Degraded { .. }
@@ -331,7 +331,7 @@ mod tests {
         // each row that differs from the last menu, once a second.
         let states = [
             TrayState::Armed,
-            TrayState::Learning,
+            TrayState::Learning { secs_left: None },
             TrayState::DryRun,
             TrayState::Disarmed { secs_left: 60 },
             TrayState::KillPending {
@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn test_mode_radio_reflects_learn_and_violations_are_listed() {
         let s = status(serde_json::json!({"mode": "learn", "violations_logged": 3}));
-        let entries = build(&TrayState::Learning, Some(&s), None);
+        let entries = build(&TrayState::Learning { secs_left: None }, Some(&s), None);
         let radio = entries
             .iter()
             .find_map(|e| match e {
@@ -428,6 +428,19 @@ mod tests {
             .expect("mode submenu");
         assert!(matches!(radio, Entry::Radio { selected: 1, .. }));
         assert!(entries.contains(&Entry::Info("3 violations logged".into())));
+    }
+
+    #[test]
+    fn test_the_header_says_when_a_timed_learn_mode_ends() {
+        let s = status(serde_json::json!({"mode": "learn", "learn_remaining_secs": 3123}));
+        let entries = build(&TrayState::from_status(Some(&s)), Some(&s), None);
+        assert_eq!(
+            entries[0],
+            Entry::Header {
+                text: "Learning, nothing is killed, enforces again in 52m 3s".into(),
+                icon: "learning"
+            }
+        );
     }
 
     #[test]
@@ -597,7 +610,10 @@ mod tests {
         );
         let learn = status(serde_json::json!({"mode": "learn"}));
         assert_eq!(
-            icon_of(&build(&TrayState::Learning, Some(&learn), None), "Mode"),
+            icon_of(
+                &build(&TrayState::Learning { secs_left: None }, Some(&learn), None),
+                "Mode"
+            ),
             "shield-learn"
         );
         // Dry run enforces nothing, so it reads as learn, not as armed.

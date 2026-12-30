@@ -70,6 +70,7 @@ struct Fake {
     dry_run: bool,
     stalled: bool,
     disarm_until: Option<Instant>,
+    learn_until: Option<Instant>,
     pending_until: Option<Instant>,
     started: Instant,
 }
@@ -93,11 +94,13 @@ impl Fake {
             dry_run: false,
             stalled: false,
             disarm_until: None,
+            learn_until: None,
             pending_until: None,
             started: now,
         };
         match state {
             "armed" => {}
+            // No deadline, as with --learn-mode. Learn from armed counts down.
             "learning" => fake.learn = true,
             "dry-run" => fake.dry_run = true,
             "disarmed" => {
@@ -122,6 +125,12 @@ impl Fake {
         {
             self.armed = true;
             self.disarm_until = None;
+        }
+        if let Some(until) = self.learn_until
+            && until <= now
+        {
+            self.learn = false;
+            self.learn_until = None;
         }
         // A grace that runs out starts over, so the countdown can be watched.
         if let Some(until) = self.pending_until
@@ -161,6 +170,7 @@ impl Fake {
             "mode": if self.learn { "learn" } else { "enforce" },
             "uptime_secs": UPTIME_BASE + self.started.elapsed().as_secs(),
             "disarm_remaining_secs": secs_left(self.disarm_until),
+            "learn_remaining_secs": secs_left(self.learn_until),
             "usb_devices": 7,
             "thunderbolt_devices": 1,
             "sdcard_devices": 0,
@@ -278,8 +288,23 @@ impl Fake {
             Some("violations") => {
                 return json!({"ok": true, "data": {"violations": self.violations()}});
             }
-            Some("learn") => self.learn = true,
-            Some("enforce") => self.learn = false,
+            // The daemon leaves a learn mode without a deadline as it is.
+            Some("learn") if self.learn && self.learn_until.is_none() => {}
+            Some("learn") => {
+                let secs = request
+                    .get("timeout_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3600);
+                if !(1..=3600).contains(&secs) {
+                    return json!({"ok": false, "error": "timeout_secs must be between 1 and 3600"});
+                }
+                self.learn = true;
+                self.learn_until = Some(Instant::now() + Duration::from_secs(secs));
+            }
+            Some("enforce") => {
+                self.learn = false;
+                self.learn_until = None;
+            }
             Some("reload") => {}
             Some("pair") => {
                 let secs = request
