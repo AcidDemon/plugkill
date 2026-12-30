@@ -347,6 +347,10 @@ change between minor versions, and any such change is listed here.
 - With `[lid] policy = "monitor"`, every lid close and every lid open is
   logged. Before, only the first close was, and a reload to
   `policy = "kill"` after it left the lid check off with the lid open.
+- A reload that changes the power or lid policy from `monitor` to one that
+  kills takes that baseline at the reload. Before, the check compared with
+  the last reading under `monitor`, so a cable pulled, or a lid closed,
+  just before the reload could kill.
 - A kill that has started no longer ends with the daemon exiting while the
   machine stays up. When a way to power off fails, plugkill tries the next
   one, and starts over after the last. From the start of the kill no

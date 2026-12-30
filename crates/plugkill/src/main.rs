@@ -711,6 +711,7 @@ fn main() {
 
     // Acquire sleep inhibitor if lid monitoring is enabled
     let mut sleep_inhibitor = if cfg.general.watch_lid {
+        warn_short_inhibit_delay(&cfg);
         take_sleep_inhibitor()
     } else {
         None
@@ -908,7 +909,7 @@ fn main() {
                         let lid_switched_on = new_cfg.general.watch_lid
                             && !config_arc.read().unwrap().general.watch_lid;
                         let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
-                        *config_arc.write().unwrap() = new_cfg;
+                        let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
                         info!("configuration reloaded successfully");
                         if lid_switched_on && sleep_inhibitor.is_none() {
                             sleep_inhibitor = take_sleep_inhibitor();
@@ -919,13 +920,24 @@ fn main() {
 
                         // A bus this reload switched on has no baseline yet and
                         // its checker short-circuits on None. Buses that already
-                        // have one keep it: re-baselining an armed bus would
-                        // accept whatever was plugged in since.
+                        // have one keep it, except power and lid when their
+                        // policy leaves monitor: re-baselining an armed bus
+                        // would accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
                         warn_monitor_only(&cfg);
                         check_swap_tools(&cfg);
+                        if cfg.general.watch_lid {
+                            warn_short_inhibit_delay(&cfg);
+                        }
                         let mut bl = baselines.write().unwrap();
-                        reload_baselines(&cfg, &mut bl, &daemon_state, &mut baseline_failures, now);
+                        reload_baselines(
+                            &old_cfg,
+                            &cfg,
+                            &mut bl,
+                            &daemon_state,
+                            &mut baseline_failures,
+                            now,
+                        );
                     }
                     Err(e) => {
                         error!("config reload failed: {e}");
@@ -941,8 +953,17 @@ fn main() {
         // The checkers hold read locks internally; the violation is processed
         // below with none of them held.
         let going_to_sleep = wake.take_going_to_sleep();
+        let resumed = wake.take_resumed();
+        let watch_lid = config_arc.read().unwrap().general.watch_lid;
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
+                release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
+                retake_after_resume(
+                    &mut sleep_inhibitor,
+                    resumed,
+                    watch_lid,
+                    take_sleep_inhibitor,
+                );
                 daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
                 ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
                 signals.unblocked(|| wake.wait(sleep_duration));
@@ -986,6 +1007,7 @@ fn main() {
         let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
 
         // Process violation outside of read locks
+        let mut kill = None;
         if let Some(violation) = violation {
             let description = violation.description.clone();
             let bus = violation.bus;
@@ -996,27 +1018,7 @@ fn main() {
                 &description,
                 &config_arc.read().unwrap(),
             ) {
-                // A real kill can run for minutes (shredding, swap wipe,
-                // commands with their own timeout) and pings nothing
-                // meanwhile. The watchdog must not abort it halfway.
-                let retry_socket = notify_socket.clone();
-                hold_watchdog_for_kill(
-                    config_arc.read().unwrap().general.dry_run,
-                    |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
-                    move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
-                    || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
-                );
-                kill::execute_kill_sequence(
-                    &config_arc.read().unwrap(),
-                    &cli.config,
-                    &description,
-                    &kill::SystemPowerOff,
-                    &block_sleep_for_kill,
-                    deadline.as_ref(),
-                );
-                if config_arc.read().unwrap().general.dry_run {
-                    warn!("[DRY RUN] continuing patrol");
-                }
+                kill = Some(description);
             } else if from_remote_kill {
                 // handle_kill checked the mode at the socket and answered
                 // ok:true, so the relay will not fall back to a poweroff. A
@@ -1028,6 +1030,42 @@ fn main() {
                 );
             }
         }
+
+        let dry_run = config_arc.read().unwrap().general.dry_run;
+        release_unless_killing(
+            &mut sleep_inhibitor,
+            going_to_sleep,
+            kill.is_some() && !dry_run,
+        );
+        if let Some(description) = kill {
+            // A real kill can run for minutes (shredding, swap wipe,
+            // commands with their own timeout) and pings nothing
+            // meanwhile. The watchdog must not abort it halfway.
+            let retry_socket = notify_socket.clone();
+            hold_watchdog_for_kill(
+                dry_run,
+                |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
+                move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+                || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+            );
+            kill::execute_kill_sequence(
+                &config_arc.read().unwrap(),
+                &cli.config,
+                &description,
+                &kill::SystemPowerOff,
+                &block_sleep_for_kill,
+                deadline.as_ref(),
+            );
+            if dry_run {
+                warn!("[DRY RUN] continuing patrol");
+            }
+        }
+        retake_after_resume(
+            &mut sleep_inhibitor,
+            resumed,
+            watch_lid,
+            take_sleep_inhibitor,
+        );
 
         // After the checks, never before them: the save can wait for the
         // state lock while a socket command writes.
@@ -1357,6 +1395,7 @@ struct PollWake {
 struct WakeState {
     woken: bool,
     going_to_sleep: bool,
+    resumed: bool,
     /// Lets a test send its event only once the waiter is parked.
     #[cfg(test)]
     waiting: bool,
@@ -1370,6 +1409,7 @@ impl PollWake {
         let mut st = self.lock();
         st.woken = true;
         st.going_to_sleep |= going_to_sleep;
+        st.resumed |= !going_to_sleep;
         self.woken.notify_all();
     }
 
@@ -1398,6 +1438,11 @@ impl PollWake {
     /// as usual.
     fn take_going_to_sleep(&self) -> bool {
         std::mem::take(&mut self.lock().going_to_sleep)
+    }
+
+    /// Whether the machine has resumed since the last call.
+    fn take_resumed(&self) -> bool {
+        std::mem::take(&mut self.lock().resumed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
@@ -1434,6 +1479,67 @@ fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
             None
         }
     }
+}
+
+/// After a check that took the going-to-sleep flag. logind holds the suspend
+/// until the delay inhibitor is given back, or until `InhibitDelayMaxSec`
+/// has passed. A kill that starts keeps it, so the sequence gets that time.
+/// Any other check gives it back, so the machine sleeps at once.
+fn release_unless_killing<T>(inhibitor: &mut Option<T>, going_to_sleep: bool, kill: bool) {
+    if going_to_sleep && !kill && inhibitor.take().is_some() {
+        info!("nothing to act on before the suspend, sleep inhibitor given back");
+    }
+}
+
+/// After the first check since a resume, take the delay inhibitor again. When
+/// that fails the daemon goes on without it, and the next resume tries again.
+fn retake_after_resume<T>(
+    inhibitor: &mut Option<T>,
+    resumed: bool,
+    watch_lid: bool,
+    take: impl FnOnce() -> Option<T>,
+) {
+    if resumed && watch_lid && inhibitor.is_none() {
+        *inhibitor = take();
+    }
+}
+
+/// Warn when logind lets a suspend wait for plugkill less long than a kill
+/// may take. The read is bounded by `LOGIND_TIMEOUT`.
+fn warn_short_inhibit_delay(cfg: &config::Config) {
+    #[cfg(target_os = "linux")]
+    match lid::inhibit_delay_max_usec() {
+        Some(Ok(usec)) => {
+            if let Some(w) = inhibit_delay_warning(usec, cfg.destruction.deadline_secs) {
+                warn!("{w}");
+            }
+        }
+        Some(Err(e)) => {
+            warn!(
+                "cannot read InhibitDelayMaxUSec from logind, not comparing it with the kill deadline: {e}"
+            );
+        }
+        // The bounded read has logged it.
+        None => {}
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
+}
+
+/// The warning for a logind delay limit of `limit_usec` microseconds, shorter
+/// than a kill deadline of `deadline_secs`. None when the limit is long
+/// enough, or the deadline is off.
+#[cfg(any(target_os = "linux", test))]
+fn inhibit_delay_warning(limit_usec: u64, deadline_secs: u64) -> Option<String> {
+    if deadline_secs == 0 || limit_usec >= deadline_secs.saturating_mul(1_000_000) {
+        return None;
+    }
+    Some(format!(
+        "logind's InhibitDelayMaxSec is {:.1}s, shorter than the kill deadline of {deadline_secs}s: \
+         a kill that starts as the machine goes to sleep may be frozen halfway. \
+         Raise InhibitDelayMaxSec in logind.conf to at least {deadline_secs}",
+        limit_usec as f64 / 1e6
+    ))
 }
 
 /// Hand a violation to an open pairing window. Returns the violation unless
@@ -2752,11 +2858,42 @@ fn poll_baselines(
     }
 }
 
-/// The baseline step of a config reload: `capture_baselines` with
-/// `only_missing`. The checks that wait are named again whether or not this
-/// took their baseline, since a reload that changes a policy from monitor
-/// takes none. Returns those lines.
+/// The baseline step of a config reload from `old` to `cfg`:
+/// `capture_baselines` with `only_missing`, and a new power or lid baseline
+/// when the reload changes that policy from monitor to one that kills, with
+/// the bus watched before and after. Under monitor those two baselines follow
+/// the readings, so the check would compare with the last poll before the
+/// reload and kill for a cable pulled, or a lid closed, just before it. A
+/// baseline under monitor guards nothing, so taking it again accepts
+/// nothing. A baseline of battery, or closed, is kept: the check waits on it
+/// already, and a new reading could only start the check sooner, or start it
+/// on a read that failed. The checks that wait are named again whether or
+/// not this took their baseline. Returns those lines.
 fn reload_baselines(
+    old: &config::Config,
+    cfg: &config::Config,
+    bl: &mut Baselines,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    failures: &mut BaselineFailures,
+    now: BootInstant,
+) -> Vec<String> {
+    reload_baselines_with(
+        (power::read_power_state, lid::read_lid_state),
+        old,
+        cfg,
+        bl,
+        daemon_state,
+        failures,
+        now,
+    )
+}
+
+/// `reload_baselines` with the power and lid reads handed in, so a test can
+/// give the readings at the reload. Neither is read unless its baseline is
+/// taken.
+fn reload_baselines_with(
+    (read_power, read_lid): (impl FnOnce() -> PowerState, impl FnOnce() -> LidState),
+    old: &config::Config,
     cfg: &config::Config,
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2765,6 +2902,34 @@ fn reload_baselines(
 ) -> Vec<String> {
     let failed = capture_baselines(cfg, bl, daemon_state, true, now);
     failures.report(&failed, now);
+    if old.general.watch_power
+        && cfg.general.watch_power
+        && old.power.policy == PowerPolicy::Monitor
+        && cfg.power.policy != PowerPolicy::Monitor
+        && bl.power != Some(PowerState::Battery)
+    {
+        let state = read_power();
+        info!("power baseline: {state}");
+        bl.power = Some(state);
+        // Unlike a capture, this leaves a spent trigger-once spent, as every
+        // reload that keeps the bus watched does.
+        let mut st = daemon_state.lock().unwrap();
+        st.power_unplug_at = None;
+        st.power_grace = None;
+    }
+    if old.general.watch_lid
+        && cfg.general.watch_lid
+        && old.lid.policy == LidPolicy::Monitor
+        && cfg.lid.policy == LidPolicy::Kill
+        && bl.lid != Some(LidState::Closed)
+    {
+        let state = read_lid();
+        info!("lid baseline: {state}");
+        bl.lid = Some(state);
+        let mut st = daemon_state.lock().unwrap();
+        st.lid_close_at = None;
+        st.lid_grace = None;
+    }
     warn_waiting_checks(cfg, bl)
 }
 
@@ -4236,6 +4401,140 @@ mod tests {
         assert!(!wake.take_going_to_sleep());
     }
 
+    /// Stands in for the inhibitor's descriptor and records being dropped,
+    /// which is how logind learns it was given back.
+    struct WatchedInhibitor(Arc<AtomicBool>);
+
+    impl Drop for WatchedInhibitor {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn watched_inhibitor() -> (Option<WatchedInhibitor>, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        (Some(WatchedInhibitor(Arc::clone(&dropped))), dropped)
+    }
+
+    #[test]
+    fn test_a_sleep_check_that_found_nothing_gives_the_inhibitor_back() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, true, false);
+        assert!(inhibitor.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_sleep_check_that_starts_a_kill_keeps_the_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, true, true);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_check_without_a_suspend_keeps_the_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, false, false);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_resume_takes_the_inhibitor_again() {
+        let wake = PollWake::default();
+        assert!(!wake.take_resumed());
+        wake.on_prepare_for_sleep(true);
+        assert!(!wake.take_resumed(), "going to sleep is not a resume");
+        wake.on_prepare_for_sleep(false);
+        assert!(wake.take_resumed());
+        assert!(!wake.take_resumed(), "one take per resume");
+
+        let (held, _) = watched_inhibitor();
+        let mut inhibitor = None;
+        retake_after_resume(&mut inhibitor, true, true, || held);
+        assert!(inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_a_failed_retake_is_tried_again_at_the_next_resume() {
+        let mut inhibitor: Option<WatchedInhibitor> = None;
+        let mut calls = 0;
+        retake_after_resume(&mut inhibitor, true, true, || {
+            calls += 1;
+            None
+        });
+        assert!(inhibitor.is_none());
+
+        retake_after_resume(&mut inhibitor, false, true, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 1, "only a resume takes it again");
+
+        let (held, _) = watched_inhibitor();
+        retake_after_resume(&mut inhibitor, true, true, || {
+            calls += 1;
+            held
+        });
+        assert_eq!(calls, 2);
+        assert!(inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_a_resume_does_not_take_a_second_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        retake_after_resume(&mut inhibitor, true, true, || {
+            panic!("an inhibitor is already held")
+        });
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_without_watch_lid_a_resume_takes_nothing() {
+        let mut inhibitor: Option<WatchedInhibitor> = None;
+        retake_after_resume(&mut inhibitor, true, false, || panic!("watch_lid is off"));
+        assert!(inhibitor.is_none());
+        // With watch_lid off none is held, so a sleep check has none to give back.
+        release_unless_killing(&mut inhibitor, true, false);
+        assert!(inhibitor.is_none());
+    }
+
+    /// A suspend and a resume both come before a check, while the daemon
+    /// holds no inhibitor. The loop gives back before it takes again, so the
+    /// inhibitor taken at the resume stays held.
+    #[test]
+    fn test_a_resume_seen_with_its_suspend_keeps_the_new_inhibitor() {
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        let (going_to_sleep, resumed) = (wake.take_going_to_sleep(), wake.take_resumed());
+
+        let (held, dropped) = watched_inhibitor();
+        let mut inhibitor = None;
+        release_unless_killing(&mut inhibitor, going_to_sleep, false);
+        retake_after_resume(&mut inhibitor, resumed, true, || held);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_inhibit_delay_warning_only_below_the_deadline() {
+        let warning = inhibit_delay_warning(5_000_000, 30).expect("5 s is below 30 s");
+        assert!(warning.contains("5.0s"), "{warning}");
+        assert!(warning.contains("30s"), "{warning}");
+        assert!(inhibit_delay_warning(29_999_999, 30).is_some());
+        assert_eq!(inhibit_delay_warning(30_000_000, 30), None);
+        assert_eq!(inhibit_delay_warning(35_000_000, 30), None);
+        assert_eq!(
+            inhibit_delay_warning(0, 0),
+            None,
+            "no deadline, nothing to fit"
+        );
+        assert_eq!(inhibit_delay_warning(u64::MAX, u64::MAX), None);
+    }
+
     /// The lid closes and its grace starts. The machine sleeps and resumes
     /// before any check runs, and the lid reads open at the next check. The
     /// suspend still ends the grace. Without the suspend, the lid that reads
@@ -4662,6 +4961,48 @@ mod tests {
         }
     }
 
+    /// After the move, a suspend ends the grace the next unplug starts, as
+    /// with a baseline taken on AC.
+    #[test]
+    fn test_a_power_grace_after_a_battery_baseline_moved_fires_when_the_system_goes_to_sleep() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 60), |bl| {
+                bl.power = Some(PowerState::Battery)
+            });
+            let check = |reading: PowerState, now: BootInstant, going_to_sleep: bool| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    move || now,
+                    going_to_sleep,
+                )
+            };
+            let t0 = BootInstant::now();
+
+            assert_eq!(check(PowerState::Ac, t0, false), None, "{policy}");
+            assert_eq!(
+                baselines.read().unwrap().power,
+                Some(PowerState::Ac),
+                "{policy}"
+            );
+            assert_eq!(
+                check(PowerState::Battery, after(t0, 10), false),
+                None,
+                "{policy}"
+            );
+            assert!(state.lock().unwrap().power_grace.is_some(), "{policy}");
+            let fired = check(PowerState::Battery, after(t0, 11), true);
+            assert!(
+                fired.is_some_and(|d| d.starts_with("POWER VIOLATION")),
+                "{policy}"
+            );
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+        }
+    }
+
     /// After the move, `require_locked` decides as with a baseline taken on
     /// AC. Before it, the lock state is not asked for at all.
     #[test]
@@ -4803,6 +5144,40 @@ mod tests {
         let t2 = after(t1, 40);
         assert_eq!(check(LidState::Closed, t2), None);
         let fired = check(LidState::Closed, after(t2, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// After the move, a suspend ends the grace the next close starts, as
+    /// with a baseline taken open.
+    #[test]
+    fn test_a_lid_grace_after_a_closed_baseline_moved_fires_when_the_system_goes_to_sleep() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Closed));
+        let wake = PollWake::default();
+        let check = |reading: LidState, now: BootInstant| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                wake.take_going_to_sleep(),
+            )
+        };
+        let t0 = BootInstant::now();
+
+        assert_eq!(check(LidState::Open, t0), None, "opening the lid");
+        assert_eq!(baselines.read().unwrap().lid, Some(LidState::Open));
+        assert_eq!(
+            check(LidState::Closed, after(t0, 10)),
+            None,
+            "the grace period holds the kill back"
+        );
+        assert!(state.lock().unwrap().lid_grace.is_some());
+
+        wake.on_prepare_for_sleep(true);
+        let fired = check(LidState::Closed, after(t0, 11));
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
         assert!(state.lock().unwrap().lid_grace.is_none());
     }
@@ -5035,10 +5410,10 @@ mod tests {
         assert_eq!(warned(LidPolicy::Kill, false, LidState::Closed), none);
     }
 
-    /// A reload that changes a policy from monitor to one that kills keeps
-    /// the baselines it finds, so it takes none. It names the checks it
-    /// leaves waiting, and the poll after it fires nothing while the
-    /// readings are the same.
+    /// A reload that changes a policy from monitor to one that kills takes
+    /// the power and lid baselines at the reload, or keeps one of battery or
+    /// closed. It names the checks it leaves waiting, and the poll after it
+    /// fires nothing while the readings are the same.
     #[test]
     fn test_a_reload_from_monitor_names_the_checks_it_leaves_waiting() {
         for power in [PowerState::Battery, PowerState::Ac] {
@@ -5050,6 +5425,7 @@ mod tests {
                 cfg.general.watch_usb = false;
                 cfg.general.watch_thunderbolt = false;
                 cfg.general.watch_sdcard = false;
+                let old = cfg.clone();
                 let (config, baselines, state) = grace_fixture(cfg, |bl| {
                     bl.power = Some(power);
                     bl.lid = Some(lid);
@@ -5061,7 +5437,9 @@ mod tests {
                     cfg.lid.policy = LidPolicy::Kill;
                 }
 
-                let waiting = reload_baselines(
+                let waiting = reload_baselines_with(
+                    (move || power, move || lid),
+                    &old,
                     &config.read().unwrap(),
                     &mut baselines.write().unwrap(),
                     &state,
@@ -5105,6 +5483,299 @@ mod tests {
                 );
                 assert_eq!(fired, None, "{case}");
             }
+        }
+    }
+
+    /// Power and lid watched with the policies given, and no bus the capture
+    /// would have to read from hardware.
+    fn power_and_lid_config(power: PowerPolicy, lid: LidPolicy) -> config::Config {
+        let mut cfg = power_config(power, 0);
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = lid;
+        cfg.general.watch_usb = false;
+        cfg.general.watch_thunderbolt = false;
+        cfg.general.watch_sdcard = false;
+        cfg
+    }
+
+    /// A reload of the fixture to `new`, done as the poll loop does it, that
+    /// reads `power` and `lid` for any baseline it takes.
+    fn reload_to(
+        new: config::Config,
+        (config, baselines, state): &Fixture,
+        power: PowerState,
+        lid: LidState,
+    ) -> Vec<String> {
+        let old = std::mem::replace(&mut *config.write().unwrap(), new);
+        reload_baselines_with(
+            (move || power, move || lid),
+            &old,
+            &config.read().unwrap(),
+            &mut baselines.write().unwrap(),
+            state,
+            &mut BaselineFailures::default(),
+            BootInstant::now(),
+        )
+    }
+
+    fn poll_power((config, baselines, state): &Fixture, reading: PowerState) -> Option<String> {
+        check_power_violation_with(
+            move || reading,
+            || None,
+            config,
+            baselines,
+            state,
+            BootInstant::now,
+            false,
+        )
+    }
+
+    fn poll_lid((config, baselines, state): &Fixture, reading: LidState) -> Option<String> {
+        check_lid_violation_with(
+            move || reading,
+            config,
+            baselines,
+            state,
+            BootInstant::now,
+            false,
+        )
+    }
+
+    fn power_waits(policy: PowerPolicy) -> String {
+        format!(
+            "power baseline is battery with policy {policy}: the power check starts when AC is connected"
+        )
+    }
+
+    const LID_WAITS: &str =
+        "lid baseline is closed with policy kill: the lid check starts when the lid is opened";
+
+    /// A reload that changes the power policy from monitor to one that kills
+    /// takes the baseline from a reading at the reload. Under monitor the
+    /// baseline is the last poll's reading: AC from just before the cable
+    /// came out, or unknown from a read that failed on battery. Compared with
+    /// either, the first poll on battery would kill.
+    #[test]
+    fn test_a_reload_from_monitor_takes_the_power_baseline_at_the_reload() {
+        for policy in [PowerPolicy::AcRequired, PowerPolicy::TriggerOnce] {
+            for before in [PowerState::Ac, PowerState::Unknown] {
+                for reading in [PowerState::Battery, PowerState::Ac] {
+                    let case = format!("{policy}, {before} under monitor, {reading} at the reload");
+                    let fixture = grace_fixture(
+                        power_and_lid_config(PowerPolicy::Monitor, LidPolicy::Kill),
+                        |bl| {
+                            bl.power = Some(before);
+                            bl.lid = Some(LidState::Open);
+                        },
+                    );
+                    let (_, baselines, state) = &fixture;
+                    state.lock().unwrap().power_unplug_at = Some(BootInstant::now());
+                    running_grace(state, "AC power removed");
+
+                    let waiting = reload_to(
+                        power_and_lid_config(policy, LidPolicy::Kill),
+                        &fixture,
+                        reading,
+                        LidState::Closed,
+                    );
+
+                    let expected = match reading {
+                        PowerState::Battery => vec![power_waits(policy)],
+                        _ => Vec::new(),
+                    };
+                    assert_eq!(waiting, expected, "{case}");
+                    let bl = baselines.read().unwrap();
+                    assert_eq!(
+                        (bl.power, bl.lid),
+                        (Some(reading), Some(LidState::Open)),
+                        "{case}: the lid policy did not change"
+                    );
+                    drop(bl);
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.power_unplug_at, None, "{case}");
+                    assert!(st.power_grace.is_none(), "{case}");
+                    drop(st);
+                    let fired = poll_power(&fixture, PowerState::Battery);
+                    assert_eq!(
+                        fired.is_some(),
+                        reading == PowerState::Ac,
+                        "{case}: {fired:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same for the lid: a reload from monitor to kill takes the lid
+    /// baseline from a reading at the reload, so a lid closed just before it
+    /// leaves the check waiting.
+    #[test]
+    fn test_a_reload_from_monitor_takes_the_lid_baseline_at_the_reload() {
+        for before in [LidState::Open, LidState::Unknown] {
+            for reading in [LidState::Closed, LidState::Open] {
+                let case = format!("{before} under monitor, {reading} at the reload");
+                let fixture = grace_fixture(
+                    power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Monitor),
+                    |bl| {
+                        bl.power = Some(PowerState::Ac);
+                        bl.lid = Some(before);
+                    },
+                );
+                let (_, baselines, state) = &fixture;
+                state.lock().unwrap().lid_close_at = Some(BootInstant::now());
+                running_grace(state, "lid closed");
+
+                let waiting = reload_to(
+                    power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill),
+                    &fixture,
+                    PowerState::Battery,
+                    reading,
+                );
+
+                let expected = match reading {
+                    LidState::Closed => vec![LID_WAITS.to_string()],
+                    _ => Vec::new(),
+                };
+                assert_eq!(waiting, expected, "{case}");
+                let bl = baselines.read().unwrap();
+                assert_eq!(
+                    (bl.power, bl.lid),
+                    (Some(PowerState::Ac), Some(reading)),
+                    "{case}: the power policy did not change"
+                );
+                drop(bl);
+                let st = state.lock().unwrap();
+                assert_eq!(st.lid_close_at, None, "{case}");
+                assert!(st.lid_grace.is_none(), "{case}");
+                drop(st);
+                let fired = poll_lid(&fixture, LidState::Closed);
+                assert_eq!(
+                    fired.is_some(),
+                    reading == LidState::Open,
+                    "{case}: {fired:?}"
+                );
+            }
+        }
+    }
+
+    /// A baseline of battery, or closed, stays at that reload. The check
+    /// waits on it already: a reading of AC, or open, would only start the
+    /// check sooner, and one that failed would start it with the cable
+    /// still out, or the lid still shut.
+    #[test]
+    fn test_a_reload_from_monitor_keeps_a_battery_or_closed_baseline() {
+        for (power, lid) in [
+            (PowerState::Ac, LidState::Open),
+            (PowerState::Unknown, LidState::Unknown),
+        ] {
+            let case = format!("{power} and {lid} at the reload");
+            let fixture = grace_fixture(
+                power_and_lid_config(PowerPolicy::Monitor, LidPolicy::Monitor),
+                |bl| {
+                    bl.power = Some(PowerState::Battery);
+                    bl.lid = Some(LidState::Closed);
+                },
+            );
+            let (_, baselines, _) = &fixture;
+
+            let waiting = reload_to(
+                power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill),
+                &fixture,
+                power,
+                lid,
+            );
+
+            assert_eq!(
+                waiting,
+                [power_waits(PowerPolicy::AcRequired), LID_WAITS.to_string()],
+                "{case}"
+            );
+            let bl = baselines.read().unwrap();
+            assert_eq!(
+                (bl.power, bl.lid),
+                (Some(PowerState::Battery), Some(LidState::Closed)),
+                "{case}"
+            );
+            drop(bl);
+            assert_eq!(poll_power(&fixture, PowerState::Battery), None, "{case}");
+            assert_eq!(poll_lid(&fixture, LidState::Closed), None, "{case}");
+        }
+    }
+
+    /// Only a policy that leaves monitor takes a baseline again. Between two
+    /// policies that kill, the baseline is the one the bus was armed
+    /// against, and taking it again would accept the cable pulled, or the
+    /// lid closed, since. A reload to monitor keeps it too.
+    #[test]
+    fn test_a_reload_that_does_not_leave_monitor_keeps_the_power_and_lid_baselines() {
+        use LidPolicy::Kill;
+        use PowerPolicy::{AcRequired, Monitor, TriggerOnce};
+        for (power_from, power_to, lid_from, lid_to) in [
+            (AcRequired, AcRequired, Kill, Kill),
+            (TriggerOnce, TriggerOnce, Kill, Kill),
+            (TriggerOnce, AcRequired, Kill, Kill),
+            (AcRequired, TriggerOnce, Kill, Kill),
+            (AcRequired, Monitor, Kill, LidPolicy::Monitor),
+            (TriggerOnce, Monitor, Kill, LidPolicy::Monitor),
+            (Monitor, Monitor, LidPolicy::Monitor, LidPolicy::Monitor),
+        ] {
+            let case = format!("power {power_from} to {power_to}, lid {lid_from} to {lid_to}");
+            let fixture = grace_fixture(power_and_lid_config(power_from, lid_from), |bl| {
+                bl.power = Some(PowerState::Ac);
+                bl.lid = Some(LidState::Open);
+            });
+            let (_, baselines, _) = &fixture;
+
+            reload_to(
+                power_and_lid_config(power_to, lid_to),
+                &fixture,
+                PowerState::Battery,
+                LidState::Closed,
+            );
+
+            let bl = baselines.read().unwrap();
+            assert_eq!(
+                (bl.power, bl.lid),
+                (Some(PowerState::Ac), Some(LidState::Open)),
+                "{case}"
+            );
+            drop(bl);
+            let fired = poll_power(&fixture, PowerState::Battery);
+            assert_eq!(fired.is_some(), power_to != Monitor, "{case}: {fired:?}");
+            let fired = poll_lid(&fixture, LidState::Closed);
+            assert_eq!(fired.is_some(), lid_to == Kill, "{case}: {fired:?}");
+        }
+    }
+
+    /// The round trip trigger-once, monitor, trigger-once takes the power
+    /// baseline again on the way back, and leaves a spent trigger-once
+    /// spent, as every other reload that keeps the bus watched does.
+    #[test]
+    fn test_a_round_trip_through_monitor_leaves_a_spent_trigger_once_spent() {
+        for spent in [true, false] {
+            let trigger_once = power_and_lid_config(PowerPolicy::TriggerOnce, LidPolicy::Kill);
+            let fixture = grace_fixture(trigger_once.clone(), |bl| {
+                bl.power = Some(PowerState::Ac);
+                bl.lid = Some(LidState::Open);
+            });
+            let (_, baselines, state) = &fixture;
+            state.lock().unwrap().power_trigger_once_fired = spent;
+
+            reload_to(
+                power_and_lid_config(PowerPolicy::Monitor, LidPolicy::Kill),
+                &fixture,
+                PowerState::Battery,
+                LidState::Closed,
+            );
+            // A read that failed under monitor, so the new baseline shows.
+            assert_eq!(poll_power(&fixture, PowerState::Unknown), None);
+            assert_eq!(baselines.read().unwrap().power, Some(PowerState::Unknown));
+            reload_to(trigger_once, &fixture, PowerState::Ac, LidState::Closed);
+
+            assert_eq!(baselines.read().unwrap().power, Some(PowerState::Ac));
+            assert_eq!(state.lock().unwrap().power_trigger_once_fired, spent);
+            let fired = poll_power(&fixture, PowerState::Battery);
+            assert_eq!(fired.is_some(), !spent, "spent={spent}: {fired:?}");
         }
     }
 

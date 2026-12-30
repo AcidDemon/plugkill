@@ -46,6 +46,8 @@ let
   # A kill blocks SIGTERM, so a shutdown during one waits TimeoutStopSec and
   # then sends SIGKILL. The wait has to outlast the deadline.
   timeoutStopSec = lib.max 120 (deadlineSecs + 30);
+
+  watchLid = cfg.settings.general.watch_lid or false;
 in
 {
   options.services.plugkill = {
@@ -175,9 +177,6 @@ in
     };
   };
 
-  # For lid monitoring, set services.logind.lidSwitchIgnoreInhibited = false
-  # so that plugkill's delay inhibitor is respected by logind.
-
   config = lib.mkIf cfg.enable {
     assertions = [
       {
@@ -196,6 +195,13 @@ in
         message = "services.plugkill.settings.destruction has paths under /tmp or /var/tmp: ${lib.concatStringsSep ", " destructionPathsInTmp}. The unit runs with PrivateTmp, so plugkill would shred its own private copy and leave the real file. Move them elsewhere.";
       }
     ];
+
+    # logind waits for plugkill's delay inhibitor at most this long before a
+    # suspend. A kill that starts as the machine goes to sleep needs the whole
+    # deadline; plugkill gives the inhibitor back at once when it finds nothing.
+    services.logind.settings.Login.InhibitDelayMaxSec = lib.mkIf watchLid (
+      lib.mkDefault (deadlineSecs + 5)
+    );
 
     # Create the plugkill group so GUI/CLI users can access the control socket
     users.groups.${cfg.socketGroup} = {};
