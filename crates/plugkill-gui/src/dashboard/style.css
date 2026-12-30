@@ -1,7 +1,7 @@
 /* Every colour comes from the GTK theme, through the names theme-fallback.css
-   defines. Nothing here paints a control: the theme draws the buttons, the
-   toggles, the entries and the sidebar, and a rule that still overrides what
-   it draws says why. */
+   defines. The theme draws the buttons, the toggles, the entries and the
+   sidebar. The one thing added to what it draws is the structure rule below:
+   a border and a shadow. */
 
 /* The window paints nothing and the root box is the card, so the desktop
    shows behind the card's rounded corners. */
@@ -93,6 +93,36 @@ window.plugkill-dashboard .foot > button {
   border: 1px solid alpha(@window_fg_color, 0.12);
   border-radius: 10px;
   padding: 4px;
+}
+
+/* Structure. The theme still draws every button: its fill, its hover and its
+   pressed state. On top of that the keys of the dashboard and the bus tiles
+   get one border and a soft shadow, and the wells a faint inset. The shadow
+   is the window colour darkened, so it is a grey on a light theme and a near
+   black on a dark one. */
+.tile,
+.presets > button,
+.foot > button,
+.linked > button,
+.dashboard button.rowbtn,
+.dashboard button.bigbtn {
+  border: 1px solid alpha(@window_fg_color, 0.16);
+  box-shadow: 0 1px 2px alpha(shade(@window_bg_color, 0.35), 0.5);
+}
+/* One line between the two modes, not two. */
+.linked > button:not(:last-child) {
+  border-right-width: 0;
+}
+/* Pressed: the shadow moves inside, so the button lands on the card. */
+.presets > button:active,
+.foot > button:active,
+.linked > button:active,
+.dashboard button.rowbtn:active,
+.dashboard button.bigbtn:active {
+  box-shadow: inset 0 1px 2px alpha(shade(@window_bg_color, 0.35), 0.5);
+}
+.well {
+  box-shadow: inset 0 1px 3px alpha(shade(@window_bg_color, 0.35), 0.45);
 }
 
 /* Arm now, Disarm 5 min and the editor's Reload. The theme draws them as its
