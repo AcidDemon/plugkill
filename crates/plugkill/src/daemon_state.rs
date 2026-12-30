@@ -644,6 +644,14 @@ impl Persist {
     /// `status`.
     pub fn load(&mut self, now: BootInstant) -> Option<SavedState> {
         let dir = self.dir.as_deref().filter(|_| self.may_load)?;
+        let no_state_file = matches!(
+            std::fs::symlink_metadata(dir.join(persist::STATE_FILE_NAME)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if no_state_file {
+            info!("no saved state, starting with fresh baselines");
+            return None;
+        }
         if self.record.starts > MAX_STARTS_WITHOUT_POLL {
             let why = format!(
                 "this is start {} in a row without a completed poll",
@@ -1295,7 +1303,10 @@ mod tests {
 
     // --- the state file and the start record -------------------------------
 
-    use plugkill_core::persist::{START_FILE_NAME, STATE_FILE_NAME, load_start_record, load_state};
+    use plugkill_core::persist::{
+        KillRecord, START_FILE_NAME, STATE_FILE_NAME, load_start_record, load_state,
+        save_start_record,
+    };
     use plugkill_core::sdcard::{SdCardDeviceId, SdCardSnapshot};
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1422,6 +1433,40 @@ mod tests {
         finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
         let mut next = Persist::begin(dir.path(), uid, this_boot());
         assert!(next.load(BootInstant::now()).is_some());
+    }
+
+    #[test]
+    fn test_the_fourth_start_without_a_state_file_reports_a_fresh_start() {
+        let (dir, uid) = state_dir();
+        for _ in 0..MAX_STARTS_WITHOUT_POLL {
+            Persist::begin(dir.path(), uid, this_boot());
+        }
+        let mut fourth = Persist::begin(dir.path(), uid, this_boot());
+        assert_eq!(fourth.starts(), MAX_STARTS_WITHOUT_POLL + 1);
+        assert!(fourth.load(BootInstant::now()).is_none());
+        assert_eq!(fourth.start, StartLoad::Fresh("no saved state".to_string()));
+    }
+
+    #[test]
+    fn test_a_completed_poll_keeps_the_count_while_the_start_record_holds_a_kill() {
+        let (dir, uid) = state_dir();
+        let kill = KillRecord::new(BootInstant::now(), "usb");
+        let record = StartRecord {
+            boot_id: this_boot().unwrap(),
+            starts: 1,
+            kill: Some(kill.clone()),
+        };
+        save_start_record(dir.path(), &record).unwrap();
+
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+
+        let on_disk = load_start_record(dir.path(), uid, this_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record");
+        assert_eq!(on_disk.starts, 2);
+        assert_eq!(on_disk.kill, Some(kill));
+        assert_eq!(parts.2.lock().unwrap().persist.starts(), 2);
     }
 
     #[test]

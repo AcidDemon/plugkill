@@ -14,13 +14,13 @@ change between minor versions, and any such change is listed here.
   A start after a crash loads it and compares against the baselines from
   before the crash. A deliberate stop removes it. The NixOS module and
   the FreeBSD rc script make the directory; a systemd unit of your own
-  needs it in `ReadWritePaths` and a tmpfiles rule, see the README.
+  needs it in `ReadWritePaths` with the `-` prefix and a tmpfiles rule,
+  see the README.
 - `--status` fields `state_saved` and `state_not_saved_reason`, which say
   whether the state on disk is current, and `state_start` and
   `state_start_reason`, which say whether the start loaded the saved
   state (`loaded`), took fresh baselines (`fresh`) or could not read it
   (`unreadable`).
-
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
@@ -41,7 +41,6 @@ change between minor versions, and any such change is listed here.
   window still open when it fills admits nothing.
 - A command that changes the state answers after the state is written,
   and says so when it could not be written.
-
 - With `[power] policy = "trigger-once"` or `"ac-required"`, a laptop that
   was armed on battery now kills at the first unplug after AC was
   connected, with the grace period and `require_locked` as configured.

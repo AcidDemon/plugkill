@@ -483,14 +483,7 @@ fn main() {
     if saved.is_some() {
         log_restored(&cfg.general, &from_saved);
     }
-    // The saved allowances, so a baseline taken fresh leaves out what they
-    // cover, as `capture_baselines` does on a re-arm.
-    let allowed: HashSet<DeviceRef> = saved
-        .iter()
-        .flat_map(|s| s.allowances.iter())
-        .filter(|a| a.is_active(BootInstant::now()))
-        .map(|a| a.id.clone())
-        .collect();
+    let allowed = start_allowances(saved.as_ref(), BootInstant::now());
 
     // Zipped against ipc::BUSES rather than naming the buses again here, so the
     // startup line, the status output and the tray cannot drift apart. The
@@ -773,14 +766,7 @@ fn main() {
         display: display_baseline,
         names: device_names,
     };
-    let g = &cfg.general;
-    let fresh = Captured {
-        usb: g.watch_usb && !from_saved.usb,
-        thunderbolt: g.watch_thunderbolt && !from_saved.thunderbolt,
-        sdcard: g.watch_sdcard && !from_saved.sdcard,
-        display: g.watch_display && !from_saved.display,
-    };
-    skip_allowed(&mut startup_baselines, &allowed, fresh);
+    skip_allowed_at_start(&mut startup_baselines, &cfg.general, &from_saved, &allowed);
     let baselines = Arc::new(RwLock::new(startup_baselines));
     warn_waiting_checks(&cfg, &baselines.read().unwrap());
     let config_arc = Arc::new(RwLock::new(cfg));
@@ -1088,6 +1074,39 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
     st.remove_saved();
     drop(st);
     socket::cleanup_socket(socket_path);
+}
+
+/// The allowances of a loaded state that are still running at `now`. A start
+/// leaves what they cover out of the baselines it takes fresh, through
+/// `pci_ignore` and `skip_allowed_at_start`.
+fn start_allowances(
+    saved: Option<&plugkill_core::persist::SavedState>,
+    now: BootInstant,
+) -> HashSet<DeviceRef> {
+    saved
+        .iter()
+        .flat_map(|s| s.allowances.iter())
+        .filter(|a| a.is_active(now))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// `skip_allowed` on the baselines a start took fresh, as `capture_baselines`
+/// does on a re-arm. A baseline the saved state gave back stays as it was
+/// saved.
+fn skip_allowed_at_start(
+    bl: &mut Baselines,
+    g: &config::GeneralConfig,
+    from_saved: &daemon_state::FromSaved,
+    allowed: &HashSet<DeviceRef>,
+) {
+    let fresh = Captured {
+        usb: g.watch_usb && !from_saved.usb,
+        thunderbolt: g.watch_thunderbolt && !from_saved.thunderbolt,
+        sdcard: g.watch_sdcard && !from_saved.sdcard,
+        display: g.watch_display && !from_saved.display,
+    };
+    skip_allowed(bl, allowed, fresh);
 }
 
 /// The mode a start runs in. The saved mode wins over `--learn-mode`: a crash
@@ -6078,6 +6097,24 @@ mod tests {
     /// state with the saved one taken over. The directory owner stands in for
     /// root.
     fn crash_and_restart(cfg: &config::Config, bl: Baselines, state: DaemonState) -> Fixture {
+        let (saved, persist) = save_and_load(cfg, bl, state);
+        let restored = daemon_state::restore_baselines(&saved, cfg, DISPLAY_RESTORED);
+        let mut after = DaemonState::new(saved.mode, PathBuf::new(), persist);
+        after.restore(&saved, &daemon_state::FromSaved::of(&restored));
+        (
+            Arc::new(RwLock::new(cfg.clone())),
+            Arc::new(RwLock::new(restored)),
+            Arc::new(Mutex::new(after)),
+        )
+    }
+
+    /// Save `state` with `bl` under `cfg` in a fresh state directory and load
+    /// it again, as a start after a crash does.
+    fn save_and_load(
+        cfg: &config::Config,
+        bl: Baselines,
+        state: DaemonState,
+    ) -> (plugkill_core::persist::SavedState, daemon_state::Persist) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -6096,14 +6133,7 @@ mod tests {
 
         let mut persist = daemon_state::Persist::begin(dir.path(), uid, boot());
         let saved = persist.load(BootInstant::now()).expect("the state loads");
-        let restored = daemon_state::restore_baselines(&saved, cfg, DISPLAY_RESTORED);
-        let mut after = DaemonState::new(saved.mode, PathBuf::new(), persist);
-        after.restore(&saved, &daemon_state::FromSaved::of(&restored));
-        (
-            Arc::new(RwLock::new(cfg.clone())),
-            Arc::new(RwLock::new(restored)),
-            Arc::new(Mutex::new(after)),
-        )
+        (saved, persist)
     }
 
     fn sd_config() -> config::Config {
@@ -6150,6 +6180,67 @@ mod tests {
         assert_eq!(added.id, Some(DeviceRef::SdCard(sd_id("0x0000cccc"))));
         let removed = check(&["0x0000bbbb"]).expect("a card pulled meanwhile too");
         assert_eq!(removed.id, Some(DeviceRef::SdCard(sd_id("0x0000aaaa"))));
+    }
+
+    /// A start takes a fresh baseline for a bus the saved state has none for,
+    /// and leaves out what a saved allowance covers, so revoking it later
+    /// still makes the device a violation. A baseline the saved state gave
+    /// back stays as saved, and a fresh PCI baseline leaves out an allowed
+    /// function through `pci_ignore`.
+    #[test]
+    fn test_a_start_leaves_saved_allowances_out_of_the_baselines_it_takes_fresh() {
+        let mut cfg = sd_config();
+        cfg.general.watch_usb = true;
+        cfg.general.watch_pci = true;
+        let stick = usb_id("0781", "5583");
+        let (kept, allowed_card) = (sd_id("0x0000aaaa"), sd_id("0x0000bbbb"));
+        let function = "0000:01:00.0".to_string();
+        let expiring = DeviceRef::Usb(usb_id("1234", "5678"));
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        for (id, ttl) in [
+            (DeviceRef::Usb(stick.clone()), None),
+            (DeviceRef::SdCard(allowed_card.clone()), None),
+            (DeviceRef::Pci(function.clone()), None),
+            (expiring.clone(), Some(Duration::from_secs(60))),
+        ] {
+            let allowance = Allowance::new(id, Grant::Paired, now, ttl).unwrap();
+            st.allowances.add(allowance).unwrap();
+        }
+        // Saved with a USB baseline and none for the SD card bus.
+        let mut bl = empty_baselines();
+        bl.usb = Some(snapshot_of(&[(&stick, 1)]));
+
+        let (saved, _persist) = save_and_load(&cfg, bl, st);
+        let mut bl = daemon_state::restore_baselines(&saved, &cfg, DISPLAY_RESTORED);
+        let from_saved = daemon_state::FromSaved::of(&bl);
+        assert!(from_saved.usb && !from_saved.sdcard && !from_saved.pci);
+        let allowed = start_allowances(Some(&saved), now);
+        assert!(allowed.contains(&expiring));
+        assert!(!start_allowances(Some(&saved), after(now, 120)).contains(&expiring));
+
+        // What a fresh capture of the SD card bus finds.
+        bl.sdcard = Some(SdCardSnapshot::from_set(
+            [kept.clone(), allowed_card.clone()].into(),
+        ));
+        skip_allowed_at_start(&mut bl, &cfg.general, &from_saved, &allowed);
+
+        assert_eq!(
+            bl.sdcard.as_ref().unwrap().devices(),
+            &[kept.clone()].into(),
+            "an allowed card in a fresh baseline would stay accepted after a revoke"
+        );
+        assert_eq!(
+            bl.usb.as_ref().unwrap().count_of(&stick),
+            1,
+            "a restored baseline stays as saved"
+        );
+        assert!(pci_ignore(&cfg, &allowed).contains(&function));
+
+        let current = SdCardSnapshot::from_set([kept, allowed_card.clone()].into());
+        let revoked = check_sdcard_with(|| Ok(current), &cfg, &bl, &HashSet::new())
+            .expect("the card is a violation once its allowance is revoked");
+        assert_eq!(revoked.id, Some(DeviceRef::SdCard(allowed_card)));
     }
 
     /// A grace period goes on from its saved start: a lid closed 50s before

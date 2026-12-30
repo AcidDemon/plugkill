@@ -465,7 +465,8 @@ Environment=RUST_LOG=info
 
 ProtectSystem=strict
 ReadWritePaths=/var/log/plugkill /run/plugkill
-ReadWritePaths=/run/plugkill-state
+# Keep the "-": if the directory is missing the unit still starts, and the daemon runs without saving.
+ReadWritePaths=-/run/plugkill-state
 # One line per entry in files_to_remove, folders_to_remove and swap_device.
 # Keep the "-": without it the unit does not start once one of them is gone.
 # No paths under /tmp or /var/tmp: PrivateTmp gives the daemon its own empty copy.

@@ -532,12 +532,15 @@ fn test_the_state_directory_is_the_same_in_the_readme_and_the_module() {
     let module = fs::read_to_string(root.join("nix/module.nix")).unwrap();
     let rc = fs::read_to_string(root.join("freebsd/rc.d/plugkill")).unwrap();
     assert!(
-        readme.contains("ReadWritePaths=/run/plugkill-state"),
+        readme.contains("ReadWritePaths=-/run/plugkill-state"),
         "README unit"
     );
     assert!(readme.contains("install -d -m 0700 -o root -g root /run/plugkill-state"));
     assert!(module.contains("\"d /run/plugkill-state 0700 root root -\""));
-    assert!(module.contains("\"/run/plugkill-state\""), "ReadWritePaths");
+    assert!(
+        module.contains("\"-/run/plugkill-state\""),
+        "ReadWritePaths"
+    );
     assert!(rc.contains("/var/run/plugkill-state"));
 }
 

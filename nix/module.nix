@@ -299,7 +299,9 @@ in
         ReadWritePaths = [
           "/var/log/plugkill"
           "/run/plugkill"
-          "/run/plugkill-state"
+          # "-": a missing directory must not stop the unit. The daemon then
+          # runs without saving and says so in its status.
+          "-/run/plugkill-state"
         ] ++ destructionWritePaths;
 
         # Process hardening
