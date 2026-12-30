@@ -88,7 +88,7 @@ Context=Status
 pub fn icon_name(state: &TrayState, blink_on: bool) -> &'static str {
     match state {
         TrayState::Armed => "plugkill-armed-symbolic",
-        TrayState::Learning
+        TrayState::Learning { .. }
         | TrayState::DryRun
         | TrayState::Pairing { .. }
         | TrayState::Degraded { .. }
@@ -137,7 +137,7 @@ mod tests {
                 secs_left: 5,
             },
             TrayState::DryRun,
-            TrayState::Learning,
+            TrayState::Learning { secs_left: None },
             TrayState::Pairing { secs_left: 42 },
             TrayState::Degraded {
                 buses: vec![("PCI", plugkill_core::ipc::BusState::MonitorOnly)],

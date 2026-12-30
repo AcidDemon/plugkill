@@ -295,6 +295,7 @@ pub const STALL_MS: u64 = 30_000;
 pub struct StatusFacts<'a> {
     pub armed: bool,
     pub disarm_remaining_secs: Option<u64>,
+    pub learn_remaining_secs: Option<u64>,
     /// None until the first poll has finished.
     pub last_poll_ms_ago: Option<u64>,
     pub mode: &'a str,
@@ -319,6 +320,7 @@ impl<'a> From<&'a serde_json::Value> for StatusFacts<'a> {
         Self {
             armed: data.get("armed").and_then(|v| v.as_bool()) == Some(true),
             disarm_remaining_secs: u64_of("disarm_remaining_secs"),
+            learn_remaining_secs: u64_of("learn_remaining_secs"),
             last_poll_ms_ago: u64_of("last_poll_ms_ago"),
             mode: data.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             dry_run: data.get("dry_run").and_then(|v| v.as_bool()) == Some(true),
@@ -349,7 +351,11 @@ pub enum Protection {
         secs_left: u64,
     },
     DryRun,
-    Learning,
+    /// `secs_left` is None when learn mode has no deadline: the daemon was
+    /// started with `--learn-mode`, or is older than `learn_remaining_secs`.
+    Learning {
+        secs_left: Option<u64>,
+    },
     /// The next new device is allowed instead of killed for.
     Pairing {
         secs_left: u64,
@@ -395,7 +401,9 @@ impl Protection {
             return Protection::DryRun;
         }
         if s.mode == "learn" {
-            return Protection::Learning;
+            return Protection::Learning {
+                secs_left: s.learn_remaining_secs,
+            };
         }
         if let Some(secs_left) = s.pairing_window_secs_left {
             return Protection::Pairing { secs_left };
@@ -440,9 +448,18 @@ impl Protection {
                 "Dry run".into(),
                 "violations are logged, nothing is killed".into(),
             ),
-            Protection::Learning => (
+            Protection::Learning { secs_left: None } => (
                 "Learning".into(),
                 "violations are logged, nothing is killed".into(),
+            ),
+            Protection::Learning {
+                secs_left: Some(secs),
+            } => (
+                "Learning".into(),
+                format!(
+                    "nothing is killed, enforces again in {}",
+                    format_duration(*secs)
+                ),
             ),
             Protection::Pairing { secs_left } => (
                 "Pairing".into(),
@@ -518,6 +535,9 @@ fn format_status(data: &serde_json::Value) -> String {
         && secs > 0
     {
         out.push(format!("Re-arms in: {}", format_duration(secs)));
+    }
+    if let Some(secs) = u64_of("learn_remaining_secs") {
+        out.push(format!("Learn ends: in {}", format_duration(secs)));
     }
     if data.get("dry_run").and_then(|v| v.as_bool()) == Some(true) {
         out.push("Dry run:    yes, violations are logged but nothing is killed".to_string());
@@ -1025,6 +1045,53 @@ mod tests {
         );
     }
 
+    /// The line shows while disarmed or in a dry run as well, where the first
+    /// line names that state.
+    #[test]
+    fn test_format_status_says_when_learn_mode_ends() {
+        let data = serde_json::json!({
+            "armed": true, "mode": "learn", "uptime_secs": 65, "learn_remaining_secs": 3123,
+            "usb_devices": 3, "thunderbolt_devices": 0, "sdcard_devices": 0, "pci_devices": 12,
+            "usb_watching": true, "violations_logged": 2, "last_poll_ms_ago": 120
+        });
+        assert_eq!(
+            format_status(&data),
+            "Protection: Learning, nothing is killed, enforces again in 52m 3s\n\
+             Status:     armed (learn mode)\n\
+             Uptime:     1m 5s\n\
+             Learn ends: in 52m 3s\n\
+             Devices:    3 USB IDs, 0 Thunderbolt, 0 SD card, 12 PCI\n\
+             Watching:   USB\n\
+             Violations: 2\n\
+             Last poll:  120ms ago"
+        );
+
+        let disarmed = format_status(&serde_json::json!({
+            "armed": false, "mode": "learn", "dry_run": true,
+            "disarm_remaining_secs": 252, "learn_remaining_secs": 3123
+        }));
+        let lines: Vec<&str> = disarmed.lines().collect();
+        assert_eq!(
+            lines[..5],
+            [
+                "Protection: Disarmed, re-arms in 4m 12s",
+                "Status:     disarmed (learn mode)",
+                "Re-arms in: 4m 12s",
+                "Learn ends: in 52m 3s",
+                "Dry run:    yes, violations are logged but nothing is killed",
+            ],
+            "{disarmed}"
+        );
+
+        for data in [
+            serde_json::json!({"armed": true, "mode": "learn", "learn_remaining_secs": null}),
+            serde_json::json!({"armed": true, "mode": "learn"}),
+        ] {
+            let out = format_status(&data);
+            assert!(!out.contains("Learn ends:"), "{out}");
+        }
+    }
+
     /// A bus the config switches on is not necessarily compared against
     /// anything, so `--status` gives every bus its `bus_states` value, says
     /// in the first line which ones are not enforced and leaves them out of
@@ -1391,8 +1458,18 @@ mod tests {
     #[test]
     fn test_protection_learning() {
         assert_eq!(
+            protection(serde_json::json!({"mode": "learn", "learn_remaining_secs": 3123})),
+            Protection::Learning {
+                secs_left: Some(3123)
+            }
+        );
+        assert_eq!(
             protection(serde_json::json!({"mode": "learn"})),
-            Protection::Learning
+            Protection::Learning { secs_left: None }
+        );
+        assert_eq!(
+            protection(serde_json::json!({"mode": "learn", "learn_remaining_secs": null})),
+            Protection::Learning { secs_left: None }
         );
     }
 
@@ -1459,7 +1536,7 @@ mod tests {
             (
                 "a grace in learn mode is not a kill",
                 serde_json::json!({"mode": "learn", "pending_violation": pending}),
-                Protection::Learning,
+                Protection::Learning { secs_left: None },
             ),
             (
                 "kill pending over an open pairing window",
@@ -1478,7 +1555,7 @@ mod tests {
             (
                 "learning over pairing",
                 serde_json::json!({"mode": "learn", "pairing_window_secs_left": 42}),
-                Protection::Learning,
+                Protection::Learning { secs_left: None },
             ),
             (
                 "pairing over degraded",
@@ -1513,7 +1590,7 @@ mod tests {
         );
         assert_eq!(
             older(serde_json::json!({"mode": "learn"})),
-            Protection::Learning
+            Protection::Learning { secs_left: None }
         );
         assert_eq!(
             older(serde_json::json!({"last_poll_ms_ago": null})),
@@ -1556,8 +1633,14 @@ mod tests {
             "Kill in 23 s, AC power removed"
         );
         assert_eq!(
-            wording(Protection::Learning),
+            wording(Protection::Learning { secs_left: None }),
             "Learning, violations are logged, nothing is killed"
+        );
+        assert_eq!(
+            wording(Protection::Learning {
+                secs_left: Some(3123)
+            }),
+            "Learning, nothing is killed, enforces again in 52m 3s"
         );
         assert_eq!(
             wording(Protection::Pairing { secs_left: 42 }),
@@ -1593,7 +1676,7 @@ mod tests {
                 secs_left: 5,
             },
             Protection::DryRun,
-            Protection::Learning,
+            Protection::Learning { secs_left: None },
             Protection::Pairing { secs_left: 42 },
             Protection::Degraded {
                 buses: vec![("PCI", BusState::MonitorOnly)],

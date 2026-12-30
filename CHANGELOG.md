@@ -16,6 +16,11 @@ change between minor versions, and any such change is listed here.
   baseline of closed with policy `kill`. It comes at start, after new
   baselines, and on each reload while the check waits. A line at info
   says when AC is connected or the lid is opened and the check starts.
+- `plugkill --status`, the tray menu and the dashboard show how long
+  learning mode has left when it has a time limit:
+  `Learning, nothing is killed, enforces again in 52m 3s`.
+  `plugkill --status` also prints `Learn ends: in 52m 3s`. Learning mode
+  started with `--learn-mode` has no time limit and shows none.
 
 ### Changed
 

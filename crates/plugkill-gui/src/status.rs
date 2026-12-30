@@ -90,6 +90,7 @@ impl<'a> From<&'a Status> for StatusFacts<'a> {
         Self {
             armed: s.armed,
             disarm_remaining_secs: s.disarm_remaining_secs,
+            learn_remaining_secs: s.rest.get("learn_remaining_secs").and_then(|v| v.as_u64()),
             last_poll_ms_ago: s.last_poll_ms_ago,
             mode: &s.mode,
             dry_run: s.dry_run,
@@ -443,7 +444,13 @@ mod tests {
             ),
             (
                 serde_json::json!({"last_poll_ms_ago": 180, "mode": "learn", "pending_violation": pending}),
-                TrayState::Learning,
+                TrayState::Learning { secs_left: None },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "mode": "learn", "learn_remaining_secs": 3123}),
+                TrayState::Learning {
+                    secs_left: Some(3123),
+                },
             ),
             (
                 serde_json::json!({"last_poll_ms_ago": 180, "pairing_window_secs_left": 42}),
@@ -451,7 +458,7 @@ mod tests {
             ),
             (
                 serde_json::json!({"last_poll_ms_ago": 180, "mode": "learn", "pairing_window_secs_left": 42}),
-                TrayState::Learning,
+                TrayState::Learning { secs_left: None },
             ),
             (
                 serde_json::json!({
