@@ -324,8 +324,14 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<()
 ///
 /// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
 /// is being broken, where a blocking open would wait for the break.
+/// O_NOCTTY keeps a terminal that a swap put at `path` from becoming the
+/// controlling terminal of the daemon.
 fn open_for_shredding(dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
-    let flags = OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let flags = OFlag::O_WRONLY
+        | OFlag::O_NOFOLLOW
+        | OFlag::O_NONBLOCK
+        | OFlag::O_CLOEXEC
+        | OFlag::O_NOCTTY;
     let fd = openat(dir, path, flags, Mode::empty())?;
     // SAFETY: openat returned a new descriptor that nothing else owns.
     Ok(unsafe { File::from_raw_fd(fd) })
