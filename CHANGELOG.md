@@ -15,6 +15,10 @@ change between minor versions, and any such change is listed here.
   countdown ring and the editor's syntax colours included, and the theme
   draws their buttons and switches. The fixed dark and light palettes are
   gone.
+- The tray menu no longer shows the time since the daemon's last poll.
+  That count was new in every status reply, so the menu changed once a
+  second even while nothing else did, and the panel was sent each change.
+  The Diagnostics panel in Settings still shows it as "Last poll".
 - Linux: the swap wipe refuses a `swap_device` that is in use at the kill,
   such as the partition under an encrypted swap or under LVM, or a mounted
   filesystem, where it used to overwrite it. The kill logs
