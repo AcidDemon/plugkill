@@ -222,7 +222,7 @@ in
       description = "plugkill hardware kill-switch daemon";
       after = [ "local-fs.target" "sysinit.target" ];
       wantedBy = [ "multi-user.target" ];
-      # wipe_swap runs swapoff, swapon and dd by bare name.
+      # wipe_swap runs swapoff and dd by bare name.
       path = [ pkgs.util-linux pkgs.coreutils ];
 
       serviceConfig = {
@@ -259,7 +259,7 @@ in
         # Capabilities the daemon needs
         AmbientCapabilities = [
           "CAP_SYS_BOOT"          # reboot(2) syscall for shutdown
-          "CAP_SYS_ADMIN"         # swapoff/swapon
+          "CAP_SYS_ADMIN"         # swapoff
           "CAP_DAC_READ_SEARCH"   # read sysfs
           "CAP_DAC_OVERRIDE"      # write log files, shred files
           "CAP_KILL"              # kill processes during shutdown
