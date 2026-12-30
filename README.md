@@ -95,7 +95,7 @@ sudo plugkill --pair 300            # a longer window, up to 3600 seconds
 sudo plugkill --allow-last          # allow the device that caused the last violation
 ```
 
-`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon restarts.
+`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon restarts. The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
 
 ```bash
 sudo plugkill --allowances              # table of what is allowed right now
@@ -309,7 +309,7 @@ Client, against a running daemon:
       --reload              Reload the configuration
       --pair [SECONDS]      Admit the next new device (default 60, max 3600)
       --allow-last          Allow the device that caused the last violation
-      --for <DURATION>      Expiry for --pair or --allow-last (default: none)
+      --for <DURATION>      Expiry for --pair or --allow-last (default: none, max 720h)
       --revoke <SELECTOR>   Revoke one allowance
       --revoke-all          Revoke every allowance
       --allowances          List active allowances

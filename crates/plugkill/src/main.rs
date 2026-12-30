@@ -129,7 +129,7 @@ struct Cli {
     #[arg(long)]
     allow_last: bool,
 
-    /// Expiry for --pair or --allow-last, such as 30s, 10m or 2h (default: none)
+    /// Expiry for --pair or --allow-last, such as 30s, 10m or 2h (default: none, max 720h)
     #[arg(long, value_name = "DURATION")]
     r#for: Option<String>,
 
@@ -2983,6 +2983,26 @@ mod tests {
         let st = st.lock().unwrap();
         assert!(st.allowances.is_empty());
         assert!(st.pairing.is_none(), "the window is closed");
+    }
+
+    /// The maximum `--help` gives for `--for` is the one the CLI enforces,
+    /// written in a unit `--for` takes.
+    #[test]
+    fn test_the_for_help_names_the_cap_the_cli_enforces() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let help = cmd
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("for"))
+            .and_then(|arg| arg.get_help())
+            .expect("--for has help text")
+            .to_string();
+        assert!(help.contains("max 720h"), "{help}");
+
+        let check = |s| ipc::parse_duration_secs(s).and_then(socket::check_for_secs);
+        assert_eq!(check("720h"), Ok(30 * 24 * 3600));
+        let refusal = check("721h").unwrap_err();
+        assert!(refusal.contains("30 days"), "{refusal}");
     }
 
     /// W9: a socket handler that panicked with the state lock held poisoned
