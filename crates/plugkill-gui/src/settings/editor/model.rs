@@ -489,6 +489,10 @@ pub fn readonly_text(config: &Config) -> String {
             .as_ref()
             .map_or(String::new(), |s| format!(" ({s})")),
     ));
+    out.push_str(&match d.deadline_secs {
+        0 => "\nKill deadline: off".to_string(),
+        s => format!("\nKill deadline: powers off {s} s after a kill starts"),
+    });
     out
 }
 
@@ -823,5 +827,23 @@ mod tests {
         let text = readonly_text(&c);
         assert!(text.contains("/sbin/poweroff -f"), "{text}");
         assert!(text.contains("Files shredded: /root/secret"));
+    }
+
+    #[test]
+    fn test_the_read_only_section_ends_with_the_kill_deadline() {
+        let mut c = Config::default();
+        assert_eq!(
+            readonly_text(&c).lines().last(),
+            Some("Kill deadline: powers off 30 s after a kill starts")
+        );
+
+        c.destruction.deadline_secs = 0;
+        assert_eq!(readonly_text(&c).lines().last(), Some("Kill deadline: off"));
+
+        c.destruction.deadline_secs = 45;
+        assert_eq!(
+            readonly_text(&c).lines().last(),
+            Some("Kill deadline: powers off 45 s after a kill starts")
+        );
     }
 }

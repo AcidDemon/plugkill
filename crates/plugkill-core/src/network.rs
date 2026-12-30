@@ -24,7 +24,7 @@ impl fmt::Display for LinkState {
 }
 
 /// Snapshot of all monitored network interfaces and their link states.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkSnapshot {
     interfaces: HashMap<String, LinkState>,
 }
@@ -48,6 +48,10 @@ impl fmt::Display for NetworkChange {
 }
 
 impl NetworkSnapshot {
+    pub fn from_map(interfaces: HashMap<String, LinkState>) -> Self {
+        Self { interfaces }
+    }
+
     /// The monitored interfaces and their link states.
     pub fn interfaces(&self) -> &HashMap<String, LinkState> {
         &self.interfaces
