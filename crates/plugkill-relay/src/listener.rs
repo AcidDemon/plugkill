@@ -2,10 +2,11 @@ use crate::config::Config;
 use crate::crypto::{self, NonceCache};
 use crate::notify::LastRelayed;
 use crate::protocol::{self, PacketType};
-use crate::sender;
+use crate::sender::{self, FirstRound, FirstRoundOver};
 use crate::trigger;
 use log::{error, info, warn};
 use std::net::UdpSocket;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
@@ -16,8 +17,9 @@ const TIMESTAMP_WINDOW_SECS: u64 = 5;
 /// How long one receive waits before the listener looks at `shutdown` again.
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Starts this machine's kill sequence with a peer's reason.
-type LocalKill = Arc<dyn Fn(&str) + Send + Sync>;
+/// Starts this machine's kill sequence with a peer's reason. A direct
+/// power-off waits for the first round of the pass-on first.
+type LocalKill = Arc<dyn Fn(&str, FirstRoundOver) + Send + Sync>;
 
 /// The threads of the local kills this listener started. `main` owns the
 /// list and waits for them before the relay exits: each may still have to
@@ -35,13 +37,28 @@ pub fn bind(port: u16) -> Result<UdpSocket, String> {
 /// When `dry_run` is true, KILL packets are validated and ACKed but
 /// no local kill or chain propagation is triggered.
 pub fn run(socket: &UdpSocket, node: &Node, shutdown: &AtomicBool) {
-    let plugkill_socket = node.config.general.plugkill_socket.clone();
-    let local_kill: LocalKill = Arc::new(move |reason: &str| {
-        trigger::trigger_local_kill(&plugkill_socket, reason, &trigger::force_poweroff)
-    });
+    let local_kill = plugkill_kill(
+        node.config.general.plugkill_socket.clone(),
+        trigger::force_poweroff,
+    );
     if let Err(e) = serve(socket, node, shutdown, &local_kill) {
         error!("UDP listener: {e}");
     }
+}
+
+/// Ask plugkill on `plugkill_socket` to kill. When that ends in `power_off`,
+/// wait for the first round of the pass-on, [`sender::POWER_OFF_WAIT`] at
+/// most, before it.
+fn plugkill_kill(
+    plugkill_socket: PathBuf,
+    power_off: impl Fn() + Send + Sync + 'static,
+) -> LocalKill {
+    Arc::new(move |reason: &str, first_round: FirstRoundOver| {
+        trigger::trigger_local_kill(&plugkill_socket, reason, &|| {
+            first_round.wait(sender::POWER_OFF_WAIT);
+            power_off();
+        })
+    })
 }
 
 /// What the listener acts with.
@@ -147,8 +164,14 @@ fn serve(
                 } else if node.last_relayed.claim() {
                     // Claimed before the local kill: the daemon's notice of
                     // that kill must find this KILL already passed on.
-                    start_local_kill(local_kill, &packet.reason, node.local_kills);
-                    relay(node, &packet.reason, packet.sender_id);
+                    let (first_round, first_round_over) = sender::first_round();
+                    start_local_kill(
+                        local_kill,
+                        &packet.reason,
+                        first_round_over,
+                        node.local_kills,
+                    );
+                    relay(node, &packet.reason, packet.sender_id, first_round);
                 } else {
                     info!(
                         "KILL from '{}' came after this relay sent one, only ACKed",
@@ -189,7 +212,12 @@ fn unix_now() -> u64 {
 /// calling it. Asking the daemon and watching it start takes seconds, and the
 /// listener keeps answering retries meanwhile. The thread is in `local_kills`
 /// when this returns.
-fn start_local_kill(local_kill: &LocalKill, reason: &str, local_kills: &LocalKills) {
+fn start_local_kill(
+    local_kill: &LocalKill,
+    reason: &str,
+    first_round: FirstRoundOver,
+    local_kills: &LocalKills,
+) {
     let (calling, called) = mpsc::channel();
     let kill = Arc::clone(local_kill);
     let owned_reason = reason.to_string();
@@ -197,7 +225,7 @@ fn start_local_kill(local_kill: &LocalKill, reason: &str, local_kills: &LocalKil
         .name("local-kill".to_string())
         .spawn(move || {
             let _ = calling.send(());
-            kill(&owned_reason);
+            kill(&owned_reason, first_round);
         });
     match spawned {
         Ok(handle) => {
@@ -209,18 +237,22 @@ fn start_local_kill(local_kill: &LocalKill, reason: &str, local_kills: &LocalKil
         }
         Err(e) => {
             error!("cannot start the local kill thread, killing from the listener: {e}");
-            local_kill(reason);
+            // The pass-on starts only after this returns, so there is no
+            // first round to wait for.
+            local_kill(reason, sender::no_first_round());
         }
     }
 }
 
 /// Pass a peer's KILL on to every other peer, on its own thread so the
-/// listener keeps answering retries.
-fn relay(node: &Node, reason: &str, sender_id: [u8; 32]) {
+/// listener keeps answering retries. The fan-out holds `first_round` until
+/// its first round is over.
+fn relay(node: &Node, reason: &str, sender_id: [u8; 32], first_round: FirstRound) {
     let config = node.config.clone();
     let private_key = *node.private_key;
     let our_pubkey = *node.our_pubkey;
     let wire_reason = format!("relay:{reason}");
+    let fallback_round = first_round.clone();
     let spawned = thread::Builder::new()
         .name("relay".to_string())
         .spawn(move || {
@@ -230,6 +262,7 @@ fn relay(node: &Node, reason: &str, sender_id: [u8; 32]) {
                 &our_pubkey,
                 &wire_reason,
                 Some(&sender_id),
+                Some(first_round),
             );
             log_timed_out(&result);
         });
@@ -241,6 +274,7 @@ fn relay(node: &Node, reason: &str, sender_id: [u8; 32]) {
             node.our_pubkey,
             &format!("relay:{reason}"),
             Some(&sender_id),
+            Some(fallback_round),
         );
         log_timed_out(&result);
     }
@@ -350,7 +384,17 @@ mod tests {
         last_relayed: Arc<LastRelayed>,
         local_kill: impl Fn(&str) + Send + Sync + 'static,
     ) -> Running {
-        let local_kill: LocalKill = Arc::new(local_kill);
+        let local_kill: LocalKill = Arc::new(move |reason: &str, _| local_kill(reason));
+        listen_with(socket, config, private_key, last_relayed, local_kill)
+    }
+
+    fn listen_with(
+        socket: UdpSocket,
+        config: Config,
+        private_key: [u8; 32],
+        last_relayed: Arc<LastRelayed>,
+        local_kill: LocalKill,
+    ) -> Running {
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = shutdown.clone();
         let local_kills = Arc::new(LocalKills::default());
@@ -562,7 +606,7 @@ mod tests {
     fn started_local_kill_is_in_the_shared_list() {
         let (release, released) = mpsc::channel::<()>();
         let released = Mutex::new(released);
-        let local_kill: LocalKill = Arc::new(move |_| {
+        let local_kill: LocalKill = Arc::new(move |_, _| {
             let _ = released
                 .lock()
                 .unwrap()
@@ -570,7 +614,7 @@ mod tests {
         });
         let local_kills = LocalKills::default();
 
-        start_local_kill(&local_kill, "usb", &local_kills);
+        start_local_kill(&local_kill, "usb", sender::first_round().1, &local_kills);
 
         assert_eq!(local_kills.lock().unwrap().len(), 1);
         release.send(()).unwrap();
@@ -651,7 +695,14 @@ mod tests {
             })
             .collect();
 
-        let result = sender::fan_out(&config(peers_of(0)), &keys[0].0, &keys[0].1, "usb", None);
+        let result = sender::fan_out(
+            &config(peers_of(0)),
+            &keys[0].0,
+            &keys[0].1,
+            "usb",
+            None,
+            None,
+        );
         let mut acked = result.acked;
         acked.sort();
         let others: Vec<_> = (1..size).map(|j| format!("node{j}")).collect();
@@ -831,7 +882,7 @@ mod tests {
         };
         let started = Instant::now();
         let fan = thread::spawn(move || {
-            sender::fan_out(&sender_config, &sender_key, &sender_pub, "usb", None)
+            sender::fan_out(&sender_config, &sender_key, &sender_pub, "usb", None, None)
         });
 
         thread::sleep(Duration::from_secs(2));
@@ -854,5 +905,100 @@ mod tests {
         // The ACK goes out before the local kill, which runs on its own thread.
         thread::sleep(Duration::from_millis(100));
         assert_eq!(kills.load(Ordering::SeqCst), 1);
+    }
+
+    /// The nonces of the KILLs waiting on `socket`.
+    fn waiting_kills(socket: &UdpSocket) -> Vec<[u8; 16]> {
+        socket.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+        let mut nonces = Vec::new();
+        while let Ok(n) = socket.recv(&mut buf) {
+            let (packet, _, _) = protocol::deserialize(&buf[..n]).unwrap();
+            assert_eq!(packet.packet_type, PacketType::Kill);
+            nonces.push(packet.nonce);
+        }
+        nonces
+    }
+
+    /// plugkill is not running, so the local kill powers off directly. By
+    /// then the next peer, which never ACKs, has had the whole first round.
+    #[test]
+    fn direct_power_off_waits_for_the_first_round_of_the_pass_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, _) = crypto::generate_keypair();
+        let (_, next_pub) = crypto::generate_keypair();
+        let next = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let mut cfg = config(vec![
+            peer("origin", &origin_pub, None),
+            peer("next", &next_pub, Some(next.local_addr().unwrap())),
+        ]);
+        cfg.general.plugkill_socket = dir.path().join("missing.sock");
+        cfg.retry = RetryConfig {
+            ack_timeout_ms: 50,
+            max_retries: 3,
+            retry_deadline_secs: 0,
+        };
+        let (powered_off, power_offs) = mpsc::channel();
+        let local_kill = plugkill_kill(cfg.general.plugkill_socket.clone(), move || {
+            let _ = powered_off.send((Instant::now(), waiting_kills(&next)));
+        });
+        let _node = listen_with(socket, cfg, node_key, Arc::default(), local_kill);
+
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let kill = kill_packet(
+            &origin_key,
+            &origin_pub,
+            &crypto::random_nonce(),
+            now_secs(),
+        );
+        let sent = Instant::now();
+        origin.send_to(&kill, node_addr).unwrap();
+
+        let (at, nonces) = power_offs
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no power-off");
+        let elapsed = at.duration_since(sent);
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(nonces.len(), 4, "{nonces:?}");
+        assert!(nonces.iter().all(|n| *n == nonces[0]), "{nonces:?}");
+    }
+
+    /// The only peer with an address is the one the KILL came from, so there
+    /// is no first round to wait for.
+    #[test]
+    fn direct_power_off_does_not_wait_when_only_the_origin_is_a_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let mut cfg = config(vec![peer(
+            "origin",
+            &origin_pub,
+            Some(origin.local_addr().unwrap()),
+        )]);
+        cfg.general.plugkill_socket = dir.path().join("missing.sock");
+        let (powered_off, power_offs) = mpsc::channel();
+        let local_kill = plugkill_kill(cfg.general.plugkill_socket.clone(), move || {
+            let _ = powered_off.send(Instant::now());
+        });
+        let _node = listen_with(socket, cfg, node_key, Arc::default(), local_kill);
+
+        let nonce = crypto::random_nonce();
+        let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
+        let sent = Instant::now();
+        origin.send_to(&kill, node_addr).unwrap();
+
+        let at = power_offs
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no power-off");
+        let elapsed = at.duration_since(sent);
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
     }
 }

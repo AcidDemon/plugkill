@@ -203,6 +203,7 @@ fn act(notice: &Notice, relay: &Relay) -> (Answer, Option<FanOut>) {
         &relay.our_pubkey,
         WIRE_REASON,
         None,
+        None,
     );
     if fan.sent == 0 {
         error!("no KILL datagram went out, no peer learns of this kill yet");
