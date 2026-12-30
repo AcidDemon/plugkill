@@ -469,7 +469,7 @@ UMask=0077
 WantedBy=multi-user.target
 ```
 
-A kill blocks SIGTERM, so a `systemctl poweroff` or a press of the power key during one waits `TimeoutStopSec` and then ends the daemon with SIGKILL, wherever the kill has got to. 120 s covers the default `deadline_secs` of 30: if you raise `deadline_secs`, raise `TimeoutStopSec` to at least 30 s more than it. With `deadline_secs = 0` nothing else limits the kill, and a shutdown cuts off a kill that runs longer than 120 s.
+A kill blocks SIGTERM, so a `systemctl poweroff` or a press of the power key during one waits `TimeoutStopSec` and then ends the daemon with SIGKILL, wherever the kill has got to. 120 s covers the default `deadline_secs` of 30: if you raise `deadline_secs`, raise `TimeoutStopSec` to at least 30 s more than it. The shutdown job has a limit of its own: `poweroff.target`, `reboot.target` and `halt.target` set `JobTimeoutSec=30min` with a forced power-off, reboot or halt, so a shutdown ends a kill 30 minutes after it started, whatever `TimeoutStopSec` says. With `deadline_secs = 0` nothing else limits the kill, and a shutdown cuts the kill off 120 s after the shutdown started.
 
 The power-off tries `reboot(2)` first, which works with the `CAP_SYS_BOOT` the daemon has as root, and that is the step that powers off. The `Sysrq` step after it does not work under this unit or the NixOS one: `ProtectKernelTunables=true` makes `/proc/sysrq-trigger` read-only, so its write fails.
 
@@ -509,6 +509,8 @@ service plugkill start
 Test with `plugkill_flags="--dry-run"` in `/etc/rc.conf` first, or run `plugkill --dry-run` by hand. Set `plugkill_socket_group` to a group name to pass `--socket-group` to plugkill, making the control socket accessible to that group. The rc script sends the daemon's output to syslog at the `authpriv` facility under the `plugkill` tag, so warnings go to `/var/log/auth.log`, which only root can read. The copy in `/var/log/auth.log` and the rotated copies next to it, `/var/log/auth.log.0.bz2` through `/var/log/auth.log.6.bz2`, stay after `melt_self`. To remove them, list them in `files_to_remove` under `[destruction]`; the kill sequence shreds that list first, and a file that does not exist costs one error line and nothing more. The relay has its own script at `freebsd/rc.d/plugkill-relay` with the `plugkill_relay_enable` knob; its output goes to `/var/log/auth.log` under the `plugkill_relay` tag.
 
 Config lives in `/usr/local/etc/plugkill` and the control socket in `/var/run/plugkill`.
+
+A shutdown gives a running kill about 100 s: the rc script waits for plugkill, which blocks SIGTERM during a kill, until `rcshutdown_timeout` (90 s by default) ends `rc.shutdown`, and init sends SIGKILL 10 s after that. With `deadline_secs` above 60, set `rcshutdown_timeout` in `/etc/rc.conf` to at least 30 more than `deadline_secs`, and `kern.init_shutdown_timeout` in `/etc/sysctl.conf`, which is init's own limit on `rc.shutdown` and 120 by default, above `rcshutdown_timeout`.
 
 Lid monitoring needs the machine awake long enough for plugkill to see the close, so hand the event to plugkill instead of ACPI:
 
