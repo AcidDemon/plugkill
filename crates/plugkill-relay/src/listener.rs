@@ -1087,4 +1087,50 @@ mod tests {
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
         assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
     }
+
+    /// plugkill's own notice opened the window and its pass-on began then.
+    /// A peer's KILL that ends in the direct power-off passes nothing on, so
+    /// the power-off has no first round of its own to wait for.
+    #[test]
+    fn direct_power_off_after_the_daemons_own_kill_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin_key, origin_pub) = crypto::generate_keypair();
+        let (node_key, node_pub) = crypto::generate_keypair();
+        let (_, next_pub) = crypto::generate_keypair();
+        let next = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let node_addr = socket.local_addr().unwrap();
+        let mut cfg = config(vec![
+            peer("origin", &origin_pub, None),
+            peer("next", &next_pub, Some(next.local_addr().unwrap())),
+        ]);
+        cfg.general.plugkill_socket = dir.path().join("missing.sock");
+        // A first round to "next" would outlast POWER_OFF_WAIT.
+        cfg.retry = RetryConfig {
+            ack_timeout_ms: 500,
+            max_retries: 3,
+            retry_deadline_secs: 0,
+        };
+        let (powered_off, power_offs) = mpsc::channel();
+        let local_kill = plugkill_kill(cfg.general.plugkill_socket.clone(), move || {
+            let _ = powered_off.send((Instant::now(), waiting_kills(&next)));
+        });
+        let window = Arc::new(LastRelayed::default());
+        assert!(window.claim());
+        let _node = listen_with(socket, cfg, node_key, window, local_kill);
+
+        let origin = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let nonce = crypto::random_nonce();
+        let kill = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
+        let sent = Instant::now();
+        origin.send_to(&kill, node_addr).unwrap();
+
+        let (at, nonces) = power_offs
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no power-off");
+        let elapsed = at.duration_since(sent);
+        assert!(elapsed < sender::POWER_OFF_WAIT / 2, "{elapsed:?}");
+        assert!(nonces.is_empty(), "{nonces:?}");
+        assert!(receive_ack(&origin, &nonce, &node_pub), "no ACK");
+    }
 }
