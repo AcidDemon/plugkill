@@ -3040,7 +3040,12 @@ mod tests {
         cfg.general.relay_socket = Some(relay_path);
         let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
 
-        assert!(!crate::handle_violation(&st, "USB VIOLATION: test", &cfg));
+        assert!(!crate::handle_violation(
+            &st,
+            "usb",
+            "USB VIOLATION: test",
+            &cfg
+        ));
         assert!(handle_enforce(&st, Some(0)).ok);
 
         let s = st.lock().unwrap();

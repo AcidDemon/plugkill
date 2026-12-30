@@ -1573,6 +1573,7 @@ mod tests {
             Path::new("/etc/plugkill/config.toml"),
             "usb",
             &NeverPowerOff,
+            &|| (),
         );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
@@ -1601,6 +1602,7 @@ mod tests {
             Path::new("/etc/plugkill/config.toml"),
             "usb",
             &NeverPowerOff,
+            &|| (),
         );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
