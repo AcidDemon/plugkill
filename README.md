@@ -196,7 +196,7 @@ On Wayland compositors that implement wlr-layer-shell (Hyprland, Sway, KWin) the
 
 ### Asking for a password first
 
-Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the two that let a device through, `--pair` and `--allow-last`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which is on by default and needs `security.polkit.enable`, see NixOS below.
+Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the two that let a device through, `--pair` and `--allow-last`. Learning mode ends with new baselines when it runs out, as a disarm does, so `learn` lets a device through just as `disarm` does: give `net.acidnetworks.plugkill.learn` no looser polkit rule than `net.acidnetworks.plugkill.disarm`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which is on by default and needs `security.polkit.enable`, see NixOS below.
 
 Polkit has to know the actions before it can be asked about them, so a source install needs the action file as well. The Nix package installs it already:
 
