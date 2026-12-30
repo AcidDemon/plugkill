@@ -648,7 +648,8 @@ fn main() {
     };
 
     let pci_baseline = if cfg.general.watch_pci {
-        match pci::enumerate_pci(&cfg.pci.ignore, &HashSet::new()) {
+        let (ignore, exact) = pci_ignore(&cfg, &HashSet::new());
+        match pci::enumerate_pci(&ignore, &exact) {
             Ok(snapshot) => {
                 info!(
                     "PCI baseline: {} device(s) (policy: {})",
@@ -1347,23 +1348,21 @@ fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: BootInstant) -> Hash
         .collect()
 }
 
-/// The config ignore list and the allowed PCI selectors, kept apart. PCI
+/// The config ignore tokens and the exact PCI selectors, kept apart. PCI
 /// filters at enumeration rather than against a whitelist snapshot, so that is
 /// where its allowances go: the same point the config exception is already
-/// applied. Config entries keep their substring match; allowances must match
-/// one selector exactly. Spec A4.
+/// applied. Config entries that are full selectors match exactly; shorter
+/// entries keep their substring match. Allowances must match one selector
+/// exactly. Spec A4.
 fn pci_ignore(
     cfg: &config::Config,
     allowed: &HashSet<DeviceRef>,
 ) -> (Vec<String>, HashSet<String>) {
-    let ignore = cfg.pci.ignore.clone();
-    let exact = allowed
-        .iter()
-        .filter_map(|id| match id {
-            DeviceRef::Pci(selector) => Some(selector.clone()),
-            _ => None,
-        })
-        .collect();
+    let (ignore, mut exact) = pci::split_ignore(&cfg.pci.ignore);
+    exact.extend(allowed.iter().filter_map(|id| match id {
+        DeviceRef::Pci(selector) => Some(selector.clone()),
+        _ => None,
+    }));
     (ignore, exact)
 }
 
@@ -3274,6 +3273,18 @@ mod tests {
         assert!(ignore.contains(&"0000:00:1f".to_string()));
         assert!(!ignore.contains(&"0000:01:00.0".to_string()));
         assert!(exact.contains("0000:01:00.0"));
+    }
+
+    /// A full selector written into config `pci.ignore` matches only that
+    /// device, while shorter entries stay substring tokens.
+    #[test]
+    fn test_a_full_config_pci_selector_joins_the_exact_list() {
+        let cfg = config::parse("[pci]\nignore = [\"0000:01:00.0\", \"pci0:2:0\"]\n").unwrap();
+        let (ignore, exact) = pci_ignore(&cfg, &HashSet::new());
+
+        assert_eq!(ignore, vec!["pci0:2:0".to_string()]);
+        assert!(exact.contains("0000:01:00.0"));
+        assert!(!exact.contains("pci0:2:0"));
     }
 
     fn empty_baselines() -> Baselines {

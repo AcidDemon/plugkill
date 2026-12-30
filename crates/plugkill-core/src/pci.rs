@@ -64,13 +64,73 @@ impl PciSnapshot {
 
 /// A selector is ignored if it is in `exact`, or if it contains any non-empty
 /// config ignore token as a substring, so `pci0:1:0` can mask a whole slot's
-/// flapping functions. Exact matches keep an allowance for `0000:01:00.0` from
-/// also hiding `10000:01:00.0`.
+/// flapping functions. Exact matches keep an allowance or a full config
+/// selector for `0000:01:00.0` from also hiding `10000:01:00.0`.
 fn is_ignored(selector: &str, ignore: &[String], exact: &HashSet<String>) -> bool {
     exact.contains(selector)
         || ignore
             .iter()
             .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
+}
+
+/// A full Linux (`0000:01:00.0`) or FreeBSD (`pci0:1:0:0`) selector.
+fn is_full_selector(entry: &str) -> bool {
+    is_linux_selector(entry) || is_freebsd_selector(entry)
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+}
+
+fn is_linux_selector(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let (Some(domain), Some(bus), Some(devfn), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    domain.len() >= 4
+        && domain.bytes().all(is_hex_digit)
+        && bus.len() == 2
+        && bus.bytes().all(is_hex_digit)
+        && devfn.len() == 4
+        && devfn.as_bytes()[0..2].iter().copied().all(is_hex_digit)
+        && devfn.as_bytes()[2] == b'.'
+        && matches!(devfn.as_bytes()[3], b'0'..=b'7')
+}
+
+fn is_freebsd_selector(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("pci") else {
+        return false;
+    };
+    let mut parts = rest.split(':');
+    let (Some(domain), Some(bus), Some(slot), Some(function), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    [domain, bus, slot, function]
+        .iter()
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Split config ignore entries into full selectors (matched exactly) and
+/// shorter tokens (matched as substrings).
+pub fn split_ignore(entries: &[String]) -> (Vec<String>, HashSet<String>) {
+    let mut ignore = Vec::new();
+    let mut exact = HashSet::new();
+    for entry in entries {
+        if is_full_selector(entry) {
+            exact.insert(entry.clone());
+        } else {
+            ignore.push(entry.clone());
+        }
+    }
+    (ignore, exact)
 }
 
 /// Enumerate connected PCI devices, excluding any matching `ignore` substring
@@ -279,9 +339,53 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
     #[test]
     fn test_a_config_ignore_entry_still_matches_as_a_substring() {
         let ig = vec!["01:00".to_string()];
-        let exact = HashSet::from(["0000:01:00.0".to_string()]);
+        let exact = HashSet::new();
         assert!(is_ignored("0000:01:00.0", &ig, &exact));
         assert!(is_ignored("10000:01:00.0", &ig, &exact));
+    }
+
+    #[test]
+    fn test_is_full_selector() {
+        assert!(is_full_selector("0000:01:00.0"));
+        assert!(is_full_selector("10000:01:00.0"));
+        assert!(is_full_selector("pci0:1:0:0"));
+        assert!(is_full_selector("pci12:31:7:7"));
+        assert!(!is_full_selector("0000:01:00"));
+        assert!(!is_full_selector("01:00"));
+        assert!(!is_full_selector("pci0:2:0"));
+        assert!(!is_full_selector("0000:01:00.8"));
+        assert!(!is_full_selector("0000:01:00.0extra"));
+        assert!(!is_full_selector("000:01:00.0"));
+        assert!(!is_full_selector("0000:01:00:0"));
+        assert!(!is_full_selector("pci0:1:0"));
+        assert!(!is_full_selector("pci0:1:0:0:"));
+        assert!(!is_full_selector(""));
+    }
+
+    #[test]
+    fn test_a_full_config_selector_matches_only_itself() {
+        let (ignore, exact) = split_ignore(&["0000:01:00.0".to_string()]);
+        assert!(ignore.is_empty());
+        assert!(is_ignored("0000:01:00.0", &ignore, &exact));
+        assert!(!is_ignored("10000:01:00.0", &ignore, &exact));
+    }
+
+    #[test]
+    fn test_a_full_freebsd_config_selector_matches_only_itself() {
+        let (ignore, exact) = split_ignore(&["pci0:1:0:0".to_string()]);
+        assert!(ignore.is_empty());
+        assert!(is_ignored("pci0:1:0:0", &ignore, &exact));
+        assert!(!is_ignored("pci0:1:0:1", &ignore, &exact));
+        assert!(!is_ignored("pci1:1:0:0", &ignore, &exact));
+    }
+
+    #[test]
+    fn test_a_configured_full_selector_is_exact_after_parsing_toml() {
+        let cfg = crate::config::parse("[pci]\nignore = [\"0000:01:00.0\"]\n").unwrap();
+        let (ignore, exact) = split_ignore(&cfg.pci.ignore);
+        assert!(ignore.is_empty());
+        assert!(is_ignored("0000:01:00.0", &ignore, &exact));
+        assert!(!is_ignored("10000:01:00.0", &ignore, &exact));
     }
 
     #[test]

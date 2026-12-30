@@ -257,7 +257,11 @@ grace_secs = 0
 
 [pci]
 policy = "monitor"               # kill, monitor
-ignore = []                      # selectors to ignore, e.g. "0000:01:00.0" ("pci0:1:0:0" on FreeBSD)
+# A full selector matches only that device, e.g. "0000:01:00.0" on Linux or
+# "pci0:1:0:0" on FreeBSD. A shorter entry matches any selector that contains
+# it, so "0000:00:1f" also matches "10000:00:1f.0" and "pci0:1:1" also matches
+# "pci0:1:10:0".
+ignore = []                      # selectors to ignore
 
 [display]
 policy = "monitor"               # kill, monitor

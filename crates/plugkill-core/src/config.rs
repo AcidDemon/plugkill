@@ -348,9 +348,9 @@ fn default_pci_policy() -> PciPolicy {
 pub struct PciConfig {
     #[serde(default = "default_pci_policy")]
     pub policy: PciPolicy,
-    /// Selectors to never trigger on (substring match), for devices that flap
-    /// under power management. Format is OS-specific: `0000:01:00.0` on Linux,
-    /// `pci0:1:0:0` on FreeBSD.
+    /// Selectors to never trigger on. A full selector matches only that device;
+    /// a shorter entry matches any selector that contains it. Format is
+    /// OS-specific: `0000:01:00.0` on Linux, `pci0:1:0:0` on FreeBSD.
     #[serde(default)]
     pub ignore: Vec<String>,
 }
@@ -971,8 +971,9 @@ devices = []
 #   "kill"    triggers on any PCI device add or remove
 #   "monitor" logs PCI changes without triggering (default)
 # policy = "monitor"
-# Selectors to ignore (substring match) for devices that flap under power
-# management. Linux uses "0000:01:00.0", FreeBSD uses "pci0:1:0:0".
+# Selectors to ignore for devices that flap under power management. A full
+# selector matches only that device; a shorter entry matches any selector that
+# contains it. Linux uses "0000:01:00.0", FreeBSD uses "pci0:1:0:0".
 # ignore = []
 
 [display]
