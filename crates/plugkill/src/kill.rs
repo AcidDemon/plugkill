@@ -1592,6 +1592,23 @@ mod tests {
         assert!(data[len - 4097..].iter().any(|&b| b != 0));
     }
 
+    /// The first of the two dd runs on a file with a partial MiB. uutils dd
+    /// 0.10.0 cuts a regular file on its standard output to the end of what
+    /// the run wrote, unless the run has `conv=notrunc`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_part_keeps_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + 4097;
+        zero_file(&path, len);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        overwrite_part(file, MIB, 1, 0, &path).unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_overwrite_swap_file_under_one_mebibyte() {
