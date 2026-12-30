@@ -1,4 +1,4 @@
-//! The diagnostics panel: the questions that cost an evening (G1 to G3).
+//! The diagnostics panel: the questions that cost an evening.
 //!
 //! Every answer comes from what is already on this machine: the status the
 //! poll loop fetched, the socket's own permissions, this process's groups,
@@ -18,7 +18,7 @@ use std::rc::Rc;
 /// a polkit agent started since it opened should turn up without a restart,
 /// but not at the price of a walk every second on the GTK thread.
 ///
-/// ponytail: the walk is still on the GTK thread, bounded by this and by
+/// The walk is still on the GTK thread, bounded by this and by
 /// `Settings::update` skipping a hidden window, so it costs a burst every 15
 /// updates while the window is open and nothing at all while it is not. Move
 /// `read_env` onto the poll thread and carry the answer on `Update` if that
@@ -55,7 +55,7 @@ impl Verdict {
 }
 
 /// One line of the panel: a question, a plain verdict, and where it fails the
-/// one thing to do about it (G2).
+/// one thing to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Check {
     pub label: &'static str,
@@ -117,7 +117,7 @@ struct Facts {
     pub status: Option<Status>,
 }
 
-/// The panel, top to bottom (G1). Pure: same facts, same lines.
+/// The panel, top to bottom. Pure: same facts, same lines.
 fn checks(f: &Facts) -> Vec<Check> {
     vec![
         daemon(f),
@@ -256,7 +256,7 @@ fn config_path(f: &Facts) -> Check {
     const LABEL: &str = "Config path";
     match f.status.as_ref().map(|s| s.config_path.as_str()) {
         Some(path) if !path.is_empty() => ok(LABEL, path),
-        // A daemon older than C1 does not report one, and a guess here is
+        // An older daemon does not report one, and a guess here is
         // exactly the guess this field exists to remove.
         Some(_) => unknown(LABEL, "this daemon does not report the file it loaded"),
         None => unknown(LABEL, "the daemon has not answered"),
@@ -272,7 +272,7 @@ fn daemon_version(f: &Facts) -> Check {
     }
 }
 
-/// The whole panel as text, for pasting into a bug report (G3).
+/// The whole panel as text, for pasting into a bug report.
 fn report(checks: &[Check]) -> String {
     let mut out = String::from("plugkill diagnostics\n");
     for check in checks {
@@ -401,7 +401,7 @@ pub struct DiagnosticsPanel {
     /// The class each verdict label wears now, so it can be taken off again.
     classes: RefCell<Vec<&'static str>>,
     socket: PathBuf,
-    /// The one reader of the daemon's config file (C1, C2). Asking it here
+    /// The one reader of the daemon's config file. Asking it here
     /// is a field read; reading and parsing the file a second time would not
     /// be.
     editor: Rc<EditorPanel>,

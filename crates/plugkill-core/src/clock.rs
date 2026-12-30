@@ -3,18 +3,20 @@
 //! `Instant` is `CLOCK_MONOTONIC` on Linux, which stops during suspend: a one
 //! hour disarm followed by closing the lid would leave the rest of the hour
 //! open to whoever resumes the laptop. `BootInstant` reads `CLOCK_BOOTTIME`
-//! there, which counts the suspended time too. Other platforms keep `Instant`
-//! semantics.
+//! there, which counts the suspended time too. FreeBSD reads `CLOCK_MONOTONIC`,
+//! the clock std's `Instant` reads there, so it keeps `Instant` semantics. On
+//! both a reading is a `Duration` that can be written to a file and read back.
+//! Other platforms wrap `Instant`, which cannot.
 
 use std::time::Duration;
 
 /// A point on the boot clock. Compare and subtract only with other
 /// `BootInstant`s; it means nothing next to an `Instant`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootInstant(Duration);
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BootInstant(std::time::Instant);
 
@@ -24,9 +26,26 @@ impl BootInstant {
         Self(read_clock(libc::CLOCK_BOOTTIME))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    pub fn now() -> Self {
+        Self(read_clock(libc::CLOCK_MONOTONIC))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     pub fn now() -> Self {
         Self(std::time::Instant::now())
+    }
+
+    /// The raw reading, for a file. It means nothing in another boot.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn to_duration(self) -> Duration {
+        self.0
+    }
+
+    /// A reading that `to_duration` gave earlier in this boot.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn from_duration(d: Duration) -> Self {
+        Self(d)
     }
 
     /// `None` when the result does not fit, which callers report as an
@@ -36,19 +55,19 @@ impl BootInstant {
     }
 
     /// Zero when `earlier` is in fact later.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.0.saturating_sub(earlier.0)
     }
 
     /// Zero when `earlier` is in fact later.
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     pub fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.0.saturating_duration_since(earlier.0)
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_clock(clock: libc::clockid_t) -> Duration {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -57,11 +76,11 @@ fn read_clock(clock: libc::clockid_t) -> Duration {
     // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
     let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
     // CLOCK_BOOTTIME exists since Linux 2.6.39, below the kernel std itself
-    // needs, so this fails only on a bad pointer. std's Instant::now panics on
-    // the same failure.
+    // needs, and CLOCK_MONOTONIC is what std's Instant reads, so this fails
+    // only on a bad pointer. std's Instant::now panics on the same failure.
     assert_eq!(rc, 0, "clock_gettime failed");
-    let secs = u64::try_from(ts.tv_sec).expect("boot clock reads negative seconds");
-    let nanos = u32::try_from(ts.tv_nsec).expect("boot clock reads negative nanoseconds");
+    let secs = u64::try_from(ts.tv_sec).expect("clock reads negative seconds");
+    let nanos = u32::try_from(ts.tv_nsec).expect("clock reads negative nanoseconds");
     Duration::new(secs, nanos)
 }
 
@@ -91,6 +110,16 @@ mod tests {
         assert!(b >= a);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    #[test]
+    fn test_duration_round_trip_keeps_the_value() {
+        let now = BootInstant::now();
+        assert_eq!(BootInstant::from_duration(now.to_duration()), now);
+        for d in [Duration::ZERO, Duration::new(u64::MAX, 999_999_999)] {
+            assert_eq!(BootInstant::from_duration(d).to_duration(), d);
+        }
+    }
+
     /// The reading falls between two CLOCK_BOOTTIME reads. On a machine that
     /// has never been suspended CLOCK_MONOTONIC reads the same, so this test
     /// cannot tell the two clocks apart there.
@@ -100,6 +129,16 @@ mod tests {
         let before = read_clock(libc::CLOCK_BOOTTIME);
         let now = BootInstant::now();
         let after = read_clock(libc::CLOCK_BOOTTIME);
+        assert!(before <= now.0 && now.0 <= after);
+    }
+
+    /// FreeBSD keeps the clock std's Instant reads there.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_now_falls_between_two_monotonic_clock_reads() {
+        let before = read_clock(libc::CLOCK_MONOTONIC);
+        let now = BootInstant::now();
+        let after = read_clock(libc::CLOCK_MONOTONIC);
         assert!(before <= now.0 && now.0 <= after);
     }
 }

@@ -9,7 +9,7 @@ use crate::settings::Settings;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use model::Body;
+use model::{Body, Lamp};
 use placement::Rect;
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -19,7 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const WIDTH: i32 = 352;
 
-type TileWidgets = (gtk::Box, gtk::Box, gtk::Image, gtk::Label, gtk::Label);
+type TileWidgets = (
+    gtk::Box,
+    gtk::Box,
+    gtk::Image,
+    gtk::Label,
+    gtk::Label,
+    gtk::Label,
+);
 
 pub struct Dashboard {
     window: gtk::Window,
@@ -263,15 +270,23 @@ impl Dashboard {
             icon.set_pixel_size(14);
             icon.add_css_class("tile-icon");
             let name = label(&["tile-name"]);
-            name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            // An amber tile's state goes under its name: beside it, "monitor
+            // only" leaves no room for "Power", let alone "Thunderbolt".
+            let note = label(&["tile-value"]);
+            note.set_visible(false);
+            let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            names.set_hexpand(true);
+            names.set_valign(gtk::Align::Center);
+            names.append(&name);
+            names.append(&note);
             let value = label(&["tile-value"]);
             tile.append(&lamp);
             tile.append(&icon);
-            tile.append(&name);
+            tile.append(&names);
             tile.append(&value);
             grid.attach(&tile, (i % 2) as i32, (i / 2) as i32, 1, 1);
-            tiles.push((tile, lamp, icon, name, value));
+            tiles.push((tile, lamp, icon, name, note, value));
         }
         root.append(&grid);
 
@@ -420,19 +435,35 @@ impl Dashboard {
         self.watching.set_label(&m.watching.to_uppercase());
         self.watching.set_visible(!m.tiles.is_empty());
         self.grid.set_visible(!m.tiles.is_empty());
-        for (i, (tile, lamp, icon, name, value)) in self.tiles.iter().enumerate() {
+        for (i, (tile, lamp, icon, name, note, value)) in self.tiles.iter().enumerate() {
             match m.tiles.get(i) {
                 Some(t) => {
                     tile.set_visible(true);
                     icon.set_icon_name(Some(t.icon));
                     name.set_label(t.name);
-                    value.set_label(&t.value);
-                    if t.watched {
-                        tile.remove_css_class("off");
-                        lamp.add_css_class("on");
-                    } else {
+                    let (shown, hidden) = match t.lamp {
+                        Lamp::Warn => (note, value),
+                        Lamp::On | Lamp::Off => (value, note),
+                    };
+                    shown.set_label(&t.value);
+                    shown.set_visible(true);
+                    hidden.set_visible(false);
+                    let (off, lit) = match t.lamp {
+                        Lamp::On => (false, Some("on")),
+                        Lamp::Warn => (false, Some("warn")),
+                        Lamp::Off => (true, None),
+                    };
+                    if off {
                         tile.add_css_class("off");
-                        lamp.remove_css_class("on");
+                    } else {
+                        tile.remove_css_class("off");
+                    }
+                    for class in ["on", "warn"] {
+                        if lit == Some(class) {
+                            lamp.add_css_class(class);
+                        } else {
+                            lamp.remove_css_class(class);
+                        }
                     }
                 }
                 None => tile.set_visible(false),
