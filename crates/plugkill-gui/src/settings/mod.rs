@@ -15,6 +15,7 @@ mod diagnostics;
 mod violations;
 
 use crate::commands::Command;
+use crate::dashboard;
 use crate::poll::Update;
 use crate::status::{Devices, Status, TrayState, Violations};
 use gtk::glib;
@@ -156,6 +157,7 @@ impl Settings {
     /// From the tray menu or the dashboard footer. A second open is the same
     /// window brought forward, never another one.
     pub fn open(&self) {
+        dashboard::follow_theme(&self.window);
         self.window.present();
     }
 
@@ -175,6 +177,7 @@ impl Settings {
         if !self.window.is_visible() {
             return;
         }
+        dashboard::follow_theme(&self.window);
         let data = PanelData {
             state: &update.state,
             status: update.status.as_ref(),
