@@ -11,9 +11,25 @@ change between minor versions, and any such change is listed here.
 
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
+- A warning when the power check or the lid check waits: a power baseline
+  of battery with policy `trigger-once` or `ac-required`, or a lid
+  baseline of closed with policy `kill`. It comes at start, after new
+  baselines, and on each reload while the check waits. A line at info
+  says when AC is connected or the lid is opened and the check starts.
 
 ### Changed
 
+- With `[power] policy = "trigger-once"` or `"ac-required"`, a laptop that
+  was armed on battery now kills at the first unplug after AC was
+  connected, with the grace period and `require_locked` as configured.
+  With `[lid] policy = "kill"`, a laptop that was armed with the lid closed
+  now kills at the first close after the lid was opened. Armed means at
+  start, at a re-arm, or when a disarm or learning mode runs out, and a
+  reload that switches the check on, or its policy away from `monitor`,
+  counts as well. Before, both checks stayed off until the next re-arm
+  with AC connected or the lid open. To pull the cable or close the lid
+  without a kill, disarm first, as with a baseline taken on AC or with the
+  lid open.
 - Learning mode switched on over the control socket ends after an hour at
   most, the cap disarm has. That includes the Learn switch of plugkill-gui.
   `learn` takes an optional `timeout_secs` and `plugkill --learn` an
@@ -66,6 +82,9 @@ change between minor versions, and any such change is listed here.
   poll showed `armed` with the poll age left over from before the disarm, and
   after a disarm of more than 30 seconds plugkill-gui showed the daemon as
   stalled for a moment.
+- With `[lid] policy = "monitor"`, every lid close and every lid open is
+  logged. Before, only the first close was, and a reload to
+  `policy = "kill"` after it left the lid check off with the lid open.
 
 ## [0.2.0] - 2026-09-30
 

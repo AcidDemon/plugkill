@@ -690,6 +690,7 @@ fn main() {
         display: display_baseline,
         names: device_names,
     }));
+    warn_waiting_checks(&cfg, &baselines.read().unwrap());
     let config_arc = Arc::new(RwLock::new(cfg));
     let load_config: Arc<socket::LoadConfig> = {
         let path = cli.config.clone();
@@ -851,8 +852,7 @@ fn main() {
                         warn_monitor_only(&cfg);
                         check_swap_tools(&cfg);
                         let mut bl = baselines.write().unwrap();
-                        let failed = capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
-                        baseline_failures.report(&failed, now);
+                        reload_baselines(&cfg, &mut bl, &daemon_state, &mut baseline_failures, now);
                     }
                     Err(e) => {
                         error!("config reload failed: {e}");
@@ -1673,6 +1673,13 @@ fn check_power_violation_with(
             st.power_unplug_at = None;
         }
         st.power_grace = None;
+        if current == PowerState::Ac && baseline_power == PowerState::Battery {
+            // Not under the state lock: capture_baselines takes the two the
+            // other way round.
+            drop(st);
+            info!("AC connected: the power baseline is now AC, and pulling it is a violation");
+            baselines.write().unwrap().power = Some(PowerState::Ac);
+        }
         return None;
     }
 
@@ -1680,8 +1687,8 @@ fn check_power_violation_with(
         return None;
     }
 
-    // Already on battery when the baseline was taken, so nothing was
-    // unplugged to notice.
+    // On battery when the baseline was taken, and no poll has read AC since,
+    // so nothing was unplugged to notice.
     if baseline_power == PowerState::Battery {
         return None;
     }
@@ -1932,10 +1939,22 @@ fn check_lid_violation_with(
         }
         st.lid_close_at = None;
         st.lid_grace = None;
+        if current == LidState::Open && baseline_lid == LidState::Closed {
+            // Not under the state lock: capture_baselines takes the two the
+            // other way round.
+            drop(st);
+            if cfg.lid.policy == LidPolicy::Monitor {
+                info!("lid opened (monitor mode, no action)");
+            } else {
+                info!("lid opened: the lid baseline is now open, and closing it is a violation");
+            }
+            baselines.write().unwrap().lid = Some(LidState::Open);
+        }
         return fire.then(|| "LID VIOLATION: laptop lid closed".to_string());
     }
 
-    // Already closed when the baseline was taken, so nothing closed.
+    // Closed when the baseline was taken, and not read open since, so
+    // nothing closed.
     if baseline_lid == LidState::Closed {
         return None;
     }
@@ -2429,7 +2448,7 @@ impl BaselineFailures {
 /// every watched bus; any other poll retries the watched buses that have no
 /// baseline, so a capture that failed on startup, re-arm or reload does not
 /// leave its bus unwatched until the next re-arm. Failures go through
-/// `failures`.
+/// `failures`. Returns the `warn_waiting_checks` lines it logged.
 fn poll_baselines(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
     config_arc: &Arc<RwLock<config::Config>>,
@@ -2438,17 +2457,71 @@ fn poll_baselines(
     rearm: bool,
     failures: &mut BaselineFailures,
     now: BootInstant,
-) {
+) -> Vec<String> {
     let cfg = config_arc.read().unwrap();
     if rearm {
         info!("re-capturing baselines");
     } else if !socket::bus_states(&cfg, &baselines.read().unwrap()).contains(&BusState::NoBaseline)
     {
-        return;
+        return Vec::new();
     }
     let mut bl = baselines.write().unwrap();
     let failed = capture_baselines_with(capture_usb, &cfg, &mut bl, daemon_state, !rearm, now);
     failures.report(&failed, now);
+    // A retry takes only a bus with no baseline, and power and lid have one
+    // whenever they are watched.
+    if rearm {
+        warn_waiting_checks(&cfg, &bl)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The baseline step of a config reload: `capture_baselines` with
+/// `only_missing`. The checks that wait are named again whether or not this
+/// took their baseline, since a reload that changes a policy from monitor
+/// takes none. Returns those lines.
+fn reload_baselines(
+    cfg: &config::Config,
+    bl: &mut Baselines,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    failures: &mut BaselineFailures,
+    now: BootInstant,
+) -> Vec<String> {
+    let failed = capture_baselines(cfg, bl, daemon_state, true, now);
+    failures.report(&failed, now);
+    warn_waiting_checks(cfg, bl)
+}
+
+/// Warn for each watched bus whose policy kills but whose baseline leaves its
+/// check nothing to watch: power taken on battery, the lid taken closed. The
+/// check starts at the first poll that reads AC, or the lid open, which
+/// `check_power_violation_with` and `check_lid_violation_with` take as the
+/// new baseline. Returns the lines it logged.
+fn warn_waiting_checks(cfg: &config::Config, bl: &Baselines) -> Vec<String> {
+    let mut waiting = Vec::new();
+    if cfg.general.watch_power
+        && cfg.power.policy != PowerPolicy::Monitor
+        && bl.power == Some(PowerState::Battery)
+    {
+        waiting.push(format!(
+            "power baseline is battery with policy {}: the power check starts when AC is connected",
+            cfg.power.policy
+        ));
+    }
+    if cfg.general.watch_lid
+        && cfg.lid.policy == LidPolicy::Kill
+        && bl.lid == Some(LidState::Closed)
+    {
+        waiting.push(format!(
+            "lid baseline is closed with policy {}: the lid check starts when the lid is opened",
+            cfg.lid.policy
+        ));
+    }
+    for line in &waiting {
+        warn!("{line}");
+    }
+    waiting
 }
 
 /// Warn for each bus that is switched on with policy `monitor`: it logs a
@@ -4206,6 +4279,293 @@ mod tests {
         );
     }
 
+    /// A power baseline taken on battery has no cable to watch. The first
+    /// poll that reads AC makes AC the baseline, and from then on an unplug
+    /// counts as with a baseline taken on AC, trigger-once included.
+    #[test]
+    fn test_a_battery_baseline_moves_to_ac_and_the_next_unplug_fires() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 0), |bl| {
+                bl.power = Some(PowerState::Battery)
+            });
+            let check = |reading: PowerState| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                )
+            };
+            let baseline = || baselines.read().unwrap().power;
+
+            assert_eq!(check(PowerState::Battery), None, "{policy}");
+            assert_eq!(baseline(), Some(PowerState::Battery), "{policy}");
+
+            assert_eq!(check(PowerState::Ac), None, "{policy}: plugging in");
+            assert_eq!(baseline(), Some(PowerState::Ac), "{policy}");
+
+            let description = check(PowerState::Battery)
+                .unwrap_or_else(|| panic!("{policy}: the unplug after AC was read fires"));
+            assert!(description.starts_with("POWER VIOLATION"), "{description}");
+
+            handle_violation(&state, "power", &description, &config.read().unwrap());
+            assert_eq!(check(PowerState::Ac), None, "{policy}");
+            assert_eq!(
+                check(PowerState::Battery).is_some(),
+                policy == PowerPolicy::AcRequired,
+                "{policy}: a real kill spends trigger-once, and only trigger-once"
+            );
+        }
+    }
+
+    /// With a grace period, the first unplug after the move starts it, AC
+    /// coming back clears it, and the next unplug fires once it runs out.
+    #[test]
+    fn test_a_power_grace_after_a_battery_baseline_moved_to_ac() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 60), |bl| {
+                bl.power = Some(PowerState::Battery)
+            });
+            let check = |reading: PowerState, at: BootInstant| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    move || at,
+                    false,
+                )
+            };
+            let t0 = BootInstant::now();
+
+            assert_eq!(check(PowerState::Battery, t0), None, "{policy}");
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+            assert_eq!(check(PowerState::Ac, t0), None, "{policy}");
+
+            let t1 = after(t0, 10);
+            assert_eq!(check(PowerState::Battery, t1), None, "{policy}");
+            let st = state.lock().unwrap();
+            assert!(st.power_grace.is_some(), "{policy}: the unplug starts it");
+            assert_eq!(st.power_unplug_at, Some(t1), "{policy}");
+            drop(st);
+
+            assert_eq!(check(PowerState::Ac, after(t1, 30)), None, "{policy}");
+            let st = state.lock().unwrap();
+            assert!(st.power_grace.is_none(), "{policy}: AC back clears it");
+            assert!(st.power_unplug_at.is_none(), "{policy}");
+            drop(st);
+
+            let t2 = after(t1, 40);
+            assert_eq!(check(PowerState::Battery, t2), None, "{policy}");
+            let fired = check(PowerState::Battery, after(t2, 61));
+            assert!(
+                fired.is_some_and(|d| d.starts_with("POWER VIOLATION")),
+                "{policy}: the grace runs out"
+            );
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+        }
+    }
+
+    /// After the move, `require_locked` decides as with a baseline taken on
+    /// AC. Before it, the lock state is not asked for at all.
+    #[test]
+    fn test_require_locked_after_a_battery_baseline_moved_to_ac() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for (locked, fires) in [(Some(true), true), (Some(false), false), (None, true)] {
+                let mut cfg = power_config(policy, 0);
+                cfg.power.require_locked = true;
+                let (config, baselines, state) =
+                    grace_fixture(cfg, |bl| bl.power = Some(PowerState::Battery));
+                let case = format!("{policy}, locked={locked:?}");
+
+                let fired = check_power_violation_with(
+                    || PowerState::Battery,
+                    || panic!("{case}: asked for the lock state with nothing unplugged"),
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                );
+                assert_eq!(fired, None, "{case}");
+                let check = |reading: PowerState| {
+                    check_power_violation_with(
+                        move || reading,
+                        || locked,
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        false,
+                    )
+                };
+                assert_eq!(check(PowerState::Ac), None, "{case}");
+
+                let fired = check(PowerState::Battery);
+                assert_eq!(fired.is_some(), fires, "{case}: {fired:?}");
+                if locked == Some(false) {
+                    assert!(
+                        state.lock().unwrap().power_unplug_at.is_some(),
+                        "{case}: the unplug time is kept, in case the session locks later"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only a reading of AC moves the baseline. Unknown says nothing about
+    /// the cable.
+    #[test]
+    fn test_unknown_power_leaves_a_battery_baseline_alone() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 0), |bl| {
+                bl.power = Some(PowerState::Battery)
+            });
+            let check = |reading: PowerState| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                )
+            };
+
+            assert_eq!(check(PowerState::Unknown), None, "{policy}");
+            assert_eq!(
+                baselines.read().unwrap().power,
+                Some(PowerState::Battery),
+                "{policy}"
+            );
+            assert_eq!(check(PowerState::Battery), None, "{policy}");
+        }
+    }
+
+    /// A lid baseline taken closed, as on a docked laptop, has nothing to
+    /// watch. The first poll that reads the lid open makes open the
+    /// baseline, so the next close is a violation.
+    #[test]
+    fn test_a_closed_lid_baseline_moves_to_open_and_the_next_close_fires() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(0), |bl| bl.lid = Some(LidState::Closed));
+        let check = |reading: LidState| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            )
+        };
+        let baseline = || baselines.read().unwrap().lid;
+
+        assert_eq!(check(LidState::Closed), None);
+        assert_eq!(baseline(), Some(LidState::Closed));
+        assert_eq!(check(LidState::Open), None, "opening the lid");
+        assert_eq!(baseline(), Some(LidState::Open));
+        assert!(check(LidState::Closed).is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    /// With a grace period, the first close after the move starts it,
+    /// reopening clears it, and the next close fires once it runs out.
+    #[test]
+    fn test_a_lid_grace_after_a_closed_baseline_moved_to_open() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Closed));
+        let check = |reading: LidState, at: BootInstant| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
+        };
+        let t0 = BootInstant::now();
+
+        assert_eq!(check(LidState::Closed, t0), None);
+        assert!(state.lock().unwrap().lid_grace.is_none());
+        assert_eq!(check(LidState::Open, t0), None);
+
+        let t1 = after(t0, 10);
+        assert_eq!(check(LidState::Closed, t1), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_some(), "the close starts it");
+        assert_eq!(st.lid_close_at, Some(t1));
+        drop(st);
+
+        assert_eq!(check(LidState::Open, after(t1, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_none(), "reopening clears it");
+        assert!(st.lid_close_at.is_none());
+        drop(st);
+
+        let t2 = after(t1, 40);
+        assert_eq!(check(LidState::Closed, t2), None);
+        let fired = check(LidState::Closed, after(t2, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// Only the lid read open moves the baseline. Unknown moves nothing.
+    #[test]
+    fn test_unknown_lid_leaves_a_closed_baseline_alone() {
+        for policy in [LidPolicy::Kill, LidPolicy::Monitor] {
+            let mut cfg = lid_kill_config(0);
+            cfg.lid.policy = policy;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.lid = Some(LidState::Closed));
+            let check = |reading: LidState| {
+                check_lid_violation_with(
+                    move || reading,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                )
+            };
+
+            assert_eq!(check(LidState::Unknown), None, "{policy}");
+            assert_eq!(
+                baselines.read().unwrap().lid,
+                Some(LidState::Closed),
+                "{policy}"
+            );
+            assert_eq!(check(LidState::Closed), None, "{policy}");
+        }
+    }
+
+    /// Under monitor the baseline follows the lid both ways, so every close
+    /// and every open is logged, and none of them is a violation.
+    #[test]
+    fn test_a_monitored_lid_baseline_follows_every_close_and_open() {
+        let mut cfg = lid_kill_config(0);
+        cfg.lid.policy = LidPolicy::Monitor;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
+
+        for reading in [LidState::Closed, LidState::Open, LidState::Closed] {
+            let fired = check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            );
+            assert_eq!(fired, None, "{reading}");
+            assert_eq!(baselines.read().unwrap().lid, Some(reading));
+        }
+    }
+
     #[test]
     fn test_a_grace_whose_deadline_overflows_is_over() {
         let t0 = BootInstant::now();
@@ -4311,6 +4671,131 @@ mod tests {
         assert_eq!(protection_lowered(&old, &old.clone()), Vec::<String>::new());
         assert_eq!(protection_lowered(&new, &new.clone()), Vec::<String>::new());
         assert_eq!(protection_lowered(&new, &old), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_a_battery_baseline_under_a_policy_that_kills_warns() {
+        let warned = |policy: PowerPolicy, watched: bool, baseline: PowerState| {
+            let mut cfg = power_config(policy, 0);
+            cfg.general.watch_power = watched;
+            let mut bl = empty_baselines();
+            bl.power = Some(baseline);
+            warn_waiting_checks(&cfg, &bl)
+        };
+        let none = Vec::<String>::new();
+
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            assert_eq!(
+                warned(policy, true, PowerState::Battery),
+                [format!(
+                    "power baseline is battery with policy {policy}: the power check starts when AC is connected"
+                )]
+            );
+            assert_eq!(warned(policy, true, PowerState::Ac), none, "{policy}");
+            assert_eq!(warned(policy, true, PowerState::Unknown), none, "{policy}");
+            assert_eq!(warned(policy, false, PowerState::Battery), none, "{policy}");
+        }
+        assert_eq!(
+            warned(PowerPolicy::Monitor, true, PowerState::Battery),
+            none
+        );
+    }
+
+    #[test]
+    fn test_a_closed_lid_baseline_under_policy_kill_warns() {
+        let warned = |policy: LidPolicy, watched: bool, baseline: LidState| {
+            let mut cfg = lid_kill_config(0);
+            cfg.lid.policy = policy;
+            cfg.general.watch_lid = watched;
+            let mut bl = empty_baselines();
+            bl.lid = Some(baseline);
+            warn_waiting_checks(&cfg, &bl)
+        };
+        let none = Vec::<String>::new();
+
+        assert_eq!(
+            warned(LidPolicy::Kill, true, LidState::Closed),
+            [
+                "lid baseline is closed with policy kill: the lid check starts when the lid is opened"
+            ]
+        );
+        assert_eq!(warned(LidPolicy::Monitor, true, LidState::Closed), none);
+        assert_eq!(warned(LidPolicy::Kill, true, LidState::Open), none);
+        assert_eq!(warned(LidPolicy::Kill, true, LidState::Unknown), none);
+        assert_eq!(warned(LidPolicy::Kill, false, LidState::Closed), none);
+    }
+
+    /// A reload that changes a policy from monitor to one that kills keeps
+    /// the baselines it finds, so it takes none. It names the checks it
+    /// leaves waiting, and the poll after it fires nothing while the
+    /// readings are the same.
+    #[test]
+    fn test_a_reload_from_monitor_names_the_checks_it_leaves_waiting() {
+        for power in [PowerState::Battery, PowerState::Ac] {
+            for lid in [LidState::Closed, LidState::Open] {
+                let mut cfg = power_config(PowerPolicy::Monitor, 0);
+                cfg.general.watch_lid = true;
+                cfg.lid.policy = LidPolicy::Monitor;
+                // No bus the capture would have to read from hardware.
+                cfg.general.watch_usb = false;
+                cfg.general.watch_thunderbolt = false;
+                cfg.general.watch_sdcard = false;
+                let (config, baselines, state) = grace_fixture(cfg, |bl| {
+                    bl.power = Some(power);
+                    bl.lid = Some(lid);
+                });
+                let case = format!("power {power}, lid {lid}");
+                {
+                    let mut cfg = config.write().unwrap();
+                    cfg.power.policy = PowerPolicy::AcRequired;
+                    cfg.lid.policy = LidPolicy::Kill;
+                }
+
+                let waiting = reload_baselines(
+                    &config.read().unwrap(),
+                    &mut baselines.write().unwrap(),
+                    &state,
+                    &mut BaselineFailures::default(),
+                    BootInstant::now(),
+                );
+
+                let mut expected = Vec::new();
+                if power == PowerState::Battery {
+                    expected.push(
+                        "power baseline is battery with policy ac-required: the power check starts when AC is connected",
+                    );
+                }
+                if lid == LidState::Closed {
+                    expected.push(
+                        "lid baseline is closed with policy kill: the lid check starts when the lid is opened",
+                    );
+                }
+                assert_eq!(waiting, expected, "{case}");
+                let bl = baselines.read().unwrap();
+                assert_eq!((bl.power, bl.lid), (Some(power), Some(lid)), "{case}");
+                drop(bl);
+
+                let fired = check_power_violation_with(
+                    move || power,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                );
+                assert_eq!(fired, None, "{case}");
+                let fired = check_lid_violation_with(
+                    move || lid,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                );
+                assert_eq!(fired, None, "{case}");
+            }
+        }
     }
 
     /// A drained kill has to reach the kill sequence, and it has to carry the
@@ -4639,6 +5124,51 @@ mod tests {
             baselines.read().unwrap().thunderbolt,
             Some(ThunderboltSnapshot::from_set([dock].into())),
             "the Thunderbolt baseline was not captured by this poll"
+        );
+    }
+
+    /// The warning for a check that waits comes with the capture or reload
+    /// that leaves it waiting, not again with each poll that retries the
+    /// baseline of another bus.
+    #[test]
+    fn test_a_retry_for_another_bus_does_not_repeat_the_waiting_warnings() {
+        let mut cfg = usb_only_config();
+        cfg.general.watch_power = true;
+        cfg.power.policy = PowerPolicy::AcRequired;
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        let config = Arc::new(RwLock::new(cfg));
+        let mut bl = empty_baselines();
+        bl.power = Some(PowerState::Battery);
+        bl.lid = Some(LidState::Closed);
+        let baselines = Arc::new(RwLock::new(bl));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        assert_eq!(
+            warn_waiting_checks(&config.read().unwrap(), &baselines.read().unwrap()).len(),
+            2,
+            "both checks wait"
+        );
+        let mut retried = false;
+
+        let waiting = poll_baselines(
+            || {
+                retried = true;
+                Err(Error::Usb("cannot open the USB bus".to_string()))
+            },
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut BaselineFailures::default(),
+            BootInstant::now(),
+        );
+
+        assert!(retried, "the USB bus has no baseline and is retried");
+        assert_eq!(waiting, Vec::<String>::new());
+        let bl = baselines.read().unwrap();
+        assert_eq!(
+            (bl.power, bl.lid),
+            (Some(PowerState::Battery), Some(LidState::Closed))
         );
     }
 
