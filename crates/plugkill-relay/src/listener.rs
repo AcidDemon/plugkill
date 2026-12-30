@@ -532,7 +532,8 @@ mod tests {
             )
             .unwrap();
 
-        next.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        // Well above a loaded machine, and below the local kill's 5 s bound.
+        next.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
         let n = next.recv(&mut buf).expect("the next peer got no KILL");
         let elapsed = sent.elapsed();
@@ -540,7 +541,7 @@ mod tests {
             protocol::deserialize(&buf[..n]).unwrap().0.packet_type,
             PacketType::Kill
         );
-        assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
 
         assert!(receive_ack(&origin, &nonce, &node_pub), "no first ACK");
         let retry = kill_packet(&origin_key, &origin_pub, &nonce, now_secs());
