@@ -4544,15 +4544,15 @@ mod tests {
             "retry with only USB missing"
         );
 
+        g.watch_usb = false;
+        g.watch_thunderbolt = false;
+        g.watch_sdcard = false;
         g.watch_display = false;
         armed.display = None;
         assert_eq!(
             buses_to_capture(&g, &armed, false),
-            Captured {
-                display: false,
-                ..ALL_CAPTURED
-            },
-            "re-arm with display not watched"
+            Captured::default(),
+            "re-arm with no bus watched"
         );
     }
 

@@ -1241,6 +1241,31 @@ mod tests {
         .unwrap();
     }
 
+    /// Sends 200 fake `PrepareForSleep` signals and 200 fake owner changes
+    /// for logind's name from `fake`, then waits until the bus has routed
+    /// them all.
+    #[cfg(target_os = "linux")]
+    fn send_a_flood_of_fakes(
+        fake: &zbus::blocking::Connection,
+        signals: &str,
+        owners: &str,
+        owner: &str,
+    ) {
+        let fake_name = unique_name(fake);
+        for _ in 0..200 {
+            send_sleep_signal(fake, Some(signals), true);
+            fake.emit_signal(
+                Some(owners),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                &(LOGIND_NAME, owner, fake_name.clone()),
+            )
+            .unwrap();
+        }
+        round_trip(fake);
+    }
+
     /// 200 fake `PrepareForSleep` signals sent straight to the watch do not
     /// reach its queue, and 200 fake owner changes for logind's name do not
     /// move it to another owner. The real signal comes through at once.
@@ -1255,18 +1280,7 @@ mod tests {
         assert_eq!(owner, unique_name(&logind));
 
         let fake = bus.connect().unwrap();
-        for _ in 0..200 {
-            send_sleep_signal(&fake, Some(&signals), true);
-            fake.emit_signal(
-                Some(owners.as_str()),
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameOwnerChanged",
-                &(LOGIND_NAME, owner.as_str(), unique_name(&fake)),
-            )
-            .unwrap();
-        }
-        round_trip(&fake);
+        send_a_flood_of_fakes(&fake, &signals, &owners, &owner);
 
         let sent = Instant::now();
         send_sleep_signal(&logind, None, false);
@@ -1309,22 +1323,38 @@ mod tests {
         let new = bus.connect().unwrap();
         assert!(old.release_name(LOGIND_NAME).unwrap());
         new.request_name(LOGIND_NAME).unwrap();
-        let (signals, _, owner) = watch.next_subscription();
+        let (signals, owners, owner) = watch.next_subscription();
         assert_eq!(owner, unique_name(&new));
+
+        let fake = bus.connect().unwrap();
+        send_a_flood_of_fakes(&fake, &signals, &owners, &owner);
 
         send_sleep_signal(&old, None, true);
         send_sleep_signal(&old, Some(&signals), true);
         send_sleep_signal(&old, Some(&old_signals), true);
         round_trip(&old);
+        let sent = Instant::now();
         send_sleep_signal(&new, None, false);
-        assert_eq!(
-            watch.events.recv_timeout(Duration::from_secs(1)),
-            Ok(false),
-            "the new owner's signal must come, and nothing before it"
-        );
+        let got = watch
+            .events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the real signal did not come within 1 s");
+        assert!(sent.elapsed() < Duration::from_secs(1));
+        assert!(!got, "a fake signal came through");
         assert_eq!(
             watch.events.recv_timeout(Duration::from_millis(300)),
-            Err(mpsc::RecvTimeoutError::Timeout)
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a fake signal came through"
+        );
+        assert_eq!(
+            watch.ignored.load(Ordering::SeqCst),
+            0,
+            "fake signals reached the queue"
+        );
+        assert_eq!(
+            watch.subscribed.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "the watch subscribed again"
         );
     }
 }

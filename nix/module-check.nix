@@ -56,6 +56,10 @@ let
       "-/dev/sda2"
     ]) "destruction paths lack the '-' prefix: ${toString sc.ReadWritePaths}")
     (expect (sc.Restart == "always") "Restart is ${sc.Restart}")
+    (expect (sc.WatchdogSec == 30) "WatchdogSec")
+    (expect (sc.NotifyAccess == "main") "NotifyAccess")
+    (expect (sc.WatchdogSignal == "SIGKILL") "WatchdogSignal")
+    (expect (sc.LimitCORE == 0) "LimitCORE")
     (expect (sc.TimeoutStopSec == 120) "TimeoutStopSec")
     (expect (sc.OOMScoreAdjust == -1000) "OOMScoreAdjust")
     (expect (sc.LimitNOFILE == 4096) "LimitNOFILE")
