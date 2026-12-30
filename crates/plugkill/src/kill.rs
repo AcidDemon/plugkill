@@ -3,9 +3,10 @@ use nix::NixPath;
 use nix::dir::{Dir, OwningIter};
 use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
-use nix::sys::signal::{SigSet, SigmaskHow};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
-use nix::unistd::{UnlinkatFlags, unlinkat};
+use nix::unistd::{Pid, UnlinkatFlags, unlinkat};
+use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{Config, swap_target};
 use plugkill_core::error::Error;
 use plugkill_core::relay_notify;
@@ -16,8 +17,9 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// Maximum time to wait for a kill command to finish.
@@ -47,6 +49,21 @@ const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for a killed child to exit before moving on.
 const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long `swapoff` may run. It reads every page in use back into memory
+/// first, which takes minutes with a large swap area in use.
+const SWAPOFF_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How long one dd run of the swap wipe may take. Long enough for a large swap
+/// area: the kill deadline, and not this, is what bounds the sequence.
+const DD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How long the sequence waits for sync().
+const SYNC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// How often an armed deadline thread reads the boot clock. Its sleeps count
+/// on the monotonic clock, which stops during a suspend.
+const DEADLINE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
 /// Set once a real (not dry-run) kill sequence has started. The panic hook
 /// reads it to choose between powering off and aborting.
 static KILL_STARTED: AtomicBool = AtomicBool::new(false);
@@ -64,18 +81,28 @@ pub(crate) fn kill_started() -> bool {
 /// removes that directory rather than a hardcoded one. `power` is
 /// [`SystemPowerOff`] everywhere but in tests. `block_sleep` asks for a
 /// logind block inhibitor and must return at once; outside tests it is
-/// [`block_sleep_in_background`].
+/// [`block_sleep_in_background`]. `deadline` is armed with
+/// `destruction.deadline_secs` before anything else happens, and `None` only
+/// when its thread could not be started.
 pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
     reason: &str,
     power: &dyn PowerOff,
     block_sleep: &dyn Fn(),
+    deadline: Option<&Deadline>,
 ) {
     let dry_run = config.general.dry_run;
+    let deadline_secs = config.destruction.deadline_secs;
+    let mut armed = false;
 
     if !dry_run {
         KILL_STARTED.store(true, Ordering::SeqCst);
+        if deadline_secs > 0
+            && let Some(deadline) = deadline
+        {
+            armed = deadline.arm(Duration::from_secs(deadline_secs));
+        }
 
         // Helper threads were started with every signal blocked, so once this
         // thread blocks them too, no signal but SIGKILL can end the sequence.
@@ -89,6 +116,18 @@ pub(crate) fn execute_kill_sequence(
     notify_relay(config, reason);
 
     info!("KILL SEQUENCE INITIATED: {reason}");
+
+    match (dry_run, deadline_secs, armed) {
+        (true, 0, _) => info!("[DRY RUN] the kill deadline is off (deadline_secs = 0)"),
+        (true, s, _) => {
+            info!("[DRY RUN] would arm the kill deadline: power-off {s} s after the start")
+        }
+        (false, 0, _) => info!("the kill deadline is off (deadline_secs = 0)"),
+        (false, s, true) => info!("kill deadline armed: power-off {s} s after the start"),
+        (false, s, false) => {
+            error!("the kill has no deadline: its thread is not running or {s} s is too long")
+        }
+    }
 
     log_kill_event(config, reason);
 
@@ -105,7 +144,7 @@ pub(crate) fn execute_kill_sequence(
     }
 
     for (i, cmd) in config.commands.kill_commands.iter().enumerate() {
-        if let Err(e) = execute_command(cmd, dry_run) {
+        if let Err(e) = execute_command(cmd, dry_run, Limit::kill_after(COMMAND_TIMEOUT)) {
             error!("kill command {i} failed: {e}");
         }
     }
@@ -114,7 +153,7 @@ pub(crate) fn execute_kill_sequence(
         info!("syncing filesystems");
         if !dry_run {
             // SAFETY: sync() takes no args and has no failure mode.
-            unsafe { libc::sync() };
+            sync_within(|| unsafe { libc::sync() }, SYNC_TIMEOUT);
         }
     }
 
@@ -136,6 +175,92 @@ pub(crate) fn execute_kill_sequence(
 
     info!("shutting down system");
     power_off(power)
+}
+
+/// The deadline of the kill sequence: a thread started with the daemon that
+/// stays parked until [`Deadline::arm`] gives it a time, and powers the
+/// machine off once that time has passed, whatever the other threads are
+/// doing. It is the only limit on steps that run no program, such as a shred
+/// write or fsync on a hung filesystem.
+///
+/// On its way to the power-off it waits for no other thread, takes no lock
+/// and does not log, since a thread stuck in a log write holds the lock on
+/// standard error. It does not call sync() either, see [`escalate`]. It reads
+/// the boot clock, so on Linux a suspend during the kill counts towards the
+/// deadline.
+pub(crate) struct Deadline {
+    due: Arc<OnceLock<BootInstant>>,
+    thread: std::thread::Thread,
+}
+
+impl Deadline {
+    /// Start the thread. It inherits the signal mask of the caller.
+    pub(crate) fn start(power: &'static dyn PowerOff) -> io::Result<Self> {
+        let due = Arc::new(OnceLock::new());
+        let watched = Arc::clone(&due);
+        let handle = std::thread::Builder::new()
+            .name("plugkill-deadline".into())
+            .spawn(move || wait_for_deadline(&watched, power))?;
+        Ok(Self {
+            due,
+            thread: handle.thread().clone(),
+        })
+    }
+
+    /// Power off `after` from now. Takes no lock. A deadline once armed stays
+    /// armed, and a second call does not move it. False when `after` is too
+    /// long for the clock.
+    fn arm(&self, after: Duration) -> bool {
+        let Some(at) = BootInstant::now().checked_add(after) else {
+            return false;
+        };
+        let _ = self.due.set(at);
+        self.thread.unpark();
+        true
+    }
+
+    #[cfg(test)]
+    fn is_armed(&self) -> bool {
+        self.due.get().is_some()
+    }
+}
+
+fn wait_for_deadline(due: &OnceLock<BootInstant>, power: &dyn PowerOff) -> ! {
+    loop {
+        let Some(&at) = due.get() else {
+            std::thread::park();
+            continue;
+        };
+        let left = at.saturating_duration_since(BootInstant::now());
+        if left.is_zero() {
+            escalate(power, false);
+        }
+        std::thread::park_timeout(left.min(DEADLINE_CHECK_INTERVAL));
+    }
+}
+
+/// Run `sync` on a helper thread and wait for it for at most `limit`. A sync
+/// still running then is left to finish on its own. True if it returned in
+/// time.
+fn sync_within(sync: impl FnOnce() + Send + 'static, limit: Duration) -> bool {
+    let (done, returned) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("plugkill-sync".into())
+        .spawn(move || {
+            sync();
+            let _ = done.send(());
+        });
+    if let Err(e) = spawned {
+        error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
+        return false;
+    }
+    match returned.recv_timeout(limit) {
+        Ok(()) => true,
+        Err(_) => {
+            warn!("sync has not returned after {limit:?}, going on without waiting for it");
+            false
+        }
+    }
 }
 
 /// Run `acquire` on a helper thread and return at once, so the kill sequence
@@ -673,8 +798,84 @@ fn remove_unopened(dir: RawFd, name: &CStr, path: &Path, st: &FileStat) -> Resul
     })
 }
 
-/// Execute a command safely without shell interpolation.
-fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
+/// How long a child of the kill sequence may run, and the signal it gets
+/// after that.
+#[derive(Clone, Copy, Debug)]
+struct Limit {
+    run: Duration,
+    stop: Signal,
+}
+
+impl Limit {
+    const fn kill_after(run: Duration) -> Self {
+        Self {
+            run,
+            stop: Signal::SIGKILL,
+        }
+    }
+}
+
+/// How a child run by [`run_limited`] ended.
+#[derive(Debug)]
+enum Finished {
+    Exited(ExitStatus),
+    /// Ran past its limit and was sent the stop signal. `reaped` is false when
+    /// it had not exited [`REAP_TIMEOUT`] later and was left behind.
+    Stopped {
+        after: Duration,
+        reaped: bool,
+    },
+    /// Waiting for it failed, so it is no longer known to be this child.
+    Lost(io::Error),
+}
+
+impl std::fmt::Display for Finished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Finished::Exited(status) => write!(f, "exited with {status}"),
+            Finished::Stopped {
+                after,
+                reaped: true,
+            } => write!(f, "ran past its limit of {after:?} and was killed"),
+            Finished::Stopped {
+                after,
+                reaped: false,
+            } => write!(
+                f,
+                "ran past its limit of {after:?} and has not exited after SIGKILL"
+            ),
+            Finished::Lost(e) => write!(f, "could not be waited for: {e}"),
+        }
+    }
+}
+
+/// Run `cmd` with `/dev/null` as standard input for at most `limit.run`, then
+/// send it `limit.stop` and wait at most [`REAP_TIMEOUT`] for it to exit. A
+/// child that does not exit then is left behind. Logs nothing, so the
+/// deadline thread can run it. `cmd` is dropped right after the spawn, and
+/// with it the parent's copies of what the child got as standard output or
+/// error. Only a failed spawn is an error.
+fn run_limited(mut cmd: Command, limit: Limit) -> io::Result<Finished> {
+    cmd.stdin(Stdio::null());
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+    match child.wait_timeout(limit.run) {
+        Ok(Some(status)) => Ok(Finished::Exited(status)),
+        Ok(None) => {
+            // Not reaped yet, so the pid is still this child's.
+            let pid = Pid::from_raw(child.id() as libc::pid_t);
+            let _ = nix::sys::signal::kill(pid, limit.stop);
+            Ok(Finished::Stopped {
+                after: limit.run,
+                reaped: reap_killed_child(&mut child),
+            })
+        }
+        Err(e) => Ok(Finished::Lost(e)),
+    }
+}
+
+/// Execute a command safely without shell interpolation, for at most `limit`.
+fn execute_command(argv: &[String], dry_run: bool, limit: Limit) -> Result<(), Error> {
     if argv.is_empty() {
         return Err(Error::Kill("empty command array".to_string()));
     }
@@ -686,33 +887,14 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
 
     info!("executing command: {:?}", argv);
 
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .spawn()
-        .map_err(|e| Error::Kill(format!("failed to spawn {:?}: {e}", argv[0])))?;
-
-    match child.wait_timeout(COMMAND_TIMEOUT) {
-        Ok(Some(status)) => {
-            if !status.success() {
-                warn!("command {:?} exited with status: {status}", argv[0]);
-            }
-            Ok(())
-        }
-        Ok(None) => {
-            // Timed out; kill the child process
-            warn!(
-                "command {:?} timed out after {COMMAND_TIMEOUT:?}, killing",
-                argv[0]
-            );
-            let _ = child.kill();
-            reap_killed_child(&mut child);
-            Ok(())
-        }
-        Err(e) => {
-            warn!("error waiting for command {:?}: {e}", argv[0]);
-            Ok(())
-        }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    match run_limited(cmd, limit) {
+        Ok(Finished::Exited(status)) if status.success() => {}
+        Ok(finished) => warn!("command {:?} {finished}", argv[0]),
+        Err(e) => return Err(Error::Kill(format!("failed to spawn {:?}: {e}", argv[0]))),
     }
+    Ok(())
 }
 
 /// Wipe swap: run `swapoff` on `device`, then overwrite it in place with
@@ -721,11 +903,14 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
 /// returned.
 ///
 /// The exit status of `swapoff` cannot tell a device in use from one that was
-/// off already. On Linux the overwrite runs whatever `swapoff` returned, and
-/// the kernel refuses a target that is in use: `overwrite_swap` opens a block
-/// device with `O_EXCL`, and a write to an active swap file fails. On FreeBSD,
-/// and any other system, the kernel refuses nothing, so the overwrite runs
-/// only after a `swapoff` that succeeded; otherwise the error names `swapoff`.
+/// off already. `swapoff` may run for [`SWAPOFF_TIMEOUT`]; one that runs past
+/// it is killed and counts as failed, see [`swapoff_allows_overwrite`]. On
+/// Linux the overwrite runs whatever `swapoff` returned, and the kernel
+/// refuses a target that is in use: `overwrite_swap` opens a block device with
+/// `O_EXCL`, and a write to an active swap file fails. On FreeBSD, and any
+/// other system, the kernel does not refuse a write to an active swap device,
+/// so the overwrite runs only after a `swapoff` that succeeded; otherwise the
+/// error names `swapoff`.
 fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
     if dry_run {
         info!("[DRY RUN] would wipe swap device: {device}");
@@ -734,19 +919,34 @@ fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
 
     info!("wiping swap device: {device}");
 
-    let failure = match Command::new("swapoff").arg(device).status() {
-        Ok(status) if status.success() => None,
-        Ok(status) => Some(format!("swapoff failed for {device}: {status}")),
-        Err(e) => Some(format!("failed to run swapoff for {device}: {e}")),
-    };
-    if let Some(failure) = failure {
-        if !cfg!(target_os = "linux") {
-            return Err(Error::Kill(format!("{failure}; not overwriting it")));
-        }
-        warn!("{failure}; overwriting it unless the kernel says it is in use");
-    }
+    let mut swapoff = Command::new("swapoff");
+    swapoff.arg(device);
+    let swapoff = run_limited(swapoff, Limit::kill_after(SWAPOFF_TIMEOUT));
+    swapoff_allows_overwrite(device, &swapoff, cfg!(target_os = "linux"))?;
 
     overwrite_swap(Path::new(device))
+}
+
+/// Whether the overwrite of `device` may start after `swapoff` ended as
+/// `swapoff`. Only a `swapoff` that exited with status 0 succeeded. After any
+/// other end the overwrite starts only where `kernel_refuses_in_use`, as on
+/// Linux, and the failure is logged; elsewhere it is the error returned.
+fn swapoff_allows_overwrite(
+    device: &str,
+    swapoff: &io::Result<Finished>,
+    kernel_refuses_in_use: bool,
+) -> Result<(), Error> {
+    let failure = match swapoff {
+        Ok(Finished::Exited(status)) if status.success() => return Ok(()),
+        Ok(Finished::Exited(status)) => format!("swapoff failed for {device}: {status}"),
+        Ok(finished) => format!("swapoff for {device} {finished}"),
+        Err(e) => format!("failed to run swapoff for {device}: {e}"),
+    };
+    if !kernel_refuses_in_use {
+        return Err(Error::Kill(format!("{failure}; not overwriting it")));
+    }
+    warn!("{failure}; overwriting it unless the kernel says it is in use");
+    Ok(())
 }
 
 const MIB: u64 = 1 << 20;
@@ -854,39 +1054,30 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 /// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
 /// cuts a regular file on its standard output to the end of the run without
 /// it. `conv=fsync` gets the data to disk before power-off, which does not
-/// sync. Any exit status other than success is an error.
+/// sync. Any exit status other than success is an error, and so is a run
+/// longer than [`DD_TIMEOUT`], which is killed.
 fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
-    let args = [
-        format!("bs={bs}"),
-        format!("count={count}"),
-        format!("seek={seek}"),
-        "iflag=fullblock".to_string(),
-        "conv=notrunc,fsync".to_string(),
-    ];
-    let status = spawn_dd(file, &args)?
-        .wait()
-        .map_err(|e| Error::Kill(format!("error waiting for dd on {}: {e}", path.display())))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::Kill(format!(
+    let mut dd = Command::new("dd");
+    dd.arg("if=/dev/urandom")
+        .arg(format!("bs={bs}"))
+        .arg(format!("count={count}"))
+        .arg(format!("seek={seek}"))
+        .arg("iflag=fullblock")
+        .arg("conv=notrunc,fsync")
+        .stdout(file)
+        .stderr(Stdio::null());
+    match run_limited(dd, Limit::kill_after(DD_TIMEOUT)) {
+        Ok(Finished::Exited(status)) if status.success() => Ok(()),
+        Ok(Finished::Exited(status)) => Err(Error::Kill(format!(
             "dd overwrite of {} failed: {status}",
             path.display()
-        )))
+        ))),
+        Ok(finished) => Err(Error::Kill(format!(
+            "dd overwrite of {}: dd {finished}",
+            path.display()
+        ))),
+        Err(e) => Err(Error::Kill(format!("failed to spawn dd: {e}"))),
     }
-}
-
-/// Start dd reading /dev/urandom with `target` as standard output. The
-/// `Command`, and with it the daemon's copy of `target`, is dropped before
-/// this returns.
-fn spawn_dd(target: File, args: &[String]) -> Result<Child, Error> {
-    Command::new("dd")
-        .arg("if=/dev/urandom")
-        .args(args)
-        .stdout(target)
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| Error::Kill(format!("failed to spawn dd: {e}")))
 }
 
 fn clear_nonblock(file: &File) -> nix::Result<()> {
@@ -1023,12 +1214,23 @@ impl PowerOff for SystemPowerOff {
 /// Take the machine down. Tries every method in [`METHODS`] in order, pauses,
 /// and starts again, for as long as the machine keeps running.
 pub(crate) fn power_off(power: &dyn PowerOff) -> ! {
+    escalate(power, true)
+}
+
+/// [`power_off`], logging each method when `log` is set. Never calls sync():
+/// a filesystem whose server has stopped answering would block it.
+fn escalate(power: &dyn PowerOff, log: bool) -> ! {
     loop {
         for &method in METHODS {
-            info!("power-off: trying {method:?}");
-            match power.attempt(method) {
-                Ok(()) => error!("power-off: {method:?} returned and the system is still up"),
-                Err(e) => error!("power-off: {method:?} failed: {e}"),
+            if log {
+                info!("power-off: trying {method:?}");
+            }
+            let result = power.attempt(method);
+            if log {
+                match result {
+                    Ok(()) => error!("power-off: {method:?} returned and the system is still up"),
+                    Err(e) => error!("power-off: {method:?} failed: {e}"),
+                }
             }
         }
         power.pause();
@@ -1057,9 +1259,11 @@ fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
 fn reboot_syscall(target: RebootTarget) -> Result<(), String> {
     // From sys/reboot.h; the libc crate does not export it for FreeBSD.
     const RB_AUTOBOOT: libc::c_int = 0;
+    // RB_NOSYNC: without it the kernel syncs first, which a hung NFS mount
+    // blocks. The kill sequence has synced already.
     let howto = match target {
-        RebootTarget::PowerOff => libc::RB_POWEROFF,
-        RebootTarget::Autoboot => RB_AUTOBOOT,
+        RebootTarget::PowerOff => libc::RB_POWEROFF | libc::RB_NOSYNC,
+        RebootTarget::Autoboot => RB_AUTOBOOT | libc::RB_NOSYNC,
     };
     // SAFETY: reboot() takes one int flag and does not return on success.
     unsafe { libc::reboot(howto) };
@@ -1093,21 +1297,12 @@ fn poweroff_command() -> Result<(), String> {
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (cmd, args) = ("shutdown", ["-h", "now"].as_slice());
 
-    let mut child = Command::new(cmd)
-        .args(args)
-        .spawn()
-        .map_err(|e| format!("cannot run {cmd}: {e}"))?;
-    match child.wait_timeout(POWEROFF_COMMAND_TIMEOUT) {
-        Ok(Some(status)) if status.success() => Ok(()),
-        Ok(Some(status)) => Err(format!("{cmd} exited with status: {status}")),
-        Ok(None) => {
-            let _ = child.kill();
-            reap_killed_child(&mut child);
-            Err(format!(
-                "{cmd} timed out after {POWEROFF_COMMAND_TIMEOUT:?}"
-            ))
-        }
-        Err(e) => Err(format!("error waiting for {cmd}: {e}")),
+    let mut command = Command::new(cmd);
+    command.args(args);
+    match run_limited(command, Limit::kill_after(POWEROFF_COMMAND_TIMEOUT)) {
+        Ok(Finished::Exited(status)) if status.success() => Ok(()),
+        Ok(finished) => Err(format!("{cmd} {finished}")),
+        Err(e) => Err(format!("cannot run {cmd}: {e}")),
     }
 }
 
@@ -1185,9 +1380,9 @@ impl Drop for SignalsBlocked {
 }
 
 /// Wait a bounded time for a killed child; a child stuck in uninterruptible
-/// sleep would otherwise block the rest of the escalation.
-fn reap_killed_child(child: &mut Child) {
-    let _ = child.wait_timeout(REAP_TIMEOUT);
+/// sleep would otherwise block the rest of the escalation. True if it exited.
+fn reap_killed_child(child: &mut Child) -> bool {
+    matches!(child.wait_timeout(REAP_TIMEOUT), Ok(Some(_)))
 }
 
 /// Trait extension for Child to add wait_timeout.
@@ -1210,10 +1405,11 @@ impl ChildExt for std::process::Child {
             match self.try_wait()? {
                 Some(status) => return Ok(Some(status)),
                 None => {
-                    if start.elapsed() >= timeout {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
                         return Ok(None);
                     }
-                    std::thread::sleep(poll_interval);
+                    std::thread::sleep(poll_interval.min(timeout - elapsed));
                 }
             }
         }
@@ -1593,21 +1789,21 @@ mod tests {
     #[test]
     fn test_execute_command_dry_run() {
         let argv = vec!["echo".to_string(), "hello".to_string()];
-        let result = execute_command(&argv, true);
+        let result = execute_command(&argv, true, Limit::kill_after(COMMAND_TIMEOUT));
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_execute_command_empty() {
         let argv: Vec<String> = vec![];
-        let result = execute_command(&argv, false);
+        let result = execute_command(&argv, false, Limit::kill_after(COMMAND_TIMEOUT));
         assert!(result.is_err());
     }
 
     #[test]
     fn test_execute_command_real() {
         let argv = vec!["true".to_string()];
-        let result = execute_command(&argv, false);
+        let result = execute_command(&argv, false, Limit::kill_after(COMMAND_TIMEOUT));
         assert!(result.is_ok());
     }
 
@@ -1628,6 +1824,87 @@ mod tests {
         let _ = child.kill();
         reap_killed_child(&mut child);
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn test_run_limited_kills_a_child_past_its_limit() {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("30");
+        let start = Instant::now();
+        let finished = run_limited(sleep, Limit::kill_after(Duration::from_millis(200))).unwrap();
+        assert!(
+            matches!(finished, Finished::Stopped { reaped: true, .. }),
+            "{finished:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1), "{finished}");
+    }
+
+    /// SIGCONT in place of SIGKILL leaves the child running, as SIGKILL
+    /// leaves a child stuck in uninterruptible sleep.
+    #[test]
+    fn test_execute_command_returns_when_the_child_cannot_be_reaped() {
+        assert_eq!(REAP_TIMEOUT, Duration::from_secs(1));
+        let limit = Limit {
+            run: Duration::from_millis(300),
+            stop: Signal::SIGCONT,
+        };
+        let argv = vec!["sleep".to_string(), "5".to_string()];
+        let start = Instant::now();
+        execute_command(&argv, false, limit).unwrap();
+        let elapsed = start.elapsed();
+        // Spawning and scheduling take the few milliseconds above the limits.
+        assert!(elapsed >= limit.run + REAP_TIMEOUT, "{elapsed:?}");
+        assert!(
+            elapsed < limit.run + REAP_TIMEOUT + Duration::from_millis(200),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn test_sync_within_stops_waiting_at_its_limit() {
+        let (never, hang) = mpsc::channel::<()>();
+        std::mem::forget(never);
+        let start = Instant::now();
+        assert!(!sync_within(
+            move || {
+                let _ = hang.recv();
+            },
+            Duration::from_millis(300)
+        ));
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+
+        assert!(sync_within(|| (), Duration::from_secs(5)));
+    }
+
+    /// A `swapoff` that ran into its time limit counts as failed: with the
+    /// FreeBSD rule the overwrite does not start, with the Linux rule it does.
+    #[test]
+    fn test_swapoff_past_its_limit_allows_overwrite_only_where_the_kernel_refuses() {
+        use std::os::unix::process::ExitStatusExt;
+        for reaped in [true, false] {
+            let swapoff = Ok(Finished::Stopped {
+                after: SWAPOFF_TIMEOUT,
+                reaped,
+            });
+            let err = swapoff_allows_overwrite("/dev/md0", &swapoff, false).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("swapoff for /dev/md0 ran past its limit of 300s"),
+                "{err}"
+            );
+            assert!(err.to_string().contains("not overwriting it"), "{err}");
+            assert!(swapoff_allows_overwrite("/dev/md0", &swapoff, true).is_ok());
+        }
+
+        let lost = Ok(Finished::Lost(io::Error::from_raw_os_error(libc::ECHILD)));
+        assert!(swapoff_allows_overwrite("/dev/md0", &lost, false).is_err());
+        assert!(swapoff_allows_overwrite("/dev/md0", &lost, true).is_ok());
+
+        let succeeded = Ok(Finished::Exited(ExitStatus::from_raw(0)));
+        assert!(swapoff_allows_overwrite("/dev/md0", &succeeded, false).is_ok());
+        assert!(swapoff_allows_overwrite("/dev/md0", &succeeded, true).is_ok());
     }
 
     /// Run `overwrite_swap` on a thread and give up after one second.
@@ -2143,6 +2420,7 @@ mod tests {
             "usb",
             &NeverPowerOff,
             &|| (),
+            None,
         );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
@@ -2172,6 +2450,7 @@ mod tests {
             "usb",
             &NeverPowerOff,
             &|| (),
+            None,
         );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
@@ -2335,6 +2614,7 @@ mod tests {
                 "test violation",
                 &CheckingPowerOff,
                 &|| (),
+                None,
             );
             unreachable!();
         }
@@ -2394,6 +2674,7 @@ mod tests {
                 "test violation",
                 &CheckingPowerOff,
                 &|| checking_sleep_block(&key),
+                None,
             );
             unreachable!();
         }
@@ -2444,6 +2725,7 @@ mod tests {
                 "test violation",
                 &CheckingPowerOff,
                 &|| fs::write(&marker, b"ran").unwrap(),
+                None,
             );
             unreachable!();
         }
@@ -2494,8 +2776,121 @@ mod tests {
             "test violation",
             &NoPowerOff,
             &|| asked.set(asked.get() + 1),
+            None,
         );
         assert_eq!(asked.get(), 0);
+    }
+
+    /// When the child's kill sequence started.
+    static KILL_START: OnceLock<Instant> = OnceLock::new();
+
+    /// Says which thread called it and how long after [`KILL_START`], then
+    /// "powers off" by exiting with [`POWERED_OFF`].
+    struct TimingPowerOff;
+
+    impl PowerOff for TimingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            println!(
+                "power-off {method:?} on {} after {} ms",
+                std::thread::current().name().unwrap_or("?"),
+                KILL_START.get().unwrap().elapsed().as_millis()
+            );
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// A kill command that runs far past the deadline holds up the sequence,
+    /// and the deadline thread powers off at the deadline anyway.
+    #[test]
+    fn test_the_deadline_powers_off_while_a_kill_command_hangs() {
+        const NAME: &str = "kill::tests::test_the_deadline_powers_off_while_a_kill_command_hangs";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let log_file = dir.join("plugkill.log");
+            let deadline = Deadline::start(&TimingPowerOff).unwrap();
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = log_file.clone();
+            config.destruction.do_sync = false;
+            config.destruction.deadline_secs = 1;
+            // The sleep gets no copy of the pipe the parent reads to its end.
+            config.commands.kill_commands = vec![
+                ["sh", "-c", "exec sleep 30 >/dev/null 2>&1"]
+                    .map(String::from)
+                    .to_vec(),
+            ];
+            KILL_START.set(Instant::now()).unwrap();
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &TimingPowerOff,
+                &|| {
+                    println!(
+                        "at the sleep block: armed: {}, log written: {}",
+                        deadline.is_armed(),
+                        log_file.exists()
+                    )
+                },
+                Some(&deadline),
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("at the sleep block: armed: true, log written: false"),
+            "{stdout}"
+        );
+        let ms: u128 = stdout
+            .split("power-off RebootPowerOff on plugkill-deadline after ")
+            .nth(1)
+            .and_then(|rest| rest.split(" ms").next())
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("the deadline thread did not power off: {stdout}"));
+        assert!((1000..2000).contains(&ms), "{stdout}");
+    }
+
+    /// Sets [`DRY_RUN_DEADLINE_FIRED`] and then parks for good.
+    struct FlaggingPowerOff;
+
+    static DRY_RUN_DEADLINE_FIRED: AtomicBool = AtomicBool::new(false);
+
+    impl PowerOff for FlaggingPowerOff {
+        fn attempt(&self, _: PowerOffMethod) -> Result<(), String> {
+            DRY_RUN_DEADLINE_FIRED.store(true, Ordering::SeqCst);
+            Err("test".to_string())
+        }
+
+        fn pause(&self) {
+            loop {
+                std::thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_dry_run_arms_no_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Deadline::start(&FlaggingPowerOff).unwrap();
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = dir.path().join("plugkill.log");
+        config.destruction.deadline_secs = 1;
+        execute_kill_sequence(
+            &config,
+            &dir.path().join("config.toml"),
+            "test violation",
+            &NoPowerOff,
+            &|| (),
+            Some(&deadline),
+        );
+        assert!(!deadline.is_armed());
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!DRY_RUN_DEADLINE_FIRED.load(Ordering::SeqCst));
     }
 
     /// The sequence goes on while logind keeps the request waiting.

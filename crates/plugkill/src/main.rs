@@ -488,6 +488,14 @@ fn main() {
     // thread the kill sequence does not control.
     let signals = kill::SignalsBlocked::new();
 
+    let deadline = match kill::Deadline::start(&kill::SystemPowerOff) {
+        Ok(deadline) => Some(deadline),
+        Err(e) => {
+            error!("cannot start the kill deadline thread, a kill will have no deadline: {e}");
+            None
+        }
+    };
+
     let initial_mode = if cli.learn_mode {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
         DaemonMode::Learn
@@ -919,6 +927,7 @@ fn main() {
                     &description,
                     &kill::SystemPowerOff,
                     &block_sleep_for_kill,
+                    deadline.as_ref(),
                 );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
