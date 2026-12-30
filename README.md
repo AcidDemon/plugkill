@@ -428,6 +428,8 @@ Build and install as in the quick start, including the `/run/plugkill-state` dir
 echo "d /run/plugkill-state 0700 root root -" | sudo tee /etc/tmpfiles.d/plugkill.conf > /dev/null
 ```
 
+Once the unit below runs, check that `sudo plugkill --status --json` shows `"state_saved": true`.
+
 If you want the tray, or any non-root client, to reach the control socket, create the group and add yourself to it first:
 
 ```bash
@@ -562,7 +564,7 @@ All of these copy only the files git tracks into the Nix store, about 3 MiB. Nev
 
 The daemon saves its state in `/run/plugkill-state` (`/var/run/plugkill-state` on FreeBSD, `--state-dir` to change it): armed or disarmed and until when, the mode, an open pairing window, the allowances, the start of a running grace period, whether a trigger-once policy has fired, and the baselines. It writes the state whenever it changes, and a command that changes it, such as `--disarm`, `--pair` or `--revoke`, answers once it is written. A start after a crash, a watchdog kill or an OOM kill loads it, so the first poll compares against the baselines from before the crash, and whatever was plugged in or pulled while the daemon was down is a violation. A start that cannot load it takes a fresh baseline, which accepts what is plugged in at that moment, and never kills for it.
 
-A deliberate stop, `systemctl stop`, `systemctl restart` or `service plugkill stop`, removes the saved state. The next start takes a fresh baseline, as a start after a reboot does, so a device plugged in during the second or so of a deliberate restart is accepted. On FreeBSD `service plugkill start` removes it as well, and a restart by daemon(8) after a crash loads it.
+A deliberate stop, `systemctl stop`, `systemctl restart` or `service plugkill stop`, removes the saved state. The next start takes a fresh baseline, as a start after a reboot does, so a device plugged in during the second or so of a deliberate restart is accepted. A stop that systemd had to end with SIGKILL keeps the saved state, so the next start loads it as after a crash. On FreeBSD `service plugkill start` removes it as well, or starts the daemon without a saved state when it cannot, and a restart by daemon(8) after a crash loads it. The rc script cleans the default path only: a `--state-dir` set in `plugkill_flags` is not cleaned at a start.
 
 What the start did is in the journal and in `--status`: `state_start` is `loaded`, `fresh` or `unreadable`, with the reason in `state_start_reason`, and `state_saved` says whether the state on disk is current, with the reason in `state_not_saved_reason` when it is not. A command answered while the state cannot be written still takes effect and says it was not saved. The daemon tries again at every poll.
 
@@ -575,7 +577,7 @@ Some things a crash does not keep, or keeps only in part:
 - The saved state holds at most 256 allowances, 256 entries in each of `[pci] ignore`, `[display] ignore` and `[network] interfaces`, 512 devices on each bus, PCI functions included, and IDs of up to 64 bytes. A machine beyond them is not saved, and after a crash it starts with a fresh baseline.
 - The fourth start in a row without a completed poll does not load the saved state, so a state that crashes the daemon cannot keep it in a crash loop.
 
-The directory must be a directory, not a symlink, owned by root and with no access for group or others. The daemon does not create or repair it: with anything else it saves nothing, loads nothing and says so in the journal and `--status`.
+The directory must be a directory, not a symlink, owned by root and with no access for group or others. The daemon does not create or repair it: with anything else it saves nothing, loads nothing and says so in the journal and `--status`. When only the mode is wrong, it also removes the saved state, so a start after the mode is set back loads nothing older.
 
 The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this.
 
