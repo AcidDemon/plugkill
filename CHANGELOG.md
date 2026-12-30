@@ -15,6 +15,15 @@ change between minor versions, and any such change is listed here.
   countdown ring and the editor's syntax colours included, and the theme
   draws their buttons and switches. The fixed dark and light palettes are
   gone.
+- Linux: the swap wipe refuses a `swap_device` that is in use at the kill,
+  such as the partition under an encrypted swap or under LVM, or a mounted
+  filesystem, where it used to overwrite it. The kill logs
+  `swap wipe failed` and goes on to the power-off. For an encrypted swap or
+  a swap on LVM, set `swap_device` to the mapped device in `/dev/mapper`.
+- FreeBSD: the swap wipe runs only after a `swapoff` that succeeded. A swap
+  device that is off at the kill is no longer overwritten.
+- `swapon` no longer runs after the swap wipe, so swap stays off until the
+  power-off, and plugkill no longer looks for `swapon` at start.
 
 ## [0.2.0] - 2026-09-30
 

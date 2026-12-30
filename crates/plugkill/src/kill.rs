@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -715,9 +715,17 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
     }
 }
 
-/// Wipe swap: run `swapoff`, overwrite `device` in place with
-/// [`overwrite_swap`], then run `swapon`. `device` is a swap partition or, on
-/// Linux, a swap file. A refused or failed overwrite is the error returned.
+/// Wipe swap: run `swapoff` on `device`, then overwrite it in place with
+/// [`overwrite_swap`]. `device` is a swap partition or, on Linux, a swap file.
+/// Swap stays off afterwards. A refused or failed overwrite is the error
+/// returned.
+///
+/// The exit status of `swapoff` cannot tell a device in use from one that was
+/// off already. On Linux the overwrite runs whatever `swapoff` returned, and
+/// the kernel refuses a target that is in use: `overwrite_swap` opens a block
+/// device with `O_EXCL`, and a write to an active swap file fails. On FreeBSD,
+/// and any other system, the kernel refuses nothing, so the overwrite runs
+/// only after a `swapoff` that succeeded; otherwise the error names `swapoff`.
 fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
     if dry_run {
         info!("[DRY RUN] would wipe swap device: {device}");
@@ -726,21 +734,19 @@ fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
 
     info!("wiping swap device: {device}");
 
-    let status = Command::new("swapoff")
-        .arg(device)
-        .status()
-        .map_err(|e| Error::Kill(format!("failed to run swapoff: {e}")))?;
-
-    if !status.success() {
-        warn!("swapoff failed for {device}, continuing anyway");
+    let failure = match Command::new("swapoff").arg(device).status() {
+        Ok(status) if status.success() => None,
+        Ok(status) => Some(format!("swapoff failed for {device}: {status}")),
+        Err(e) => Some(format!("failed to run swapoff for {device}: {e}")),
+    };
+    if let Some(failure) = failure {
+        if !cfg!(target_os = "linux") {
+            return Err(Error::Kill(format!("{failure}; not overwriting it")));
+        }
+        warn!("{failure}; overwriting it unless the kernel says it is in use");
     }
 
-    let result = overwrite_swap(Path::new(device));
-
-    // swapon (best effort)
-    let _ = Command::new("swapon").arg(device).status();
-
-    result
+    overwrite_swap(Path::new(device))
 }
 
 const MIB: u64 = 1 << 20;
@@ -768,6 +774,14 @@ const MIB: u64 = 1 << 20;
 /// MiBs. A tail of less than 1 MiB gets a second run, in blocks of the largest
 /// power of two that divides it, so an odd-sized swap file gets 1-byte blocks.
 ///
+/// A block device is opened with `O_EXCL`, which on Linux claims it: the open
+/// fails with EBUSY while the device is active swap, mounted, or under a
+/// mapping such as dm-crypt or LVM, and that is refused as in use. The claim
+/// lasts as long as dd has the file open. A block device that the open finds
+/// without the flag, because the path changed after the check, is refused. A
+/// regular file gets no `O_EXCL`, which POSIX leaves undefined without
+/// `O_CREAT`.
+///
 /// When the size is not a multiple of 1 MiB, the daemon holds the target open
 /// during the first dd run. The descriptor for the last run is moved into the
 /// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
@@ -780,13 +794,25 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 
     let meta = fs::metadata(path).map_err(|e| fail("cannot stat", &e))?;
     swap_target(meta.file_type()).map_err(refuse)?;
+    let exclusive = meta.file_type().is_block_device();
+    let excl = if exclusive { libc::O_EXCL } else { 0 };
     let mut file = OpenOptions::new()
         .write(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | excl)
         .open(path)
-        .map_err(|e| fail("cannot open", &e))?;
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::EBUSY) if exclusive => Error::Kill(format!(
+                "swap device {} is in use (active swap, mounted, or under a mapping); \
+                 not overwriting it",
+                path.display()
+            )),
+            _ => fail("cannot open", &e),
+        })?;
     let meta = file.metadata().map_err(|e| fail("cannot stat", &e))?;
     swap_target(meta.file_type()).map_err(refuse)?;
+    if meta.file_type().is_block_device() && !exclusive {
+        return Err(refuse("a block device opened without O_EXCL"));
+    }
 
     let size = file
         .seek(SeekFrom::End(0))
@@ -1858,6 +1884,52 @@ mod tests {
         assert!(data[data.len() - 2048..].iter().any(|&b| b != 0));
     }
 
+    /// The first 4 KiB of `path`, which hold the swap header that CI wrote
+    /// with mkswap. The header shows that a comparison of them would see an
+    /// overwrite.
+    #[cfg(target_os = "linux")]
+    fn swap_header(path: &Path) -> Vec<u8> {
+        let mut head = vec![0u8; 4096];
+        File::open(path).unwrap().read_exact(&mut head).unwrap();
+        assert_eq!(&head[4086..], b"SWAPSPACE2", "{}", path.display());
+        head
+    }
+
+    /// CI runs this on the loop device while it is active swap, and again
+    /// while a device-mapper target sits on it. The rest of the device is not
+    /// compared, because the kernel may write to an active swap area.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a block device in use in PLUGKILL_TEST_BUSY_DEVICE"]
+    fn test_overwrite_swap_refuses_device_in_use() {
+        let device = std::env::var_os("PLUGKILL_TEST_BUSY_DEVICE")
+            .expect("PLUGKILL_TEST_BUSY_DEVICE is not set");
+        let device = Path::new(&device);
+        let before = swap_header(device);
+
+        let err = overwrite_swap(device).unwrap_err();
+
+        println!("overwrite_swap: {err}");
+        assert!(err.to_string().contains("in use"), "{err}");
+        assert_eq!(swap_header(device), before);
+    }
+
+    /// CI runs this on a swap file of 3 MiB that is active swap.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs an active swap file in PLUGKILL_TEST_ACTIVE_SWAP_FILE"]
+    fn test_overwrite_swap_fails_on_active_swap_file() {
+        let file = std::env::var_os("PLUGKILL_TEST_ACTIVE_SWAP_FILE")
+            .expect("PLUGKILL_TEST_ACTIVE_SWAP_FILE is not set");
+        let file = Path::new(&file);
+        let before = swap_header(file);
+
+        let err = overwrite_swap(file).unwrap_err();
+
+        println!("overwrite_swap: {err}");
+        assert_eq!(swap_header(file), before);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_overwrite_swap_refuses_character_device() {
@@ -1893,6 +1965,82 @@ mod tests {
         assert!(wipe_swap(file.to_str().unwrap(), true).is_ok());
         assert!(fs::symlink_metadata(&missing).is_err());
         assert_eq!(fs::read(&file).unwrap(), [0u8; 8192]);
+    }
+
+    /// The real swapoff fails on a scratch file: "Not superuser" for a normal
+    /// user, "Invalid argument" for root. Where it is missing, it cannot be
+    /// started, which counts as failed too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wipe_swap_overwrites_after_failed_swapoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        zero_file(&path, 3 << 20);
+
+        wipe_swap(path.to_str().unwrap(), false).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 3 << 20);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_wipe_swap_stops_at_failed_swapoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        fs::write(&path, [0u8; 8192]).unwrap();
+
+        let err = wipe_swap(path.to_str().unwrap(), false).unwrap_err();
+
+        assert!(err.to_string().contains("swapoff"), "{err}");
+        assert!(!err.to_string().contains("regular file"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), [0u8; 8192]);
+    }
+
+    /// CI runs this as root on a memory disk of zeros that is active swap, so
+    /// the real swapoff succeeds and the overwrite runs.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    #[ignore = "needs an active swap device in PLUGKILL_TEST_ACTIVE_SWAP_DEVICE"]
+    fn test_wipe_swap_overwrites_active_swap_device() {
+        let device = std::env::var("PLUGKILL_TEST_ACTIVE_SWAP_DEVICE")
+            .expect("PLUGKILL_TEST_ACTIVE_SWAP_DEVICE is not set");
+
+        wipe_swap(&device, false).unwrap();
+
+        let data = read_in_blocks(Path::new(&device));
+        assert!(!data.is_empty());
+        let zero_blocks: Vec<usize> = data
+            .chunks(4096)
+            .enumerate()
+            .filter(|(_, block)| block.iter().all(|&b| b == 0))
+            .map(|(i, _)| i * 4096)
+            .collect();
+        assert!(
+            zero_blocks.is_empty(),
+            "of {} bytes, the 4 KiB blocks at these offsets are still zero: {zero_blocks:?}",
+            data.len()
+        );
+    }
+
+    /// CI runs this as root on a memory disk of zeros that is not swap, so
+    /// the real swapoff fails.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    #[ignore = "needs a device that is not swap in PLUGKILL_TEST_NOT_SWAP_DEVICE"]
+    fn test_wipe_swap_leaves_device_that_is_not_swap() {
+        let device = std::env::var("PLUGKILL_TEST_NOT_SWAP_DEVICE")
+            .expect("PLUGKILL_TEST_NOT_SWAP_DEVICE is not set");
+        let before = read_in_blocks(Path::new(&device));
+        assert!(!before.is_empty());
+        assert!(before.iter().all(|&b| b == 0));
+
+        let err = wipe_swap(&device, false).unwrap_err();
+
+        println!("wipe_swap: {err}");
+        assert!(err.to_string().contains("swapoff"), "{err}");
+        assert!(read_in_blocks(Path::new(&device)).iter().all(|&b| b == 0));
     }
 
     #[test]

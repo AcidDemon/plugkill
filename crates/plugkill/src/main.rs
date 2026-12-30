@@ -2594,7 +2594,7 @@ fn memlock_unlimited() -> bool {
 }
 
 /// The programs `wipe_swap` runs by bare name.
-const SWAP_TOOLS: [&str; 3] = ["swapoff", "swapon", "dd"];
+const SWAP_TOOLS: [&str; 2] = ["swapoff", "dd"];
 
 /// Log at error each swap tool the kill sequence would fail to find, so a
 /// unit without them on its PATH says so at start and reload rather than at
@@ -5075,7 +5075,7 @@ mod tests {
     fn test_an_empty_path_reports_every_swap_tool_missing() {
         assert_eq!(
             missing_swap_tools(Some(std::ffi::OsStr::new(""))),
-            vec!["swapoff", "swapon", "dd"]
+            vec!["swapoff", "dd"]
         );
     }
 
