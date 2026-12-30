@@ -188,9 +188,13 @@ impl Dashboard {
             .content_width(74)
             .content_height(74)
             .build();
+        ring.add_css_class("ring");
         {
             let fraction = ring_fraction.clone();
-            ring.set_draw_func(move |_, cr, w, h| draw_ring(cr, w, h, fraction.get()));
+            ring.set_draw_func(move |area, cr, w, h| {
+                let colour = gtk::prelude::WidgetExt::color(area);
+                draw_ring(cr, colour, w, h, fraction.get());
+            });
         }
         let ring_overlay = gtk::Overlay::new();
         ring_overlay.set_child(Some(&ring));
@@ -525,16 +529,16 @@ impl Dashboard {
 }
 
 /// The disarm countdown: a faint full track, and the remaining time over it,
-/// both in the disarmed orange.
-fn draw_ring(cr: &gtk::cairo::Context, width: i32, height: i32, fraction: f64) {
+/// both in the area's CSS colour, which is the theme's warning colour.
+fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i32, fraction: f64) {
     let (cx, cy) = (f64::from(width) / 2.0, f64::from(height) / 2.0);
     let radius = cx.min(cy) - 4.0;
     cr.set_line_width(6.0);
     cr.set_line_cap(gtk::cairo::LineCap::Round);
-    cr.set_source_rgba(1.0, 0.541, 0.122, 0.25);
+    cr.set_source_color(&colour.with_alpha(colour.alpha() / 4.0));
     cr.arc(cx, cy, radius, 0.0, 2.0 * PI);
     let _ = cr.stroke();
-    cr.set_source_rgb(1.0, 0.541, 0.122);
+    cr.set_source_color(&colour);
     let end = -PI / 2.0 + 2.0 * PI * fraction.clamp(0.0, 1.0);
     cr.arc(cx, cy, radius, -PI / 2.0, end);
     let _ = cr.stroke();
@@ -583,14 +587,56 @@ mod tests {
             .collect()
     }
 
-    fn declarations(css: &str) -> Vec<(String, String)> {
+    /// Every declaration as (selector, property, value).
+    fn declarations(css: &str) -> Vec<(String, String, String)> {
         code(css)
             .split('}')
             .filter_map(|block| block.split_once('{'))
-            .flat_map(|(_, body)| body.split(';'))
-            .filter_map(|declaration| declaration.split_once(':'))
-            .map(|(property, value)| (property.trim().to_string(), value.trim().to_string()))
+            .flat_map(|(selector, body)| {
+                let selector = selector.trim().to_string();
+                body.split(';')
+                    .filter_map(|declaration| declaration.split_once(':'))
+                    .map(move |(property, value)| {
+                        let (property, value) = (property.trim(), value.trim());
+                        (selector.clone(), property.to_string(), value.to_string())
+                    })
+            })
             .collect()
+    }
+
+    /// Whether `keep` holds for each selector of a comma separated list.
+    fn every(selector: &str, keep: impl Fn(&str) -> bool) -> bool {
+        selector.split(',').all(|part| keep(part.trim()))
+    }
+
+    /// `value` with each call to `function` taken out, arguments and all.
+    fn without(value: &str, function: &str) -> String {
+        let mut out = String::new();
+        let mut rest = value;
+        while let Some(at) = rest.find(function) {
+            out.push_str(&rest[..at]);
+            let call = &rest[at..];
+            let mut depth = 0;
+            let end = call
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return Some(i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    None
+                })
+                .unwrap_or(call.len());
+            rest = &call[end..];
+        }
+        out.push_str(rest);
+        out
     }
 
     /// GTK's own theme and Dracula define none of the libadwaita names, so a
@@ -644,16 +690,29 @@ mod tests {
     }
 
     /// Themes do not choose their status colours to carry text: Nordic's
-    /// success is 1.6:1 on its own window.
+    /// success is 1.6:1 on its own window. Two rules may still set one as
+    /// `color`: the ring's, which holds no text and is read by the draw
+    /// function, and a syntax colour's, where it sits inside `mix()`.
+    /// Under text a status fill is translucent. A lamp holds no text, so it
+    /// may be solid.
     #[test]
     fn test_no_text_is_in_a_status_hue() {
         let all = declarations(STYLE);
-        assert!(all.iter().any(|(property, _)| property == "color"));
-        for (property, value) in all {
+        assert!(all.iter().any(|(_, property, _)| property == "color"));
+        for (selector, property, value) in &all {
+            let fill = matches!(property.as_str(), "background-color" | "background");
+            let left = match property.as_str() {
+                "color" if every(selector, |s| s == ".ring") => String::new(),
+                "color" if every(selector, |s| s.starts_with(".syn-")) => without(value, "mix("),
+                "color" => value.clone(),
+                _ if fill && every(selector, |s| s.starts_with(".lamp")) => String::new(),
+                _ if fill => without(value, "alpha("),
+                _ => String::new(),
+            };
             for hue in ["success_color", "warning_color", "error_color"] {
                 assert!(
-                    property != "color" || !value.contains(hue),
-                    "text in @{hue}: color: {value}"
+                    !left.contains(hue),
+                    "@{hue} in {selector} {{ {property}: {value} }}"
                 );
             }
         }
