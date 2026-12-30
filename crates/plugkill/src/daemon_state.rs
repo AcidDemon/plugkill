@@ -203,6 +203,27 @@ impl DaemonState {
         }
     }
 
+    /// The disarmed to armed transition, shared by the socket `arm` and the
+    /// disarm-timeout expiry. The loop polls nothing while disarmed, so
+    /// `last_poll` is as old as the disarm; it restarts here so `status` does
+    /// not pair `armed` with that age before the next pass. A loop that never
+    /// finishes a pass after this still ages past the stall limit.
+    pub fn rearm(&mut self) {
+        self.armed = true;
+        self.disarm_until = None;
+        self.rebaseline_pending = true;
+        self.last_poll = Some(Instant::now());
+    }
+
+    /// Re-arm if the disarm timeout has run out at `now`. True when it did.
+    pub fn rearm_if_expired(&mut self, now: BootInstant) -> bool {
+        if self.armed || !self.is_disarm_expired(now) {
+            return false;
+        }
+        self.rearm();
+        true
+    }
+
     /// Admit one device through an open pairing window: record it as an
     /// allowance and close the window, so a window admits one device rather
     /// than everything plugged in during the next minute (B2). False when no
@@ -440,6 +461,55 @@ mod tests {
         st.disarm_until = Some(after(now, 3600));
         assert!(!st.is_disarm_expired(after(now, 3599)));
         assert!(st.is_disarm_expired(after(now, 3600)));
+    }
+
+    fn poll_age(st: &DaemonState) -> Duration {
+        st.last_poll.expect("a poll time is recorded").elapsed()
+    }
+
+    /// INV-442, the disarm-timeout path: re-arming restarts the stall clock
+    /// along with the re-baseline, so status does not show a poll as old as
+    /// the disarm next to `armed`.
+    #[test]
+    fn test_an_expired_disarm_rearms_and_restarts_the_stall_clock() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.armed = false;
+        st.disarm_until = Some(after(now, 60));
+        st.last_poll = Instant::now().checked_sub(Duration::from_secs(61));
+
+        assert!(st.rearm_if_expired(after(now, 60)), "the deadline is here");
+
+        assert!(st.armed);
+        assert!(st.disarm_until.is_none());
+        assert!(st.rebaseline_pending, "re-arming re-captures the baselines");
+        assert!(
+            poll_age(&st) < Duration::from_secs(30),
+            "poll age {:?} right after the re-arm",
+            poll_age(&st)
+        );
+    }
+
+    /// Before the deadline, and on an armed daemon, nothing moves, the stall
+    /// clock included.
+    #[test]
+    fn test_rearm_if_expired_leaves_an_unexpired_or_armed_daemon_alone() {
+        let now = BootInstant::now();
+        let stale = Duration::from_secs(61);
+
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.armed = false;
+        st.disarm_until = Some(after(now, 60));
+        st.last_poll = Instant::now().checked_sub(stale);
+        assert!(!st.rearm_if_expired(after(now, 59)));
+        assert!(!st.armed && !st.rebaseline_pending);
+        assert!(poll_age(&st) >= stale, "the stall clock was restarted");
+
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.last_poll = Instant::now().checked_sub(stale);
+        assert!(!st.rearm_if_expired(now));
+        assert!(!st.rebaseline_pending);
+        assert!(poll_age(&st) >= stale, "the stall clock was restarted");
     }
 
     /// W9: a window whose expiry the clock cannot hold panicked the poll

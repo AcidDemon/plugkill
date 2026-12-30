@@ -30,6 +30,14 @@ change between minor versions, and any such change is listed here.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
   power-off, and plugkill no longer looks for `swapon` at start.
 
+### Fixed
+
+- Re-arming after a disarm restarts the poll age that `status` reports as
+  `last_poll_ms_ago`. Before, a status taken between the re-arm and the next
+  poll showed `armed` with the poll age left over from before the disarm, and
+  after a disarm of more than 30 seconds plugkill-gui showed the daemon as
+  stalled for a moment.
+
 ## [0.2.0] - 2026-09-30
 
 ### Added
