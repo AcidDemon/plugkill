@@ -13,6 +13,43 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const BACKOFF_START: Duration = Duration::from_millis(50);
 const BACKOFF_MAX: Duration = Duration::from_secs(1);
 
+/// The longest a direct power-off waits for the first round of a KILL to the
+/// peers. `ack_timeout_ms` has no upper limit and `max_retries` goes up to
+/// 10, so the first round alone can last minutes, and the machine would stay
+/// up all that time.
+pub const POWER_OFF_WAIT: Duration = Duration::from_secs(1);
+
+/// Held by each sender thread of a fan-out until the first round to its peer
+/// is over: the peer ACKed, `max_retries + 1` waits of `ack_timeout_ms`
+/// passed, or the sender cannot send at all. Nothing is ever sent on it.
+#[derive(Clone)]
+pub struct FirstRound {
+    _held: mpsc::Sender<()>,
+}
+
+/// Learns when every [`FirstRound`] of its pair is gone.
+pub struct FirstRoundOver(mpsc::Receiver<()>);
+
+pub fn first_round() -> (FirstRound, FirstRoundOver) {
+    let (held, over) = mpsc::channel();
+    (FirstRound { _held: held }, FirstRoundOver(over))
+}
+
+impl FirstRoundOver {
+    /// Wait until every [`FirstRound`] is dropped, `limit` at most. Also ends
+    /// when a sender thread could not start or panicked, because its
+    /// `FirstRound` is dropped with it.
+    pub fn wait(&self, limit: Duration) {
+        if let Err(mpsc::RecvTimeoutError::Timeout) = self.0.recv_timeout(limit) {
+            warn!(
+                "the first round of the KILL to the peers has not ended after {} ms, \
+                 powering off anyway",
+                limit.as_millis()
+            );
+        }
+    }
+}
+
 /// Which peers ACKed and which timed out.
 pub struct FanOutResult {
     pub acked: Vec<String>,
@@ -27,8 +64,17 @@ pub fn fan_out(
     our_pubkey: &[u8; 32],
     reason: &str,
     exclude_pubkey: Option<&[u8; 32]>,
+    first_round: Option<FirstRound>,
 ) -> FanOutResult {
-    FanOut::start(config, private_key, our_pubkey, reason, exclude_pubkey).finish()
+    FanOut::start(
+        config,
+        private_key,
+        our_pubkey,
+        reason,
+        exclude_pubkey,
+        first_round,
+    )
+    .finish()
 }
 
 /// A KILL whose first datagram to every peer is out. Each peer has its own
@@ -69,13 +115,15 @@ impl Kill {
 
 impl FanOut {
     /// Start one sender thread per peer that has an address. Returns once
-    /// each of them has sent its first datagram.
+    /// each of them has sent its first datagram. Each thread holds a clone of
+    /// `first_round` until the first round to its peer is over.
     pub fn start(
         config: &Config,
         private_key: &[u8; 32],
         our_pubkey: &[u8; 32],
         reason: &str,
         exclude_pubkey: Option<&[u8; 32]>,
+        first_round: Option<FirstRound>,
     ) -> FanOut {
         let started = Instant::now();
         let kill = Kill {
@@ -103,9 +151,10 @@ impl FanOut {
             let kill = kill.clone();
             let retry = config.retry.clone();
             let first_sent = first_sent.clone();
+            let first_round = first_round.clone();
             let spawned = thread::Builder::new()
                 .name(format!("kill-to-{name}"))
-                .spawn(move || deliver(&peer, &kill, &retry, started, first_sent));
+                .spawn(move || deliver(&peer, &kill, &retry, started, first_sent, first_round));
             match spawned {
                 Ok(handle) => senders.push((name, Some(handle))),
                 Err(e) => {
@@ -156,13 +205,15 @@ fn ack_waits(retry: &RetryConfig) -> impl Iterator<Item = Duration> {
 /// Send the KILL to one peer until it ACKs. The first round always runs in
 /// full. After it, no transmission starts once `retry_deadline_secs` have
 /// passed since `started`. Reports on `first_sent` how many datagrams the
-/// first transmission put out.
+/// first transmission put out, and drops `first_round` when the first round
+/// is over.
 fn deliver(
     peer: &PeerConfig,
     kill: &Kill,
     retry: &RetryConfig,
     started: Instant,
     first_sent: mpsc::Sender<usize>,
+    mut first_round: Option<FirstRound>,
 ) -> bool {
     let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => Some(s),
@@ -187,16 +238,19 @@ fn deliver(
     };
 
     let deadline = started.checked_add(Duration::from_secs(retry.retry_deadline_secs));
-    let first_round = retry.max_retries as usize + 1;
+    let first_round_len = retry.max_retries as usize + 1;
     for (attempt, wait) in ack_waits(retry).enumerate() {
-        let in_first_round = attempt < first_round;
+        let in_first_round = attempt < first_round_len;
+        if !in_first_round {
+            first_round.take();
+        }
         if attempt > 0 {
             if !in_first_round && deadline.is_some_and(|d| Instant::now() >= d) {
                 break;
             }
             if in_first_round {
                 warn!("retrying peer '{}' (attempt {})", peer.name, attempt + 1);
-            } else if attempt == first_round {
+            } else if attempt == first_round_len {
                 warn!(
                     "peer '{}' has not ACKed, retrying for up to {}s",
                     peer.name, retry.retry_deadline_secs
@@ -398,7 +452,7 @@ mod tests {
             },
             peers: vec![],
         };
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         assert!(result.acked.is_empty());
         assert!(result.timed_out.is_empty());
     }
@@ -420,7 +474,7 @@ mod tests {
                 addresses: vec![], // no addresses = send-only
             }],
         };
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         assert!(result.acked.is_empty());
         assert!(result.timed_out.is_empty());
     }
@@ -439,7 +493,7 @@ mod tests {
             peers: vec![make_peer("excluded", &peer_pubkey)],
         };
         // exclude the one peer, nothing to send
-        let result = fan_out(&config, &privkey, &pubkey, "test", Some(&peer_pubkey));
+        let result = fan_out(&config, &privkey, &pubkey, "test", Some(&peer_pubkey), None);
         assert!(result.acked.is_empty());
         assert!(result.timed_out.is_empty());
     }
@@ -462,7 +516,7 @@ mod tests {
                 addresses: vec!["127.0.0.1:19998".to_string()],
             }],
         };
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         assert!(result.acked.is_empty());
         assert_eq!(result.timed_out, vec!["ghost".to_string()]);
     }
@@ -482,6 +536,20 @@ mod tests {
             waits,
             [50, 50, 50, 50, 50, 100, 200, 400, 800, 1000, 1000, 1000]
         );
+    }
+
+    #[test]
+    fn first_round_wait_gives_up_at_its_limit() {
+        let (held, over) = first_round();
+        let limit = Duration::from_millis(200);
+
+        let start = Instant::now();
+        over.wait(limit);
+        let elapsed = start.elapsed();
+
+        assert!(elapsed >= limit, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        drop(held);
     }
 
     fn receive(socket: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {
@@ -515,7 +583,8 @@ mod tests {
             },
             peers: vec![peer],
         };
-        let fan = std::thread::spawn(move || fan_out(&config, &privkey, &pubkey, "test", None));
+        let fan =
+            std::thread::spawn(move || fan_out(&config, &privkey, &pubkey, "test", None, None));
 
         let first = receive(&silent, Duration::from_secs(1)).expect("no first KILL");
         let (first, _, _) = protocol::deserialize(&first).unwrap();
@@ -548,7 +617,7 @@ mod tests {
         };
 
         let start = Instant::now();
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         let elapsed = start.elapsed();
 
         assert_eq!(result.timed_out, ["silent"]);
@@ -582,7 +651,8 @@ mod tests {
         };
 
         let start = Instant::now();
-        let fan = std::thread::spawn(move || fan_out(&config, &privkey, &pubkey, "test", None));
+        let fan =
+            std::thread::spawn(move || fan_out(&config, &privkey, &pubkey, "test", None, None));
         live.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
         let (n, from) = live.recv_from(&mut buf).expect("live peer got no KILL");
@@ -630,7 +700,7 @@ mod tests {
         };
 
         let start = Instant::now();
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         let elapsed = start.elapsed();
 
         assert!(elapsed < Duration::from_millis(100), "took {elapsed:?}");
@@ -659,7 +729,7 @@ mod tests {
             peers: vec![peer],
         };
 
-        fan_out(&config, &privkey, &pubkey, "test", None);
+        fan_out(&config, &privkey, &pubkey, "test", None, None);
         assert!(
             receive(&live, Duration::from_millis(100)).is_none(),
             "the fan-out looked the hostname up itself"
@@ -668,7 +738,7 @@ mod tests {
         resolve::answers()
             .update(&address, Ok(vec![live_addr]))
             .unwrap();
-        let result = fan_out(&config, &privkey, &pubkey, "test", None);
+        let result = fan_out(&config, &privkey, &pubkey, "test", None, None);
         assert_eq!(result.timed_out, ["live"]);
         let kill = receive(&live, Duration::from_millis(100)).expect("live peer got no KILL");
         let (kill, _, _) = protocol::deserialize(&kill).unwrap();

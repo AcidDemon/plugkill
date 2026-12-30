@@ -287,9 +287,20 @@ fn run_trigger(
         thread::sleep(Duration::from_millis(10).min(left));
     }
     info!("sending KILL to all peers: reason={reason}");
-    let fan = sender::FanOut::start(cfg, private_key, our_pubkey, reason, None);
+    let (first_round, first_round_over) = sender::first_round();
+    let fan = sender::FanOut::start(
+        cfg,
+        private_key,
+        our_pubkey,
+        reason,
+        None,
+        Some(first_round),
+    );
     if !peers_only {
-        trigger::trigger_local_kill(&cfg.general.plugkill_socket, reason, power_off);
+        trigger::trigger_local_kill(&cfg.general.plugkill_socket, reason, &|| {
+            first_round_over.wait(sender::POWER_OFF_WAIT);
+            power_off();
+        });
     }
     let result = fan.finish();
     for name in &result.acked {
@@ -732,6 +743,8 @@ mod tests {
         let (cfg, private_key, our_pubkey) =
             trigger_config(None, dir.path().join("missing.sock"), true);
         let calls = AtomicUsize::new(0);
+        let power_off_after = Mutex::new(None);
+        let start = Instant::now();
 
         let ok = run_trigger(
             &cfg,
@@ -742,11 +755,113 @@ mod tests {
             false,
             &|| {
                 calls.fetch_add(1, Ordering::SeqCst);
+                *power_off_after.lock().unwrap() = Some(start.elapsed());
             },
         );
 
+        let elapsed = power_off_after.lock().unwrap().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
         assert!(!ok);
+    }
+
+    /// The nonces of the KILLs waiting on `socket`.
+    fn kill_nonces(socket: &UdpSocket) -> Vec<[u8; 16]> {
+        socket.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+        let mut nonces = Vec::new();
+        while let Ok(n) = socket.recv(&mut buf) {
+            let (packet, _, _) = protocol::deserialize(&buf[..n]).unwrap();
+            assert_eq!(packet.packet_type, protocol::PacketType::Kill);
+            nonces.push(packet.nonce);
+        }
+        nonces
+    }
+
+    #[test]
+    fn trigger_powers_off_after_the_first_round_to_a_silent_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut cfg, private_key, our_pubkey) = trigger_config(
+            Some(peer.local_addr().unwrap()),
+            dir.path().join("missing.sock"),
+            false,
+        );
+        cfg.retry = config::RetryConfig {
+            ack_timeout_ms: 50,
+            max_retries: 3,
+            retry_deadline_secs: 0,
+        };
+        let heard = Mutex::new(None);
+        let start = Instant::now();
+
+        run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            false,
+            false,
+            &|| *heard.lock().unwrap() = Some((start.elapsed(), kill_nonces(&peer))),
+        );
+
+        let (elapsed, nonces) = heard.into_inner().unwrap().expect("no power-off");
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(nonces.len(), 4, "{nonces:?}");
+        assert!(nonces.iter().all(|n| *n == nonces[0]), "{nonces:?}");
+    }
+
+    #[test]
+    fn trigger_powers_off_once_the_peer_acked() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (peer_key, peer_pub) = crypto::generate_keypair();
+        let (mut cfg, private_key, our_pubkey) = trigger_config(
+            Some(peer.local_addr().unwrap()),
+            dir.path().join("missing.sock"),
+            false,
+        );
+        cfg.peers[0].pubkey = BASE64_STANDARD.encode(peer_pub);
+        // A first round of 6 seconds.
+        cfg.retry = config::RetryConfig {
+            ack_timeout_ms: 3000,
+            max_retries: 1,
+            retry_deadline_secs: 0,
+        };
+        let acker = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut buf = [0u8; protocol::MAX_PACKET_SIZE];
+            let (n, from) = peer.recv_from(&mut buf).expect("the peer got no KILL");
+            let (kill, _, _) = protocol::deserialize(&buf[..n]).unwrap();
+            let ack = protocol::serialize(
+                protocol::PacketType::Ack,
+                0,
+                &crypto::random_nonce(),
+                &peer_pub,
+                &hex::encode(kill.nonce),
+                |msg| crypto::sign(&peer_key, msg),
+            );
+            peer.send_to(&ack, from).unwrap();
+        });
+        let power_off_after = Mutex::new(None);
+        let start = Instant::now();
+
+        let ok = run_trigger(
+            &cfg,
+            &private_key,
+            &our_pubkey,
+            "test",
+            false,
+            false,
+            &|| *power_off_after.lock().unwrap() = Some(start.elapsed()),
+        );
+        acker.join().unwrap();
+
+        let elapsed = power_off_after.lock().unwrap().expect("no power-off");
+        // Below the 1 second cap, so only the ACK can have ended the wait.
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        assert!(ok);
     }
 
     #[test]
