@@ -31,6 +31,31 @@ jobs:
       - name: Run tests
         run: cargo test
 
+      # The swap wipe on a real block device. The test is ignored without a
+      # device, and cargo test also passes when the name matches no test, so
+      # the step looks for "1 passed". The version of dd and the end of the
+      # output also go into an annotation, which can be read without a GitHub
+      # login.
+      - name: Swap wipe on a loop device
+        run: |
+          img="$RUNNER_TEMP/swapdev.img"
+          log="$RUNNER_TEMP/device-test.log"
+          truncate -s $((3 * 1024 * 1024 + 2048)) "$img"
+          dev=$(sudo losetup --find --show "$img")
+          trap 'sudo losetup -d "$dev"' EXIT
+          # udev sets the owner back to root when it handles the attach.
+          sudo udevadm settle
+          sudo chown "$(id -u)" "$dev"
+          dd=$(dd --version | head -n 1)
+          ls -l "$dev" > "$log"
+          PLUGKILL_TEST_SWAP_DEVICE="$dev" cargo test -p plugkill --bin plugkill -- \
+            --ignored --exact --color never kill::tests::test_overwrite_swap_device \
+            >> "$log" 2>&1 || true
+          echo "$dd"
+          cat "$log"
+          echo "::notice title=Swap wipe on a loop device::$({ echo "$dd"; tail -n 25 "$log"; } | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          grep -q '^test result: ok\. 1 passed' "$log"
+
   msrv:
     name: Minimum supported Rust (1.88)
     runs-on: ubuntu-latest
@@ -60,6 +85,7 @@ jobs:
           prepare: |
             pkg install -y rust pkgconf
           run: |
+            set -e
             # The only job that compiles the FreeBSD-only blocks: the flake
             # builds Linux alone. dead_code is denied in the workspace lints,
             # so this build fails on an item those blocks stopped reaching.
@@ -68,6 +94,16 @@ jobs:
             cargo test -- \
               --skip=test_list_devices_no_root \
               --skip=test_generate_whitelist_no_root
+            # The swap wipe on a memory disk, as on the loop device in check.
+            truncate -s 3147776 /tmp/swapdev.img
+            md=$(mdconfig -a -t vnode -f /tmp/swapdev.img)
+            PLUGKILL_TEST_SWAP_DEVICE="/dev/$md" cargo test -p plugkill --bin plugkill -- \
+              --ignored --exact --color never kill::tests::test_overwrite_swap_device \
+              > /tmp/device-test.log 2>&1 || true
+            mdconfig -d -u "$md"
+            cat /tmp/device-test.log
+            echo "::notice title=Swap wipe on a memory disk::$(tail -n 25 /tmp/device-test.log | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+            grep -q '^test result: ok\. 1 passed' /tmp/device-test.log
 
   gui:
     name: GUI clippy + test (Nix)
@@ -82,6 +118,9 @@ jobs:
 
       - name: Tests
         run: nix develop -c cargo test -p plugkill-gui
+
+      - name: NixOS module check
+        run: nix build .#checks.x86_64-linux.module
 
       # The devShell build exercises the crate; this one exercises the
       # packaging: wrapGAppsHook4, the sandboxed checkPhase, and the desktop

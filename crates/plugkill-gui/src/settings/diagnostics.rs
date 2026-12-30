@@ -44,7 +44,7 @@ impl Verdict {
         }
     }
 
-    /// Which colour the word wears.
+    /// Which status hue marks the word. The word keeps the text colour.
     fn css(self) -> &'static str {
         match self {
             Verdict::Ok => "ok",
@@ -432,8 +432,14 @@ impl DiagnosticsPanel {
             let label = gtk::Label::builder().label(check.label).xalign(0.0).build();
             label.add_css_class("tile-name");
             // A fixed column, so the labels beside the longest word still line
-            // up with the labels beside the shortest.
-            let verdict = gtk::Label::builder().xalign(0.0).width_chars(8).build();
+            // up with the labels beside the shortest. Centred, because the
+            // column is the mark the word sits on, and it keeps one line's
+            // height when the detail beside it wraps.
+            let verdict = gtk::Label::builder()
+                .xalign(0.5)
+                .valign(gtk::Align::Center)
+                .width_chars(8)
+                .build();
             verdict.add_css_class("verdict");
             let detail = gtk::Label::builder().xalign(0.0).wrap(true).build();
             detail.set_hexpand(true);

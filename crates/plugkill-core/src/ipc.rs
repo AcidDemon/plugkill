@@ -218,6 +218,40 @@ pub const BUSES: [(&str, &str); 8] = [
     ("display_watching", "Display"),
 ];
 
+/// What a bus is doing, as `status` reports it under `bus_states`, keyed by
+/// the `BUSES` key without `_watching`. The `*_watching` flags only say that
+/// the config asks for the bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BusState {
+    /// Compared against its baseline every poll; a change is a violation.
+    Watching,
+    /// Switched on with policy `monitor`: a change is logged, never killed for.
+    MonitorOnly,
+    /// Switched on, but its baseline could not be captured, so nothing is
+    /// compared. The daemon retries every poll.
+    NoBaseline,
+    /// Switched off in the config.
+    Off,
+}
+
+impl BusState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BusState::Watching => "watching",
+            BusState::MonitorOnly => "monitor_only",
+            BusState::NoBaseline => "no_baseline",
+            BusState::Off => "off",
+        }
+    }
+}
+
+/// The key a bus has in `bus_states`: its `BUSES` key without `_watching`.
+pub fn bus_state_key(watching_key: &str) -> &str {
+    watching_key
+        .strip_suffix("_watching")
+        .unwrap_or(watching_key)
+}
+
 pub fn format_duration(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -256,6 +290,9 @@ fn format_status(data: &serde_json::Value) -> String {
     if data.get("dry_run").and_then(|v| v.as_bool()) == Some(true) {
         out.push("Dry run:    yes, violations are logged but nothing is killed".to_string());
     }
+    if data.get("kill_started").and_then(|v| v.as_bool()) == Some(true) {
+        out.push("Kill:       started, the machine is going down".to_string());
+    }
     if let Some(pending) = data.get("pending_violation").filter(|v| v.is_object()) {
         let bus = pending
             .get("bus")
@@ -287,6 +324,32 @@ fn format_status(data: &serde_json::Value) -> String {
         .collect();
     if !watching.is_empty() {
         out.push(format!("Watching:   {}", watching.join(", ")));
+    }
+    let in_state = |state: BusState| -> Vec<&str> {
+        BUSES
+            .iter()
+            .filter(|(key, _)| {
+                data.get("bus_states")
+                    .and_then(|s| s.get(bus_state_key(key)))
+                    .and_then(|v| v.as_str())
+                    == Some(state.as_str())
+            })
+            .map(|(_, label)| *label)
+            .collect()
+    };
+    let monitor_only = in_state(BusState::MonitorOnly);
+    if !monitor_only.is_empty() {
+        out.push(format!(
+            "Log only:   {} (policy monitor, never killed for)",
+            monitor_only.join(", ")
+        ));
+    }
+    let no_baseline = in_state(BusState::NoBaseline);
+    if !no_baseline.is_empty() {
+        out.push(format!(
+            "Unwatched:  {} (no baseline, retried every poll)",
+            no_baseline.join(", ")
+        ));
     }
     if let Some(secs) = u64_of("pairing_window_secs_left") {
         out.push(format!(
@@ -713,6 +776,33 @@ mod tests {
         );
     }
 
+    /// A bus the config switches on is not necessarily compared against
+    /// anything, so `--status` names the ones that only log and the ones
+    /// with no baseline.
+    #[test]
+    fn test_format_status_names_buses_that_are_not_enforced() {
+        let data = serde_json::json!({
+            "armed": true, "mode": "enforce",
+            "usb_watching": true, "pci_watching": true, "display_watching": true,
+            "bus_states": {
+                "usb": "no_baseline", "thunderbolt": "off", "sdcard": "off", "power": "off",
+                "network": "off", "lid": "off", "pci": "monitor_only", "display": "watching"
+            }
+        });
+
+        let out = format_status(&data);
+
+        assert!(out.contains("Watching:   USB, PCI, Display"), "{out}");
+        assert!(
+            out.contains("Log only:   PCI (policy monitor, never killed for)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Unwatched:  USB (no baseline, retried every poll)"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn test_format_status_shows_dry_run_pending_and_live_readings() {
         let data = serde_json::json!({
@@ -737,6 +827,18 @@ mod tests {
             out.contains("Live:       on battery, lid open, all links up"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn test_format_status_says_when_the_kill_started() {
+        let started = format_status(&serde_json::json!({"armed": true, "kill_started": true}));
+        let idle = format_status(&serde_json::json!({"armed": true, "kill_started": false}));
+
+        assert!(
+            started.contains("Kill:       started, the machine is going down"),
+            "{started}"
+        );
+        assert!(!idle.contains("Kill:"), "{idle}");
     }
 
     /// The four shapes the spec writes out (D1). `for_secs` is optional, so

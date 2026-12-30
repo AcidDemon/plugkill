@@ -3,12 +3,15 @@ mod kill;
 mod socket;
 
 use clap::Parser;
-use daemon_state::{DaemonState, Grace, Violation};
+use daemon_state::{DaemonState, Grace, Mutex, RwLock, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
+use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{
     self, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
 };
+use plugkill_core::error::Error;
+use plugkill_core::ipc::BusState;
 use plugkill_core::lid::{self, LidState};
 use plugkill_core::power::{self, PowerState};
 use plugkill_core::sdcard::{self, SdCardChange, SdCardDeviceId, SdCardSnapshot};
@@ -19,11 +22,13 @@ use plugkill_core::thunderbolt::{
 use plugkill_core::usb::{self, DeviceChange, DeviceSnapshot, UsbDeviceId};
 use plugkill_core::{display, ipc, network, pci};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const BANNER: &str = concat!(
     "Plugkill ",
@@ -124,7 +129,7 @@ struct Cli {
     #[arg(long)]
     allow_last: bool,
 
-    /// Expiry for --pair or --allow-last, such as 30s, 10m or 2h (default: none)
+    /// Expiry for --pair or --allow-last, such as 30s, 10m or 2h (default: none, max 720h)
     #[arg(long, value_name = "DURATION")]
     r#for: Option<String>,
 
@@ -165,6 +170,10 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_secs()
         .init();
+
+    if let Err(e) = disable_core_dumps() {
+        warn!("cannot turn off core dumps: {e}");
+    }
 
     let cli = Cli::parse();
 
@@ -307,7 +316,7 @@ fn main() {
     let for_secs = match cli
         .r#for
         .as_deref()
-        .map(ipc::parse_duration_secs)
+        .map(|s| ipc::parse_duration_secs(s).and_then(socket::check_for_secs))
         .transpose()
     {
         Ok(secs) => secs,
@@ -317,6 +326,10 @@ fn main() {
         }
     };
     if let Some(window_secs) = cli.pair {
+        if let Err(e) = socket::check_window_secs(window_secs) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
         let req = serde_json::json!({
             "command": "pair", "window_secs": window_secs, "for_secs": for_secs
         });
@@ -372,6 +385,8 @@ fn main() {
         error!("plugkill must run as root (need device access and shutdown capability)");
         std::process::exit(1);
     }
+
+    kill::install_panic_hook(&kill::SystemPowerOff);
 
     let mut cfg = match config::load(&cli.config) {
         Ok(c) => c,
@@ -441,6 +456,7 @@ fn main() {
         .filter_map(|((_, label), on)| on.then_some(*label))
         .collect();
     info!("monitoring buses: {}", active_buses.join(", "));
+    warn_monitor_only(&cfg);
 
     // On the record, so the journal can answer afterwards whether this machine
     // was asking for a password.
@@ -453,16 +469,24 @@ fn main() {
         }
     );
 
-    // Set up signal handling for clean exit
-    let running = Arc::new(AtomicBool::new(true));
+    lock_memory();
+    check_swap_tools(&cfg);
 
-    for &sig in &[signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        let r = running.clone();
-        if let Err(e) = signal_hook::flag::register_conditional_default(sig, r) {
-            error!("failed to register signal handler for {sig}: {e}");
+    let stopping = match register_stop_signals() {
+        Ok(stopping) => stopping,
+        Err(e) => {
+            error!("failed to register signal handlers: {e}");
             std::process::exit(1);
         }
-    }
+    };
+
+    // From here until the patrol loop ends, this thread blocks every signal
+    // except while it sleeps between polls. Every thread it starts gets the
+    // full mask, ours (the socket listener, the FreeBSD devd listeners) and a
+    // library's (zbus starts some on the first D-Bus call). A signal sent to
+    // the process therefore waits for the next sleep, and cannot reach a
+    // thread the kill sequence does not control.
+    let signals = kill::SignalsBlocked::new();
 
     let initial_mode = if cli.learn_mode {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
@@ -479,13 +503,19 @@ fn main() {
 
     // Capture baselines
     let mut device_names = DeviceNames::default();
+    let mut baseline_failures = BaselineFailures::default();
+    let mut startup_failed = Vec::new();
 
     let usb_baseline = if cfg.general.watch_usb {
         // Startup is the one caller that exits: refusing to come up is louder
         // than coming up with USB unmonitored, and there is no armed state to
-        // preserve yet. capture_usb_baseline already logged the cause.
-        let Some((snapshot, names)) = capture_usb_baseline() else {
-            std::process::exit(1);
+        // preserve yet.
+        let (snapshot, names) = match capture_usb_baseline() {
+            Ok(captured) => captured,
+            Err(e) => {
+                error!("failed to enumerate USB devices: {e}");
+                std::process::exit(1);
+            }
         };
         device_names.usb = names;
         Some(snapshot)
@@ -507,7 +537,13 @@ fn main() {
     }
 
     let (tb_baseline, tb_names) = if cfg.general.watch_thunderbolt {
-        capture_thunderbolt_baseline(&cfg)
+        match capture_thunderbolt_baseline(&cfg) {
+            Ok((snapshot, names)) => (Some(snapshot), names),
+            Err(e) => {
+                startup_failed.push(("Thunderbolt", e.to_string()));
+                (None, HashMap::new())
+            }
+        }
     } else {
         (None, HashMap::new())
     };
@@ -524,7 +560,13 @@ fn main() {
     }
 
     let (sd_baseline, sd_names) = if cfg.general.watch_sdcard {
-        capture_sdcard_baseline(&cfg)
+        match capture_sdcard_baseline(&cfg) {
+            Ok((snapshot, names)) => (Some(snapshot), names),
+            Err(e) => {
+                startup_failed.push(("SD card", e.to_string()));
+                (None, HashMap::new())
+            }
+        }
     } else {
         (None, HashMap::new())
     };
@@ -569,6 +611,7 @@ fn main() {
         if cfg.network.grace_secs > 0 {
             info!("  grace period: {}s", cfg.network.grace_secs);
         }
+        warn_network_baseline(&snapshot, &cfg.network.interfaces);
         Some(snapshot)
     } else {
         None
@@ -586,24 +629,8 @@ fn main() {
     };
 
     // Acquire sleep inhibitor if lid monitoring is enabled
-    let _sleep_inhibitor = if cfg.general.watch_lid {
-        match lid::acquire_sleep_inhibitor() {
-            Some(fd) => {
-                info!("acquired logind sleep inhibitor for lid monitoring");
-                Some(fd)
-            }
-            None => {
-                #[cfg(target_os = "linux")]
-                warn!(
-                    "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
-                );
-                #[cfg(target_os = "freebsd")]
-                info!(
-                    "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend"
-                );
-                None
-            }
-        }
+    let mut sleep_inhibitor = if cfg.general.watch_lid {
+        take_sleep_inhibitor()
     } else {
         None
     };
@@ -619,13 +646,14 @@ fn main() {
                 Some(snapshot)
             }
             Err(e) => {
-                warn!("PCI baseline failed, disabling PCI monitoring: {e}");
+                startup_failed.push(("PCI", e.to_string()));
                 None
             }
         }
     } else {
         None
     };
+    baseline_failures.report(&startup_failed, BootInstant::now());
 
     let display_baseline = if cfg.general.watch_display {
         let snapshot = display::display_snapshot(&cfg.display.ignore);
@@ -651,6 +679,10 @@ fn main() {
         names: device_names,
     }));
     let config_arc = Arc::new(RwLock::new(cfg));
+    let load_config: Arc<socket::LoadConfig> = {
+        let path = cli.config.clone();
+        Arc::new(move || config::reload(&path))
+    };
 
     let socket_path = cli.socket.clone();
     if let Err(e) = socket::start_socket_listener(
@@ -660,6 +692,7 @@ fn main() {
         Arc::clone(&config_arc),
         Arc::clone(&baselines),
         Arc::new(plugkill_core::authz::PolkitAuthority),
+        Arc::clone(&load_config),
     ) {
         warn!("failed to start control socket: {e} (continuing without socket)");
     }
@@ -671,8 +704,24 @@ fn main() {
         initial_mode,
     );
 
+    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
+    let mut notify_warned = false;
+
+    let wake = Arc::new(PollWake::default());
+    lid::watch_sleep({
+        let wake = Arc::clone(&wake);
+        move |going_to_sleep| {
+            if going_to_sleep {
+                info!("the system is going to sleep, a running grace period ends now");
+            } else {
+                info!("the system has resumed, checking now");
+            }
+            wake.on_prepare_for_sleep(going_to_sleep);
+        }
+    });
+
     // Main polling loop
-    while running.load(Ordering::Relaxed) {
+    while !stopping.load(Ordering::Relaxed) {
         // One lock acquisition for everything this iteration reads off the
         // shared state: the disarm-expiry re-arm, the re-baseline flag, the
         // armed flag, and any kill a relay peer queued. handle_arm sets armed,
@@ -681,10 +730,10 @@ fn main() {
         // still pending and run one detection pass against the pre-disarm
         // baseline. The guard drops here: capture_baselines below re-locks
         // daemon_state for the power, network and lid baselines.
-        let now = Instant::now();
+        let now = BootInstant::now();
         let (needs_rebaseline, is_armed, remote_kill) = {
             let mut st = daemon_state.lock().unwrap();
-            if !st.armed && st.is_disarm_expired() {
+            if !st.armed && st.is_disarm_expired(now) {
                 info!("disarm timeout expired, re-arming");
                 st.armed = true;
                 st.disarm_until = None;
@@ -720,12 +769,15 @@ fn main() {
             )
         };
 
-        if needs_rebaseline {
-            let cfg = config_arc.read().unwrap();
-            let mut bl = baselines.write().unwrap();
-            info!("re-capturing baselines after re-arm");
-            capture_baselines(&cfg, &mut bl, &daemon_state, false, now);
-        }
+        poll_baselines(
+            capture_usb_baseline,
+            &config_arc,
+            &baselines,
+            &daemon_state,
+            needs_rebaseline,
+            &mut baseline_failures,
+            now,
+        );
 
         // Handle config reload
         {
@@ -734,7 +786,7 @@ fn main() {
                 st.reload_pending = false;
                 drop(st); // Release lock before doing I/O
 
-                match config::reload(&cli.config) {
+                match load_config() {
                     Ok(mut new_cfg) => {
                         // Preserve CLI overrides
                         if cli.dry_run {
@@ -765,16 +817,28 @@ fn main() {
                             new_cfg.general.watch_display = false;
                         }
 
+                        let lid_switched_on = new_cfg.general.watch_lid
+                            && !config_arc.read().unwrap().general.watch_lid;
+                        let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
                         *config_arc.write().unwrap() = new_cfg;
                         info!("configuration reloaded successfully");
+                        if lid_switched_on && sleep_inhibitor.is_none() {
+                            sleep_inhibitor = take_sleep_inhibitor();
+                        }
+                        for change in lowered {
+                            warn!("{change}");
+                        }
 
                         // A bus this reload switched on has no baseline yet and
                         // its checker short-circuits on None. Buses that already
                         // have one keep it: re-baselining an armed bus would
                         // accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
+                        warn_monitor_only(&cfg);
+                        check_swap_tools(&cfg);
                         let mut bl = baselines.write().unwrap();
-                        capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
+                        let failed = capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
+                        baseline_failures.report(&failed, now);
                     }
                     Err(e) => {
                         error!("config reload failed: {e}");
@@ -789,24 +853,36 @@ fn main() {
 
         // The checkers hold read locks internally; the violation is processed
         // below with none of them held.
+        let going_to_sleep = wake.take_going_to_sleep();
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
-                thread::sleep(sleep_duration);
+                ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
+                signals.unblocked(|| wake.wait(sleep_duration));
                 continue;
             }
             PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
             PollAction::Check => (
                 detect_violations(&config_arc, &baselines, &daemon_state, now)
                     .or_else(|| {
-                        check_power_violation(&config_arc, &baselines, &daemon_state)
-                            .map(|d| Violation::event("power", d))
+                        check_power_violation(
+                            &config_arc,
+                            &baselines,
+                            &daemon_state,
+                            going_to_sleep,
+                        )
+                        .map(|d| Violation::event("power", d))
                     })
                     .or_else(|| {
-                        check_network_violation(&config_arc, &baselines, &daemon_state)
-                            .map(|d| Violation::event("network", d))
+                        check_network_violation(
+                            &config_arc,
+                            &baselines,
+                            &daemon_state,
+                            going_to_sleep,
+                        )
+                        .map(|d| Violation::event("network", d))
                     })
                     .or_else(|| {
-                        check_lid_violation(&config_arc, &baselines, &daemon_state)
+                        check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
                             .map(|d| Violation::event("lid", d))
                     })
                     .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
@@ -824,18 +900,29 @@ fn main() {
         // Process violation outside of read locks
         if let Some(violation) = violation {
             let description = violation.description.clone();
+            let bus = violation.bus;
             daemon_state.lock().unwrap().record_violation(violation);
-            if handle_violation(&daemon_state, &description, &config_arc.read().unwrap()) {
-                if let Err(e) = kill::execute_kill_sequence(
+            if handle_violation(
+                &daemon_state,
+                bus,
+                &description,
+                &config_arc.read().unwrap(),
+            ) {
+                // A real kill can run for minutes (shredding, swap wipe,
+                // commands with their own timeout) and pings nothing
+                // meanwhile. The watchdog must not abort it halfway.
+                if !config_arc.read().unwrap().general.dry_run
+                    && let Err(e) = sd_notify(notify_socket.as_deref(), WATCHDOG_HOLD_FOR_KILL)
+                {
+                    warn!("cannot extend the systemd watchdog for the kill: {e}");
+                }
+                kill::execute_kill_sequence(
                     &config_arc.read().unwrap(),
                     &cli.config,
                     &description,
-                ) {
-                    error!("kill sequence error: {e}");
-                    if !config_arc.read().unwrap().general.dry_run {
-                        std::process::exit(1);
-                    }
-                }
+                    &kill::SystemPowerOff,
+                    &block_sleep_for_kill,
+                );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");
                 }
@@ -852,11 +939,88 @@ fn main() {
         }
 
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
-        thread::sleep(sleep_duration);
+        ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
+        signals.unblocked(|| wake.wait(sleep_duration));
     }
 
-    info!("received exit signal, shutting down gracefully");
-    socket::cleanup_socket(&cli.socket);
+    // A second SIGINT or SIGTERM during the shutdown takes the default action.
+    drop(signals);
+    stop_patrol(&cli.socket, &daemon_state);
+}
+
+/// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
+/// the patrol loop; a second takes the default action, for a shutdown that
+/// hangs.
+fn register_stop_signals() -> std::io::Result<Arc<AtomicBool>> {
+    let stopping = Arc::new(AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        // Registered before the flag, so the first signal finds it unset.
+        signal_hook::flag::register_conditional_default(sig, Arc::clone(&stopping))?;
+        signal_hook::flag::register(sig, Arc::clone(&stopping))?;
+    }
+    Ok(stopping)
+}
+
+/// What the daemon does once the patrol loop has ended on a signal.
+fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
+    if state.lock().unwrap().armed {
+        warn!(
+            "received exit signal, stopping while armed: nothing is monitored until plugkill runs again"
+        );
+    } else {
+        info!("received exit signal, shutting down gracefully");
+    }
+    socket::cleanup_socket(socket_path);
+}
+
+/// Moves the watchdog deadline a day out, long enough for any kill sequence.
+const WATCHDOG_HOLD_FOR_KILL: &[u8] = b"WATCHDOG_USEC=86400000000";
+
+/// A core dump would put the config (shred list, kill commands) and device
+/// lists on disk where melt_self does not reach. The unit sets `LimitCORE=0`;
+/// this also covers FreeBSD and unit files written before that line.
+fn disable_core_dumps() -> std::io::Result<()> {
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit only reads the struct, which outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Tell the systemd watchdog a poll completed. Only the first failure is
+/// logged: one that persists ends in a watchdog restart, which logs itself.
+fn ping_watchdog(socket: Option<&OsStr>, warned: &mut bool) {
+    if let Err(e) = sd_notify(socket, b"WATCHDOG=1")
+        && !*warned
+    {
+        *warned = true;
+        warn!("cannot ping the systemd watchdog: {e}");
+    }
+}
+
+/// Send one sd_notify(3) message to `socket`, the service's `NOTIFY_SOCKET`.
+/// Without one, not run by systemd or not asked to notify, this does nothing.
+fn sd_notify(socket: Option<&OsStr>, message: &[u8]) -> std::io::Result<()> {
+    let Some(path) = socket.filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let sock = UnixDatagram::unbound()?;
+    match path.as_bytes().strip_prefix(b"@") {
+        #[cfg(target_os = "linux")]
+        Some(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+            sock.send_to_addr(message, &addr)?;
+        }
+        _ => {
+            sock.send_to(message, path)?;
+        }
+    }
+    Ok(())
 }
 
 /// How far ahead of an allowance expiry the daemon warns. Spec C2.
@@ -892,6 +1056,99 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
     }
 }
 
+/// How the suspend watch reaches the poll loop. A suspend or a resume cuts
+/// the loop's wait short. A suspend also makes the next check end every
+/// grace that is already counting down, and a lid grace that would start
+/// on that check, since no countdown can run while the machine sleeps.
+#[derive(Default)]
+struct PollWake {
+    state: std::sync::Mutex<WakeState>,
+    woken: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct WakeState {
+    woken: bool,
+    going_to_sleep: bool,
+    /// Lets a test send its event only once the waiter is parked.
+    #[cfg(test)]
+    waiting: bool,
+}
+
+impl PollWake {
+    /// A logind `PrepareForSleep`: `true` before sleep, `false` after resume.
+    /// A resume leaves the flag set when no check took it before the machine
+    /// slept, so the first check after the resume still sees the suspend.
+    fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        let mut st = self.lock();
+        st.woken = true;
+        st.going_to_sleep |= going_to_sleep;
+        self.woken.notify_all();
+    }
+
+    /// Wait until `timeout` has passed or an event has come since the last
+    /// wait, whichever is first.
+    fn wait(&self, timeout: Duration) {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut st = self.lock();
+        #[cfg(test)]
+        {
+            st.waiting = true;
+        }
+        let (mut st, _) = self
+            .woken
+            .wait_timeout_while(st, timeout, |st| !st.woken)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.woken = false;
+        #[cfg(test)]
+        {
+            st.waiting = false;
+        }
+    }
+
+    /// Whether the machine is about to sleep. True for one check per
+    /// suspend: a power or network grace that starts after it counts down
+    /// as usual.
+    fn take_going_to_sleep(&self) -> bool {
+        std::mem::take(&mut self.lock().going_to_sleep)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The kill sequence's request for a sleep block. FreeBSD has no logind, so
+/// there is nothing to ask for.
+fn block_sleep_for_kill() {
+    #[cfg(target_os = "linux")]
+    kill::block_sleep_in_background(lid::block_sleep);
+}
+
+/// The startup's sleep inhibitor, also taken when a reload switches lid
+/// watching on. Gives up after `LOGIND_TIMEOUT` and goes on without one.
+fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
+    match lid::acquire_sleep_inhibitor() {
+        Some(fd) => {
+            info!("acquired logind sleep inhibitor for lid monitoring");
+            Some(fd)
+        }
+        None => {
+            #[cfg(target_os = "linux")]
+            warn!(
+                "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
+            );
+            #[cfg(target_os = "freebsd")]
+            info!(
+                "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend"
+            );
+            None
+        }
+    }
+}
+
 /// Hand a violation to an open pairing window. Returns the violation unless
 /// the window admitted it, in which case it became an allowance and the daemon
 /// logs what it took in. Only an appearance with a device identity is
@@ -900,7 +1157,7 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
 fn admit_or_keep(
     state: &Arc<Mutex<DaemonState>>,
     violation: Violation,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     if !violation.appeared {
         return Some(violation);
@@ -908,15 +1165,18 @@ fn admit_or_keep(
     let id = violation.id.clone()?;
     let mut st = state.lock().unwrap();
     // admit_paired logs what it took in, so there is nothing to add here.
-    if st.admit_paired(
+    match st.admit_paired(
         id,
         violation.name.clone(),
         now,
         crate::socket::DISPLAY_IDENTITY,
     ) {
-        None
-    } else {
-        Some(violation)
+        Ok(true) => None,
+        Ok(false) => Some(violation),
+        Err(e) => {
+            error!("pairing window closed: {e}");
+            Some(violation)
+        }
     }
 }
 
@@ -927,7 +1187,7 @@ fn detect_violations(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     let bl = baselines.read().unwrap();
@@ -969,67 +1229,89 @@ fn detect_violations(
         }
     }
 
-    // Thunderbolt check
-    if cfg.general.watch_thunderbolt
-        && let Some(ref tb_base) = bl.thunderbolt
-    {
-        match thunderbolt::enumerate_thunderbolt_devices() {
-            Ok(current) => {
-                if let Some(change) =
-                    current.detect_changes(tb_base, &build_thunderbolt_whitelist(&cfg, &allowed))
-                {
-                    let appeared = matches!(change, ThunderboltChange::Added(_));
-                    let id = change.device_id().clone();
-                    let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
-                    return Some(Violation::device(
-                        format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
-                        DeviceRef::Thunderbolt(id),
-                        name,
-                        appeared,
-                    ));
-                }
-            }
-            Err(e) => {
-                return Some(Violation::event(
-                    "thunderbolt",
-                    format!("THUNDERBOLT VIOLATION: enumeration failure (possible tampering): {e}"),
-                ));
-            }
-        }
+    if let Some(violation) = check_thunderbolt_with(
+        thunderbolt::enumerate_thunderbolt_devices,
+        &cfg,
+        &bl,
+        &allowed,
+    ) {
+        return Some(violation);
     }
 
-    // SD card check
-    if cfg.general.watch_sdcard
-        && let Some(ref sd_base) = bl.sdcard
+    if let Some(violation) =
+        check_sdcard_with(sdcard::enumerate_sdcard_devices, &cfg, &bl, &allowed)
     {
-        match sdcard::enumerate_sdcard_devices() {
-            Ok(current) => {
-                if let Some(change) =
-                    current.detect_changes(sd_base, &build_sdcard_whitelist(&cfg, &allowed))
-                {
-                    let appeared = matches!(change, SdCardChange::Added(_));
-                    let id = change.device_id().clone();
-                    let name = bl.names.sdcard.get(&id.serial).cloned();
-                    return Some(Violation::device(
-                        format!("SD CARD VIOLATION: {change}{}", shown(&name)),
-                        DeviceRef::SdCard(id),
-                        name,
-                        appeared,
-                    ));
-                }
-            }
-            Err(e) => {
-                return Some(Violation::event(
-                    "sdcard",
-                    format!("SD CARD VIOLATION: enumeration failure (possible tampering): {e}"),
-                ));
-            }
-        }
+        return Some(violation);
     }
 
     // Power check is handled separately in check_power_violation() because
     // it needs mutable access to DaemonState for grace period tracking.
     None
+}
+
+/// The SD card part of `detect_violations`, with the enumeration passed in so
+/// a test can change what the bus holds.
+fn check_sdcard_with(
+    enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
+    cfg: &config::Config,
+    bl: &Baselines,
+    allowed: &HashSet<DeviceRef>,
+) -> Option<Violation> {
+    if !cfg.general.watch_sdcard {
+        return None;
+    }
+    let sd_base = bl.sdcard.as_ref()?;
+    match enumerate() {
+        Ok(current) => {
+            let change = current.detect_changes(sd_base, &build_sdcard_whitelist(cfg, allowed))?;
+            let appeared = matches!(change, SdCardChange::Added(_));
+            let id = change.device_id().clone();
+            let name = bl.names.sdcard.get(&id.serial).cloned();
+            Some(Violation::device(
+                format!("SD CARD VIOLATION: {change}{}", shown(&name)),
+                DeviceRef::SdCard(id),
+                name,
+                appeared,
+            ))
+        }
+        Err(e) => Some(Violation::event(
+            "sdcard",
+            format!("SD CARD VIOLATION: enumeration failure (possible tampering): {e}"),
+        )),
+    }
+}
+
+/// The Thunderbolt part of `detect_violations`, with the enumeration passed
+/// in so a test can point it at a fake sysfs root.
+fn check_thunderbolt_with(
+    enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
+    cfg: &config::Config,
+    bl: &Baselines,
+    allowed: &HashSet<DeviceRef>,
+) -> Option<Violation> {
+    if !cfg.general.watch_thunderbolt {
+        return None;
+    }
+    let tb_base = bl.thunderbolt.as_ref()?;
+    match enumerate() {
+        Ok(current) => {
+            let change =
+                current.detect_changes(tb_base, &build_thunderbolt_whitelist(cfg, allowed))?;
+            let appeared = matches!(change, ThunderboltChange::Added(_));
+            let id = change.device_id().clone();
+            let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
+            Some(Violation::device(
+                format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
+                DeviceRef::Thunderbolt(id),
+                name,
+                appeared,
+            ))
+        }
+        Err(e) => Some(Violation::event(
+            "thunderbolt",
+            format!("THUNDERBOLT VIOLATION: enumeration failure (possible tampering): {e}"),
+        )),
+    }
 }
 
 /// A friendly name as it appears in a violation line, or nothing.
@@ -1040,7 +1322,7 @@ fn shown(name: &Option<String>) -> String {
 /// The identities of every allowance that has not expired at `now`, lifted out
 /// of the state lock so the bus checkers can consult them without holding it.
 /// Expired entries are already invisible here, before any sweep runs.
-fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: Instant) -> HashSet<DeviceRef> {
+fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: BootInstant) -> HashSet<DeviceRef> {
     daemon_state
         .lock()
         .unwrap()
@@ -1098,16 +1380,19 @@ fn hide_allowed_displays(
 /// makes it read as newly appeared on the next poll. PCI is absent here
 /// because it is filtered at enumeration by `pci_ignore`. Spec C3, F3.
 ///
-/// `usb_captured` says whether this call re-enumerated the USB bus. USB is the
-/// one bus that counts instances, so a standing baseline taken before the
-/// allowance existed already accounts for the device: stripping it there as
-/// well would leave the live count one above what the baseline and the
-/// whitelist allow between them, which is a kill with no hardware change.
-fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: bool) {
+/// Only the buses in `captured` are stripped. A standing baseline taken
+/// before the allowance existed already accounts for the device: on USB,
+/// which counts instances, stripping it again would leave the live count one
+/// above what the baseline and the whitelist allow between them, a kill with
+/// no hardware change. On the other buses it would make the end of the
+/// allowance a kill for a device that was there when the bus was armed.
+fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, captured: Captured) {
     if allowed.is_empty() {
         return;
     }
-    if usb_captured && let Some(usb) = bl.usb.take() {
+    if captured.usb
+        && let Some(usb) = bl.usb.take()
+    {
         bl.usb = Some(DeviceSnapshot::from_map(
             usb.devices()
                 .iter()
@@ -1125,7 +1410,9 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(tb) = bl.thunderbolt.take() {
+    if captured.thunderbolt
+        && let Some(tb) = bl.thunderbolt.take()
+    {
         bl.thunderbolt = Some(ThunderboltSnapshot::from_set(
             tb.devices()
                 .iter()
@@ -1134,7 +1421,9 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(sd) = bl.sdcard.take() {
+    if captured.sdcard
+        && let Some(sd) = bl.sdcard.take()
+    {
         bl.sdcard = Some(SdCardSnapshot::from_set(
             sd.devices()
                 .iter()
@@ -1143,8 +1432,32 @@ fn skip_allowed(bl: &mut Baselines, allowed: &HashSet<DeviceRef>, usb_captured: 
                 .collect(),
         ));
     }
-    if let Some(dp) = bl.display.take() {
+    if captured.display
+        && let Some(dp) = bl.display.take()
+    {
         bl.display = Some(hide_allowed_displays(&dp, allowed));
+    }
+}
+
+/// The buses whose baseline one `capture_baselines` call re-enumerated, out
+/// of those `skip_allowed` strips.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Captured {
+    usb: bool,
+    thunderbolt: bool,
+    sdcard: bool,
+    display: bool,
+}
+
+/// Which of the buses `skip_allowed` strips one `capture_baselines` call
+/// captures. The capture and the strip both read this, so they cannot
+/// disagree about a bus.
+fn buses_to_capture(g: &config::GeneralConfig, bl: &Baselines, only_missing: bool) -> Captured {
+    Captured {
+        usb: g.watch_usb && !(only_missing && bl.usb.is_some()),
+        thunderbolt: g.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()),
+        sdcard: g.watch_sdcard && !(only_missing && bl.sdcard.is_some()),
+        display: g.watch_display && !(only_missing && bl.display.is_some()),
     }
 }
 
@@ -1157,7 +1470,7 @@ fn check_pci_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_pci {
@@ -1204,7 +1517,7 @@ fn check_display_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    now: Instant,
+    now: BootInstant,
 ) -> Option<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_display {
@@ -1262,6 +1575,7 @@ fn check_power_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
     check_power_violation_with(
         power::read_power_state,
@@ -1269,6 +1583,8 @@ fn check_power_violation(
         config_arc,
         baselines,
         daemon_state,
+        BootInstant::now,
+        going_to_sleep,
     )
 }
 
@@ -1281,6 +1597,8 @@ fn check_power_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_power {
@@ -1292,6 +1610,33 @@ fn check_power_violation_with(
     drop(bl);
 
     let current = read_power();
+
+    // Only a positive AC reading ends a countdown. A reading of Unknown while
+    // one runs counts as still on battery, or a failing read could hold off
+    // the kill for as long as it keeps failing.
+    let on_battery = |st: &DaemonState| {
+        current == PowerState::Battery
+            || (current == PowerState::Unknown && st.power_unplug_at.is_some())
+    };
+
+    // Read before the state lock is taken: logind can take up to its timeout
+    // to answer, and every socket command waits on that lock. Asked only on a
+    // poll that reaches the lock check below. Only this thread sets
+    // power_unplug_at and power_trigger_once_fired, so the short peek cannot
+    // miss a poll that reaches the check.
+    let lock_state = if cfg.power.require_locked
+        && cfg.power.policy != PowerPolicy::Monitor
+        && baseline_power != PowerState::Battery
+        && {
+            let st = daemon_state.lock().unwrap();
+            on_battery(&st)
+                && !(cfg.power.policy == PowerPolicy::TriggerOnce && st.power_trigger_once_fired)
+        } {
+        session_locked()
+    } else {
+        None
+    };
+
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.power.policy == PowerPolicy::Monitor {
@@ -1307,9 +1652,7 @@ fn check_power_violation_with(
         return None;
     }
 
-    let on_battery = current == PowerState::Battery;
-
-    if !on_battery {
+    if !on_battery(&st) {
         if st.power_unplug_at.is_some() {
             info!("AC power restored during grace period");
             st.power_unplug_at = None;
@@ -1329,14 +1672,14 @@ fn check_power_violation_with(
     }
 
     if cfg.power.require_locked {
-        match session_locked() {
+        match lock_state {
             Some(true) => {}
             Some(false) => {
                 // Someone is sitting at the machine, so a cable coming out is
                 // not a theft. The time is still recorded: if the session
                 // locks later, the countdown runs from when it came out.
                 if st.power_unplug_at.is_none() {
-                    st.power_unplug_at = Some(Instant::now());
+                    st.power_unplug_at = Some(clock());
                 }
                 // No countdown runs while the lock requirement is unmet.
                 st.power_grace = None;
@@ -1351,7 +1694,7 @@ fn check_power_violation_with(
     }
 
     if cfg.power.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.power.grace_secs);
         match st.power_unplug_at {
             None => {
@@ -1360,18 +1703,22 @@ fn check_power_violation_with(
                     cfg.power.grace_secs
                 );
                 st.power_unplug_at = Some(now);
-                st.power_grace = Some(Grace {
-                    until: now + grace,
-                    reason: "AC power removed".to_string(),
-                });
-                return None;
+                if let Some(until) = grace_until(now, grace, now) {
+                    st.power_grace = Some(Grace {
+                        until,
+                        reason: "AC power removed".to_string(),
+                    });
+                    return None;
+                }
             }
             Some(unplug_time) => {
-                if now.duration_since(unplug_time) < grace {
+                if !ends_for_sleep(going_to_sleep, &st.power_grace)
+                    && let Some(until) = grace_until(unplug_time, grace, now)
+                {
                     // Still within grace period. Set rather than keep: a
                     // session that just locked starts its countdown here.
                     st.power_grace = Some(Grace {
-                        until: unplug_time + grace,
+                        until,
                         reason: "AC power removed".to_string(),
                     });
                     return None;
@@ -1382,13 +1729,9 @@ fn check_power_violation_with(
         }
     } else if st.power_unplug_at.is_none() {
         // Nothing is waited out, so the time is only for the log.
-        st.power_unplug_at = Some(Instant::now());
+        st.power_unplug_at = Some(clock());
     }
     st.power_grace = None;
-
-    if cfg.power.policy == PowerPolicy::TriggerOnce {
-        st.power_trigger_once_fired = true;
-    }
 
     Some(format!(
         "POWER VIOLATION: AC power removed (policy: {})",
@@ -1402,12 +1745,15 @@ fn check_network_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
     check_network_violation_with(
         network::enumerate_interfaces,
         config_arc,
         baselines,
         daemon_state,
+        BootInstant::now,
+        going_to_sleep,
     )
 }
 
@@ -1419,18 +1765,35 @@ fn check_network_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_network {
         return None;
     }
 
-    let bl = baselines.read().unwrap();
-    let baseline_network = bl.network.as_ref()?;
+    baselines.read().unwrap().network.as_ref()?;
 
     let current = read_interfaces(&cfg.network.interfaces);
 
-    let change = match current.detect_link_down(baseline_network) {
+    let mut bl = baselines.write().unwrap();
+    let baseline_network = bl.network.as_mut()?;
+    for iface in baseline_network.adopt_links_up(&current) {
+        info!("network link up on {iface}, watching it from now on");
+    }
+
+    // A countdown ends only when every watched link reads up again. A link
+    // that cannot be read keeps it going. Only this thread sets
+    // network_link_down_at, so the peek cannot go stale.
+    let counting = daemon_state.lock().unwrap().network_link_down_at.is_some();
+    let change = current.detect_link_down(baseline_network).or_else(|| {
+        counting
+            .then(|| current.detect_link_unknown(baseline_network))
+            .flatten()
+    });
+
+    let change = match change {
         Some(c) => c,
         None => {
             let mut st = daemon_state.lock().unwrap();
@@ -1460,7 +1823,7 @@ fn check_network_violation_with(
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.network.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.network.grace_secs);
         let reason = format!("link down on {}", change.interface);
         match st.network_link_down_at {
@@ -1470,24 +1833,22 @@ fn check_network_violation_with(
                     change.interface, cfg.network.grace_secs
                 );
                 st.network_link_down_at = Some(now);
-                st.network_grace = Some(Grace {
-                    until: now + grace,
-                    reason,
-                });
-                return None;
+                if let Some(until) = grace_until(now, grace, now) {
+                    st.network_grace = Some(Grace { until, reason });
+                    return None;
+                }
             }
             Some(down_time) => {
-                if now.duration_since(down_time) < grace {
-                    st.network_grace = Some(Grace {
-                        until: down_time + grace,
-                        reason,
-                    });
+                if !ends_for_sleep(going_to_sleep, &st.network_grace)
+                    && let Some(until) = grace_until(down_time, grace, now)
+                {
+                    st.network_grace = Some(Grace { until, reason });
                     return None;
                 }
             }
         }
     } else if st.network_link_down_at.is_none() {
-        st.network_link_down_at = Some(Instant::now());
+        st.network_link_down_at = Some(clock());
     }
     st.network_grace = None;
 
@@ -1500,8 +1861,16 @@ fn check_lid_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    going_to_sleep: bool,
 ) -> Option<String> {
-    check_lid_violation_with(lid::read_lid_state, config_arc, baselines, daemon_state)
+    check_lid_violation_with(
+        lid::read_lid_state,
+        config_arc,
+        baselines,
+        daemon_state,
+        BootInstant::now,
+        going_to_sleep,
+    )
 }
 
 /// The decision behind `check_lid_violation`, with the logind read handed in
@@ -1512,6 +1881,8 @@ fn check_lid_violation_with(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
+    clock: impl Fn() -> BootInstant,
+    going_to_sleep: bool,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_lid {
@@ -1524,14 +1895,29 @@ fn check_lid_violation_with(
 
     let current = read_lid();
 
-    if current != LidState::Closed {
+    // Only the lid reading open ends a countdown. A reading of Unknown while
+    // one runs counts as still closed, or a stalling logind could hold off
+    // the kill for as long as the lid stays shut. Only this thread sets
+    // lid_close_at, so the peek cannot go stale.
+    let closed = match current {
+        LidState::Closed => true,
+        LidState::Open => false,
+        LidState::Unknown => daemon_state.lock().unwrap().lid_close_at.is_some(),
+    };
+
+    if !closed {
         let mut st = daemon_state.lock().unwrap();
-        if st.lid_close_at.is_some() {
+        // The machine slept before any check saw the suspend, so the grace
+        // could only run out during the sleep. A lid that reads open after
+        // the resume does not cancel it.
+        let fire =
+            cfg.lid.policy != LidPolicy::Monitor && ends_for_sleep(going_to_sleep, &st.lid_grace);
+        if st.lid_close_at.is_some() && !fire {
             info!("lid reopened during grace period");
-            st.lid_close_at = None;
         }
+        st.lid_close_at = None;
         st.lid_grace = None;
-        return None;
+        return fire.then(|| "LID VIOLATION: laptop lid closed".to_string());
     }
 
     // Already closed when the baseline was taken, so nothing closed.
@@ -1545,29 +1931,36 @@ fn check_lid_violation_with(
         st.lid_grace = None;
         drop(st);
         let mut bl = baselines.write().unwrap();
-        bl.lid = Some(current);
+        bl.lid = Some(LidState::Closed);
         return None;
     }
 
     let mut st = daemon_state.lock().unwrap();
 
     if cfg.lid.grace_secs > 0 {
-        let now = Instant::now();
+        let now = clock();
         let grace = Duration::from_secs(cfg.lid.grace_secs);
         match st.lid_close_at {
             None => {
-                info!("lid closed, grace period started ({}s)", cfg.lid.grace_secs);
                 st.lid_close_at = Some(now);
-                st.lid_grace = Some(Grace {
-                    until: now + grace,
-                    reason: "lid closed".to_string(),
-                });
-                return None;
+                // A lid first seen closed on the going-to-sleep check is the
+                // close that puts the machine to sleep. Its grace could only
+                // run out while the machine sleeps.
+                if !going_to_sleep && let Some(until) = grace_until(now, grace, now) {
+                    info!("lid closed, grace period started ({}s)", cfg.lid.grace_secs);
+                    st.lid_grace = Some(Grace {
+                        until,
+                        reason: "lid closed".to_string(),
+                    });
+                    return None;
+                }
             }
             Some(close_time) => {
-                if now.duration_since(close_time) < grace {
+                if !ends_for_sleep(going_to_sleep, &st.lid_grace)
+                    && let Some(until) = grace_until(close_time, grace, now)
+                {
                     st.lid_grace = Some(Grace {
-                        until: close_time + grace,
+                        until,
                         reason: "lid closed".to_string(),
                     });
                     return None;
@@ -1575,25 +1968,64 @@ fn check_lid_violation_with(
             }
         }
     } else if st.lid_close_at.is_none() {
-        st.lid_close_at = Some(Instant::now());
+        st.lid_close_at = Some(clock());
     }
     st.lid_grace = None;
 
     Some("LID VIOLATION: laptop lid closed".to_string())
 }
 
+/// Warn for every configured interface the network baseline does not show as
+/// up. Until it comes up, nothing on it is watched.
+fn warn_network_baseline(snapshot: &network::NetworkSnapshot, configured: &[String]) {
+    for (iface, state) in snapshot.configured_not_up(configured) {
+        match state {
+            Some(state) => {
+                warn!("network interface {iface} is {state} at baseline, watched once it comes up")
+            }
+            None => warn!(
+                "network interface {iface} not found or not a physical NIC, watched once it comes up"
+            ),
+        }
+    }
+}
+
+/// The deadline of a grace that started at `start`, while it still runs at
+/// `now`. None once it has run out, and also when the deadline does not fit
+/// on the clock, so the violation fires rather than wait forever.
+fn grace_until(start: BootInstant, grace: Duration, now: BootInstant) -> Option<BootInstant> {
+    start.checked_add(grace).filter(|&until| now < until)
+}
+
+/// Whether a grace that is counting down ends now, because the machine is
+/// about to sleep and nothing can check on it while it does.
+fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
+    going_to_sleep && grace.is_some()
+}
+
 /// Handle a violation according to the current daemon mode.
 /// Returns true if the kill sequence should proceed (enforce mode),
 /// false if the violation was only logged (learn mode).
+///
+/// A trigger-once power violation is spent here, under the same lock as the
+/// mode, and only when it leads to a real kill: an unplug that was only
+/// logged or simulated in dry run fires again after `enforce`.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
+    bus: &str,
     description: &str,
-    _config: &config::Config,
+    config: &config::Config,
 ) -> bool {
     let mut st = state.lock().unwrap();
     match st.mode {
         DaemonMode::Enforce => {
             error!("{description}");
+            if bus == "power"
+                && config.power.policy == PowerPolicy::TriggerOnce
+                && !config.general.dry_run
+            {
+                st.power_trigger_once_fired = true;
+            }
             true
         }
         DaemonMode::Learn => {
@@ -1608,7 +2040,7 @@ fn handle_violation(
 /// `DeviceNames::usb` holds.
 type UsbNames = HashMap<(String, String), String>;
 
-/// Capture USB baseline, returning None on enumeration failure.
+/// Capture USB baseline, failing on enumeration failure.
 /// Also returns a name lookup map from detailed enumeration.
 ///
 /// The caller decides what a failure means, because the two callers need
@@ -1617,15 +2049,9 @@ type UsbNames = HashMap<(String, String), String>;
 /// because a reload can newly enable USB (including re-enabling a bus whose
 /// baseline the clearing logic zeroed), and exiting there turns a transient
 /// enumeration failure into a restart loop under Restart=on-failure, with the
-/// config still asking for the bus.
-fn capture_usb_baseline() -> Option<(DeviceSnapshot, UsbNames)> {
-    let snapshot = match usb::enumerate_devices() {
-        Ok(s) => s,
-        Err(e) => {
-            error!("failed to enumerate USB devices: {e}");
-            return None;
-        }
-    };
+/// config still asking for the bus. There the bus is retried every poll.
+fn capture_usb_baseline() -> Result<(DeviceSnapshot, UsbNames), Error> {
+    let snapshot = usb::enumerate_devices()?;
 
     // Build name lookup from detailed enumeration (best-effort)
     let names = usb::enumerate_devices_detailed()
@@ -1651,23 +2077,15 @@ fn capture_usb_baseline() -> Option<(DeviceSnapshot, UsbNames)> {
         info!("  {id}{name} (count: {count})");
     }
 
-    Some((snapshot, names))
+    Ok((snapshot, names))
 }
 
-/// Whether the bus root directory exists, which is what separates absent
-/// hardware from a bus that is present but unreadable. The enumeration errors
-/// cannot answer this: `Error::Thunderbolt` and `Error::SdCard` format the
-/// `io::Error` into a string, so the `ErrorKind` is gone by the time a caller
-/// sees it.
-///
-/// Takes the bus directory rather than its `devices` child on purpose: a bus
-/// that exists with an unreadable `devices` child is present-but-unreadable,
-/// not absent.
+/// Whether the bus root directory exists, which is what separates a bus with
+/// no devices from no bus at all. The enumeration cannot answer this: it
+/// reports a missing directory as an empty snapshot.
 ///
 /// Linux only. FreeBSD enumerates through devinfo rather than a filesystem
-/// path, so there is nothing to stat, and non-Linux answers true. That routes
-/// every failure to the warn branch, which is the safe direction: it
-/// over-reports rather than hiding a bus that is present and unreadable.
+/// path, so there is nothing to stat, and non-Linux answers true.
 fn bus_root_exists(sysfs_bus_root: &str) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1680,96 +2098,112 @@ fn bus_root_exists(sysfs_bus_root: &str) -> bool {
     }
 }
 
-/// Capture Thunderbolt baseline, returning None if hardware not present.
-/// Also returns a name lookup map from detailed enumeration.
+/// Capture Thunderbolt baseline. A machine with no Thunderbolt bus yet gets an
+/// empty baseline, so a controller or device that turns up later is reported
+/// as added. Also returns a name lookup map from detailed enumeration.
 fn capture_thunderbolt_baseline(
     cfg: &config::Config,
-) -> (Option<ThunderboltSnapshot>, HashMap<String, String>) {
-    match thunderbolt::enumerate_thunderbolt_devices() {
-        Ok(snapshot) => {
-            let names = thunderbolt::enumerate_thunderbolt_devices_detailed()
-                .map(|devices| {
-                    devices
-                        .into_iter()
-                        .filter_map(|d| d.device_name.map(|name| (d.unique_id, name)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
-
-            info!("Thunderbolt baseline: {} device(s)", snapshot.len());
-            let mut ids: Vec<_> = snapshot.devices().iter().collect();
-            ids.sort_by_key(|id| id.unique_id.clone());
-            for id in ids {
-                let name = names
-                    .get(&id.unique_id)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                info!("  {id}{name}");
-            }
-            (Some(snapshot), names)
-        }
-        Err(e) => {
-            // A present bus that will not enumerate is never silent: the
-            // baseline stays None, the checker short-circuits on None forever,
-            // and --status still reports thunderbolt_watching from the config
-            // flag, so without this line the bus is unmonitored behind a
-            // positive watching indicator. Absent hardware is not that case
-            // and does not get a warning, or the line that matters drowns in
-            // one printed on every machine without a controller.
-            if bus_root_exists("/sys/bus/thunderbolt") {
-                warn!("Thunderbolt baseline failed, monitoring disabled: {e}");
-            } else {
-                info!("no Thunderbolt hardware found, Thunderbolt monitoring inactive");
-            }
-            if !cfg.thunderbolt_whitelist.devices.is_empty() {
-                warn!("thunderbolt_whitelist configured but no thunderbolt hardware found");
-            }
-            (None, HashMap::new())
-        }
-    }
+) -> Result<(ThunderboltSnapshot, HashMap<String, String>), Error> {
+    capture_thunderbolt_baseline_with(
+        thunderbolt::enumerate_thunderbolt_devices,
+        thunderbolt::enumerate_thunderbolt_devices_detailed,
+        "/sys/bus/thunderbolt",
+        cfg,
+    )
 }
 
-/// Capture SD card baseline, returning None if MMC bus not present.
-/// Also returns a name lookup map from detailed enumeration.
-fn capture_sdcard_baseline(
+/// `capture_thunderbolt_baseline` with the enumeration and the bus root
+/// passed in, so a test can point it at a fake sysfs root.
+fn capture_thunderbolt_baseline_with(
+    enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
+    enumerate_detailed: impl FnOnce() -> Result<Vec<thunderbolt::ThunderboltDeviceInfo>, Error>,
+    bus_root: &str,
     cfg: &config::Config,
-) -> (Option<SdCardSnapshot>, HashMap<String, String>) {
-    match sdcard::enumerate_sdcard_devices() {
-        Ok(snapshot) => {
-            let names = sdcard::enumerate_sdcard_devices_detailed()
-                .map(|devices| {
-                    devices
-                        .into_iter()
-                        .filter_map(|d| d.name.map(|name| (d.serial, name)))
-                        .collect::<HashMap<_, _>>()
-                })
-                .unwrap_or_default();
+) -> Result<(ThunderboltSnapshot, HashMap<String, String>), Error> {
+    let snapshot = enumerate()?;
+    let names = enumerate_detailed()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter_map(|d| d.device_name.map(|name| (d.unique_id, name)))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
 
-            info!("SD card baseline: {} device(s)", snapshot.len());
-            let mut ids: Vec<_> = snapshot.devices().iter().collect();
-            ids.sort_by_key(|id| id.serial.clone());
-            for id in ids {
-                let name = names
-                    .get(&id.serial)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                info!("  {id}{name}");
-            }
-            (Some(snapshot), names)
-        }
-        Err(e) => {
-            // Same reasoning as the Thunderbolt arm above.
-            if bus_root_exists("/sys/bus/mmc") {
-                warn!("SD card baseline failed, monitoring disabled: {e}");
-            } else {
-                info!("no MMC bus found, SD card monitoring inactive");
-            }
-            if !cfg.sdcard_whitelist.devices.is_empty() {
-                warn!("sdcard_whitelist configured but no MMC bus found");
-            }
-            (None, HashMap::new())
+    if snapshot.is_empty() && !bus_root_exists(bus_root) {
+        warn!(
+            "no Thunderbolt bus at {bus_root}, the baseline is empty: \
+             a Thunderbolt controller or device that appears later is a violation"
+        );
+        if !cfg.thunderbolt_whitelist.devices.is_empty() {
+            warn!("thunderbolt_whitelist configured but no thunderbolt hardware found");
         }
     }
+    info!("Thunderbolt baseline: {} device(s)", snapshot.len());
+    let mut ids: Vec<_> = snapshot.devices().iter().collect();
+    ids.sort_by_key(|id| id.unique_id.clone());
+    for id in ids {
+        let name = names
+            .get(&id.unique_id)
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        info!("  {id}{name}");
+    }
+    Ok((snapshot, names))
+}
+
+/// Capture SD card baseline. A machine with no MMC bus yet gets an empty
+/// baseline, so a card that turns up later is reported as added. Also returns
+/// a name lookup map from detailed enumeration.
+fn capture_sdcard_baseline(
+    cfg: &config::Config,
+) -> Result<(SdCardSnapshot, HashMap<String, String>), Error> {
+    capture_sdcard_baseline_with(
+        sdcard::enumerate_sdcard_devices,
+        sdcard::enumerate_sdcard_devices_detailed,
+        "/sys/bus/mmc",
+        cfg,
+    )
+}
+
+/// `capture_sdcard_baseline` with the enumeration and the bus root passed in,
+/// so a test can point it at a fake bus.
+fn capture_sdcard_baseline_with(
+    enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
+    enumerate_detailed: impl FnOnce() -> Result<Vec<sdcard::SdCardDeviceInfo>, Error>,
+    bus_root: &str,
+    cfg: &config::Config,
+) -> Result<(SdCardSnapshot, HashMap<String, String>), Error> {
+    let snapshot = enumerate()?;
+    let names = enumerate_detailed()
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter_map(|d| d.name.map(|name| (d.serial, name)))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+
+    if snapshot.is_empty() && !bus_root_exists(bus_root) {
+        warn!(
+            "no MMC bus at {bus_root}, the SD card baseline is empty: \
+             a card that appears later is a violation"
+        );
+        if !cfg.sdcard_whitelist.devices.is_empty() {
+            warn!("sdcard_whitelist configured but no MMC bus found");
+        }
+    }
+    info!("SD card baseline: {} device(s)", snapshot.len());
+    let mut ids: Vec<_> = snapshot.devices().iter().collect();
+    ids.sort_by_key(|id| id.serial.clone());
+    for id in ids {
+        let name = names
+            .get(&id.serial)
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default();
+        info!("  {id}{name}");
+    }
+    Ok((snapshot, names))
 }
 
 /// Capture baselines for the enabled buses, replacing whatever is there.
@@ -1779,13 +2213,37 @@ fn capture_sdcard_baseline(
 /// per-bus checkers short-circuit on `None`, while a bus that was already
 /// armed must keep the baseline it was armed against. With `only_missing`
 /// false every enabled bus is re-captured, which is what a re-arm needs.
+///
+/// A bus that fails to capture is left with no baseline and returned with the
+/// error, for the caller to log through `BaselineFailures`.
 fn capture_baselines(
     cfg: &config::Config,
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
     only_missing: bool,
-    now: Instant,
-) {
+    now: BootInstant,
+) -> Vec<BaselineFailure> {
+    capture_baselines_with(
+        capture_usb_baseline,
+        cfg,
+        bl,
+        daemon_state,
+        only_missing,
+        now,
+    )
+}
+
+/// `capture_baselines` with the USB capture passed in, so a test can make it
+/// fail.
+fn capture_baselines_with(
+    capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    cfg: &config::Config,
+    bl: &mut Baselines,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    only_missing: bool,
+    now: BootInstant,
+) -> Vec<BaselineFailure> {
+    let mut failed = Vec::new();
     // The poll's own clock reading, so the sweep, this capture and the
     // detection that follows all agree on which allowances are still active.
     let allowed = allowed_ids(daemon_state, now);
@@ -1820,30 +2278,44 @@ fn capture_baselines(
         bl.display = None;
     }
 
-    let usb_captured = cfg.general.watch_usb && !(only_missing && bl.usb.is_some());
-    if usb_captured {
-        match capture_usb_baseline() {
-            Some((snapshot, names)) => {
+    let captured = buses_to_capture(g, bl, only_missing);
+    if captured.usb {
+        match capture_usb() {
+            Ok((snapshot, names)) => {
                 bl.usb = Some(snapshot);
                 bl.names.usb = names;
             }
             // Not an exit: this runs on reload and re-arm, where exiting would
             // restart-loop against a config that still asks for the bus.
-            None => {
-                warn!("USB baseline failed, monitoring disabled until the next re-baseline");
+            Err(e) => {
+                failed.push(("USB", e.to_string()));
                 bl.usb = None;
             }
         }
     }
-    if cfg.general.watch_thunderbolt && !(only_missing && bl.thunderbolt.is_some()) {
-        let (snapshot, names) = capture_thunderbolt_baseline(cfg);
-        bl.thunderbolt = snapshot;
-        bl.names.thunderbolt = names;
+    if captured.thunderbolt {
+        match capture_thunderbolt_baseline(cfg) {
+            Ok((snapshot, names)) => {
+                bl.thunderbolt = Some(snapshot);
+                bl.names.thunderbolt = names;
+            }
+            Err(e) => {
+                failed.push(("Thunderbolt", e.to_string()));
+                bl.thunderbolt = None;
+            }
+        }
     }
-    if cfg.general.watch_sdcard && !(only_missing && bl.sdcard.is_some()) {
-        let (snapshot, names) = capture_sdcard_baseline(cfg);
-        bl.sdcard = snapshot;
-        bl.names.sdcard = names;
+    if captured.sdcard {
+        match capture_sdcard_baseline(cfg) {
+            Ok((snapshot, names)) => {
+                bl.sdcard = Some(snapshot);
+                bl.names.sdcard = names;
+            }
+            Err(e) => {
+                failed.push(("SD card", e.to_string()));
+                bl.sdcard = None;
+            }
+        }
     }
     if cfg.general.watch_power && !(only_missing && bl.power.is_some()) {
         let state = power::read_power_state();
@@ -1861,6 +2333,7 @@ fn capture_baselines(
             "network baseline: {} interface(s)",
             snapshot.interfaces().len()
         );
+        warn_network_baseline(&snapshot, &cfg.network.interfaces);
         bl.network = Some(snapshot);
         let mut st = daemon_state.lock().unwrap();
         st.network_link_down_at = None;
@@ -1880,10 +2353,13 @@ fn capture_baselines(
                 info!("PCI baseline: {} device(s)", snapshot.len());
                 bl.pci = Some(snapshot);
             }
-            Err(e) => warn!("PCI baseline failed: {e}"),
+            Err(e) => {
+                failed.push(("PCI", e.to_string()));
+                bl.pci = None;
+            }
         }
     }
-    if cfg.general.watch_display && !(only_missing && bl.display.is_some()) {
+    if captured.display {
         let snapshot = display::display_snapshot(&cfg.display.ignore);
         info!(
             "display baseline captured: {} connector(s)",
@@ -1892,7 +2368,123 @@ fn capture_baselines(
         bl.display = Some(snapshot);
     }
 
-    skip_allowed(bl, &allowed, usb_captured);
+    skip_allowed(bl, &allowed, captured);
+    failed
+}
+
+/// A bus whose baseline did not capture, by label, with the error.
+type BaselineFailure = (&'static str, String);
+
+/// How often a bus whose baseline keeps failing is logged while it is retried.
+const BASELINE_RETRY_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// When each bus whose baseline keeps failing was last logged, so a retry on
+/// every poll logs once a minute and not on every poll.
+#[derive(Default)]
+struct BaselineFailures {
+    warned_at: HashMap<&'static str, BootInstant>,
+}
+
+impl BaselineFailures {
+    /// Log the buses in `failed` that are due, and forget every bus not in
+    /// it: that one captured, or was not attempted because it has a baseline
+    /// or is switched off. Returns the buses it logged.
+    fn report(&mut self, failed: &[BaselineFailure], now: BootInstant) -> Vec<&'static str> {
+        self.warned_at
+            .retain(|bus, _| failed.iter().any(|(f, _)| f == bus));
+        let mut logged = Vec::new();
+        for (bus, error) in failed {
+            let due = self
+                .warned_at
+                .get(bus)
+                .is_none_or(|&at| now.saturating_duration_since(at) >= BASELINE_RETRY_WARN_EVERY);
+            if due {
+                warn!(
+                    "{bus} baseline failed, the bus is not monitored and is retried every poll: {error}"
+                );
+                self.warned_at.insert(bus, now);
+                logged.push(*bus);
+            }
+        }
+        logged
+    }
+}
+
+/// The baseline step of a poll. A re-arm re-captures every watched bus; any
+/// other poll retries the watched buses that have no baseline, so a capture
+/// that failed on startup, re-arm or reload does not leave its bus unwatched
+/// until the next re-arm. Failures go through `failures`.
+fn poll_baselines(
+    capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    config_arc: &Arc<RwLock<config::Config>>,
+    baselines: &Arc<RwLock<Baselines>>,
+    daemon_state: &Arc<Mutex<DaemonState>>,
+    rearm: bool,
+    failures: &mut BaselineFailures,
+    now: BootInstant,
+) {
+    let cfg = config_arc.read().unwrap();
+    if rearm {
+        info!("re-capturing baselines after re-arm");
+    } else if !socket::bus_states(&cfg, &baselines.read().unwrap()).contains(&BusState::NoBaseline)
+    {
+        return;
+    }
+    let mut bl = baselines.write().unwrap();
+    let failed = capture_baselines_with(capture_usb, &cfg, &mut bl, daemon_state, !rearm, now);
+    failures.report(&failed, now);
+}
+
+/// Warn for each bus that is switched on with policy `monitor`: it logs a
+/// change and never kills for it, which a `watch_*` flag alone does not say.
+fn warn_monitor_only(cfg: &config::Config) {
+    for bus in socket::monitor_only_buses(cfg) {
+        warn!("{bus} is watched with policy monitor: a change is logged, never killed for");
+    }
+}
+
+/// One line for each change from `old` to `new` that lowers protection, for
+/// the reload to log at warn.
+fn protection_lowered(old: &config::Config, new: &config::Config) -> Vec<String> {
+    let mut lowered = Vec::new();
+    if !old.general.dry_run && new.general.dry_run {
+        lowered.push("reload switched dry_run on".to_string());
+    }
+    let flags = socket::bus_flags(old)
+        .into_iter()
+        .zip(socket::bus_flags(new));
+    for ((_, bus), ((was_on, was_monitor), (on, monitor))) in ipc::BUSES.iter().zip(flags) {
+        if was_on && !on {
+            lowered.push(format!("reload stopped watching {bus}"));
+        }
+        if !was_monitor && monitor {
+            lowered.push(format!("reload changed the {bus} policy to monitor"));
+        }
+    }
+    let (was, now) = (&old.destruction, &new.destruction);
+    for (list, before, after) in [
+        (
+            "files_to_remove",
+            &was.files_to_remove,
+            &now.files_to_remove,
+        ),
+        (
+            "folders_to_remove",
+            &was.folders_to_remove,
+            &now.folders_to_remove,
+        ),
+    ] {
+        for path in before.iter().filter(|p| !after.contains(p)) {
+            lowered.push(format!(
+                "reload removed {} from destruction.{list}",
+                path.display()
+            ));
+        }
+    }
+    if old.general.require_auth && !new.general.require_auth {
+        lowered.push("reload switched require_auth off".to_string());
+    }
+    lowered
 }
 
 /// Build a DeviceSnapshot from the USB whitelist config entries plus any
@@ -1955,10 +2547,90 @@ fn build_sdcard_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) ->
     )
 }
 
+/// Keep every page of the daemon in RAM, so the kill path still runs when the
+/// device being pulled is the one the system pages from.
+fn lock_memory() {
+    lock_memory_with(memlock_unlimited(), || {
+        // SAFETY: mlockall takes only flags and touches no Rust-visible memory.
+        if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    });
+}
+
+/// MCL_FUTURE under a finite RLIMIT_MEMLOCK makes every later allocation past
+/// the limit fail, which aborts the daemon, possibly in the middle of a kill.
+/// So the lock is only taken when the limit is unlimited. Returns whether the
+/// memory is locked; a refusal never stops the daemon.
+fn lock_memory_with(limit_unlimited: bool, mlockall: impl FnOnce() -> std::io::Result<()>) -> bool {
+    if !limit_unlimited {
+        warn!(
+            "memory not locked: RLIMIT_MEMLOCK is finite (set LimitMEMLOCK=infinity); the kill path may be paged out"
+        );
+        return false;
+    }
+    match mlockall() {
+        Ok(()) => {
+            info!("memory locked (mlockall)");
+            true
+        }
+        Err(e) => {
+            warn!("mlockall failed, the kill path may be paged out: {e}");
+            false
+        }
+    }
+}
+
+fn memlock_unlimited() -> bool {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes only into the rlimit passed to it.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) };
+    rc == 0 && lim.rlim_cur == libc::RLIM_INFINITY
+}
+
+/// The programs `wipe_swap` runs by bare name.
+const SWAP_TOOLS: [&str; 3] = ["swapoff", "swapon", "dd"];
+
+/// Log at error each swap tool the kill sequence would fail to find, so a
+/// unit without them on its PATH says so at start and reload rather than at
+/// the kill.
+fn check_swap_tools(cfg: &config::Config) {
+    if !cfg.destruction.do_wipe_swap {
+        return;
+    }
+    for tool in missing_swap_tools(std::env::var_os("PATH").as_deref()) {
+        error!("do_wipe_swap is on but {tool} is not in PATH; the swap wipe will not run");
+    }
+}
+
+fn missing_swap_tools(path: Option<&std::ffi::OsStr>) -> Vec<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
+    // execvp's search list when PATH is unset.
+    let path = path.unwrap_or_else(|| std::ffi::OsStr::new("/bin:/usr/bin"));
+    SWAP_TOOLS
+        .into_iter()
+        .filter(|tool| {
+            !std::env::split_paths(path)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .any(|dir| {
+                    std::fs::metadata(dir.join(tool))
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use plugkill_core::allowances::{Allowance, Grant};
+    use std::thread;
+    use std::time::Instant;
 
     /// Only the display bus is on. Display is the one bus a unit test can
     /// drive: `display_snapshot` reports whatever sysfs offers and cannot
@@ -2024,21 +2696,28 @@ mod tests {
         }
     }
 
+    const ALL_CAPTURED: Captured = Captured {
+        usb: true,
+        thunderbolt: true,
+        sdcard: true,
+        display: true,
+    };
+
     fn granted(state: &Arc<Mutex<DaemonState>>, id: DeviceRef) {
-        state.lock().unwrap().allowances.add(Allowance::new(
-            id,
-            Grant::Promoted,
-            Instant::now(),
-            None,
-        ));
+        let allowance = Allowance::new(id, Grant::Promoted, BootInstant::now(), None).unwrap();
+        state.lock().unwrap().allowances.add(allowance);
+    }
+
+    fn after(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
     }
 
     /// A state with an open pairing window, which is what `admit_or_keep` is
     /// deciding against.
-    fn window_state(now: Instant, left: Duration) -> Arc<Mutex<DaemonState>> {
+    fn window_state(now: BootInstant, left: Duration) -> Arc<Mutex<DaemonState>> {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.pairing = Some(daemon_state::PairingWindow {
-            until: now + left,
+            until: now.checked_add(left).unwrap(),
             ttl: None,
         });
         Arc::new(Mutex::new(st))
@@ -2054,6 +2733,7 @@ mod tests {
     }
 
     /// The same, for the Thunderbolt bus.
+    #[cfg(target_os = "linux")]
     fn thunderbolt_only_config() -> config::Config {
         let mut cfg = config::Config::default();
         cfg.general.watch_usb = false;
@@ -2072,7 +2752,11 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&hub, 1), (&stick, 1)]));
 
-        skip_allowed(&mut bl, &allowed([DeviceRef::Usb(stick.clone())]), true);
+        skip_allowed(
+            &mut bl,
+            &allowed([DeviceRef::Usb(stick.clone())]),
+            ALL_CAPTURED,
+        );
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2096,7 +2780,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&hub, 2)]));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2132,7 +2816,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&dongle, 1)]));
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         let captured = bl.usb.expect("the usb baseline is still there");
         assert_eq!(
@@ -2154,24 +2838,29 @@ mod tests {
     /// permanent baseline promotion.
     #[test]
     fn test_capture_baselines_strips_allowed_devices_and_keeps_the_table() {
-        let dock = tb_id("dock-0001");
-        let cable = tb_id("cable-0002");
-        let cfg = thunderbolt_only_config();
+        let stick = usb_id("0781", "5583");
+        let hub = usb_id("1d6b", "0002");
+        let cfg = usb_only_config();
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        granted(&state, DeviceRef::Thunderbolt(dock.clone()));
+        granted(&state, DeviceRef::Usb(stick.clone()));
         let mut bl = empty_baselines();
-        bl.thunderbolt = Some(ThunderboltSnapshot::from_set(
-            [dock.clone(), cable.clone()].into_iter().collect(),
-        ));
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines_with(
+            || Ok((snapshot_of(&[(&stick, 1), (&hub, 1)]), UsbNames::new())),
+            &cfg,
+            &mut bl,
+            &state,
+            false,
+            BootInstant::now(),
+        );
 
-        let captured = bl.thunderbolt.expect("the baseline is still there");
-        assert!(
-            !captured.devices().contains(&dock),
+        let captured = bl.usb.expect("the baseline is there");
+        assert_eq!(
+            captured.count_of(&stick),
+            0,
             "an allowed device in the baseline makes revoking a no-op"
         );
-        assert!(captured.devices().contains(&cable), "the rest is untouched");
+        assert_eq!(captured.count_of(&hub), 1, "the rest is untouched");
         assert_eq!(
             state.lock().unwrap().allowances.len(),
             1,
@@ -2189,7 +2878,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.thunderbolt = Some(ThunderboltSnapshot::from_set([dock.clone()].into()));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.thunderbolt.expect("the baseline is still there");
         let current = ThunderboltSnapshot::from_set([dock.clone()].into());
 
@@ -2219,7 +2908,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.sdcard = Some(SdCardSnapshot::from_set([card.clone()].into()));
 
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.sdcard.expect("the baseline is still there");
         let current = SdCardSnapshot::from_set([card.clone()].into());
 
@@ -2242,7 +2931,7 @@ mod tests {
     /// not fire on the yank.
     #[test]
     fn test_a_window_admits_only_an_identified_appearance() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let stick = DeviceRef::Usb(usb_id("0781", "5583"));
         let seen = |appeared| {
             Violation::device("USB VIOLATION".to_string(), stick.clone(), None, appeared)
@@ -2274,6 +2963,73 @@ mod tests {
         assert!(
             admit_or_keep(&st, seen(true), now).is_some(),
             "a window that has run out admits nothing"
+        );
+    }
+
+    /// W9: a window whose expiry the clock cannot hold panicked the poll
+    /// thread when the next device appeared. The device stays a violation.
+    #[test]
+    fn test_a_window_that_cannot_build_its_expiry_keeps_the_violation() {
+        let now = BootInstant::now();
+        let stick = DeviceRef::Usb(usb_id("0781", "5583"));
+        let st = window_state(now, Duration::from_secs(60));
+        st.lock().unwrap().pairing.as_mut().unwrap().ttl = Some(Duration::from_secs(u64::MAX));
+
+        let appeared = Violation::device("USB VIOLATION".to_string(), stick, None, true);
+        assert!(
+            admit_or_keep(&st, appeared, now).is_some(),
+            "nothing was admitted, so the kill goes ahead"
+        );
+        let st = st.lock().unwrap();
+        assert!(st.allowances.is_empty());
+        assert!(st.pairing.is_none(), "the window is closed");
+    }
+
+    /// The maximum `--help` gives for `--for` is the one the CLI enforces,
+    /// written in a unit `--for` takes.
+    #[test]
+    fn test_the_for_help_names_the_cap_the_cli_enforces() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let help = cmd
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("for"))
+            .and_then(|arg| arg.get_help())
+            .expect("--for has help text")
+            .to_string();
+        assert!(help.contains("max 720h"), "{help}");
+
+        let check = |s| ipc::parse_duration_secs(s).and_then(socket::check_for_secs);
+        assert_eq!(check("720h"), Ok(30 * 24 * 3600));
+        let refusal = check("721h").unwrap_err();
+        assert!(refusal.contains("30 days"), "{refusal}");
+    }
+
+    /// W9: a socket handler that panicked with the state lock held poisoned
+    /// it, and the poll loop died on its next lock. The calls the poll loop
+    /// makes still get the state.
+    #[test]
+    fn test_the_poll_loop_gets_the_state_from_a_poisoned_lock() {
+        let now = BootInstant::now();
+        let st = window_state(now, Duration::from_secs(60));
+        let handler = Arc::clone(&st);
+        let died = thread::spawn(move || {
+            let _held = handler.lock().unwrap();
+            panic!("a socket handler panicking with the state lock held");
+        })
+        .join();
+        assert!(died.is_err());
+        assert!(st.is_poisoned(), "the lock under test is poisoned");
+
+        let stick = DeviceRef::Usb(usb_id("0781", "5583"));
+        let appeared = Violation::device("USB VIOLATION".to_string(), stick.clone(), None, true);
+        assert!(
+            admit_or_keep(&st, appeared, now).is_none(),
+            "the window still admits"
+        );
+        assert!(
+            allowed_ids(&st, now).contains(&stick),
+            "and the bus checkers see the allowance"
         );
     }
 
@@ -2315,7 +3071,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_a_pairing_window_allows_the_monitor_a_swap_brought_in() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mine = monitor("SAM", 0x772d, 811_021_873);
         let current =
             display::DisplaySnapshot::from_connectors(vec![attached("DP-1", Some(mine.clone()))]);
@@ -2357,7 +3113,7 @@ mod tests {
 
         let mut bl = empty_baselines();
         bl.usb = Some(snapshot_of(&[(&stick, 1)]));
-        skip_allowed(&mut bl, &grant, true);
+        skip_allowed(&mut bl, &grant, ALL_CAPTURED);
         let baseline = bl.usb.expect("the usb baseline is still there");
         let current = snapshot_of(&[(&stick, 1)]);
 
@@ -2378,13 +3134,16 @@ mod tests {
     fn test_an_expired_allowance_is_dropped_and_the_device_becomes_a_violation() {
         let cfg = config::Config::default();
         let stick = usb_id("0781", "5583");
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.pairing = Some(daemon_state::PairingWindow {
-            until: now + Duration::from_secs(60),
+            until: after(now, 60),
             ttl: Some(Duration::from_secs(30)),
         });
-        assert!(st.admit_paired(DeviceRef::Usb(stick.clone()), None, now, true));
+        assert_eq!(
+            st.admit_paired(DeviceRef::Usb(stick.clone()), None, now, true),
+            Ok(true)
+        );
 
         let live: HashSet<_> = st.allowances.active(now).map(|a| a.id.clone()).collect();
         let current = snapshot_of(&[(&stick, 1)]);
@@ -2394,7 +3153,7 @@ mod tests {
             None
         );
 
-        let later = now + Duration::from_secs(31);
+        let later = after(now, 31);
         assert_eq!(st.allowances.sweep(later).len(), 1, "the expiry drops it");
         let gone: HashSet<_> = st.allowances.active(later).map(|a| a.id.clone()).collect();
         assert_eq!(
@@ -2479,7 +3238,7 @@ mod tests {
     fn running_grace(state: &Arc<Mutex<DaemonState>>, reason: &str) {
         let mut st = state.lock().unwrap();
         st.power_grace = Some(Grace {
-            until: Instant::now() + Duration::from_secs(60),
+            until: after(BootInstant::now(), 60),
             reason: reason.to_string(),
         });
         st.network_grace = st.power_grace.clone();
@@ -2540,6 +3299,8 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
+            false,
         );
         assert_eq!(fired, None, "the grace period must hold the kill back");
         assert!(
@@ -2547,8 +3308,15 @@ mod tests {
             "unplugging must start a countdown the status can report"
         );
 
-        let fired =
-            check_power_violation_with(|| PowerState::Ac, || None, &config, &baselines, &state);
+        let fired = check_power_violation_with(
+            || PowerState::Ac,
+            || None,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.power_grace.is_none(), "AC restored must clear the grace");
@@ -2570,6 +3338,8 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
+            false,
         );
 
         assert_eq!(fired, None);
@@ -2596,6 +3366,8 @@ mod tests {
             &config,
             &baselines,
             &state,
+            BootInstant::now,
+            false,
         );
 
         assert_eq!(fired, None, "an unlocked session is a present user");
@@ -2607,6 +3379,82 @@ mod tests {
         );
     }
 
+    /// logind can take its whole timeout to answer, and every socket command
+    /// waits on the state lock, so the lock question is asked without it.
+    #[test]
+    fn test_power_session_lock_is_read_without_the_state_lock() {
+        let mut cfg = power_config(PowerPolicy::AcRequired, 60);
+        cfg.power.require_locked = true;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+        let probe = Arc::clone(&state);
+        let mut asked = false;
+
+        let fired = check_power_violation_with(
+            || PowerState::Battery,
+            || {
+                asked = true;
+                assert!(
+                    probe.try_lock().is_ok(),
+                    "the session lock state was read with the state mutex held"
+                );
+                Some(true)
+            },
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
+
+        assert!(
+            asked,
+            "require_locked on battery must ask for the lock state"
+        );
+        assert_eq!(fired, None, "the grace period must hold the kill back");
+        assert!(
+            state.lock().unwrap().power_grace.is_some(),
+            "a locked session must start the countdown"
+        );
+    }
+
+    /// The lock state is read before the state lock, behind a copy of the
+    /// checks that return early. If the copy skips a poll that does reach the
+    /// lock check, the state reads as unknown and the unplug counts toward a
+    /// kill with someone at an unlocked machine.
+    #[test]
+    fn test_power_trigger_once_asks_for_the_lock_state_until_it_fires() {
+        for fired_before in [false, true] {
+            let mut cfg = power_config(PowerPolicy::TriggerOnce, 0);
+            cfg.power.require_locked = true;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+            state.lock().unwrap().power_trigger_once_fired = fired_before;
+            let mut asked = false;
+
+            let fired = check_power_violation_with(
+                || PowerState::Battery,
+                || {
+                    asked = true;
+                    Some(false)
+                },
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            );
+
+            assert_eq!(
+                asked, !fired_before,
+                "fired_before={fired_before}: lock state asked={asked}"
+            );
+            assert_eq!(
+                fired, None,
+                "fired_before={fired_before}: an unlocked session or a spent trigger must not fire"
+            );
+        }
+    }
+
     /// When the grace runs out the violation fires and the record goes away,
     /// so nothing reports a countdown past the kill.
     #[test]
@@ -2616,7 +3464,8 @@ mod tests {
                 bl.power = Some(PowerState::Ac)
             });
         running_grace(&state, "AC power removed");
-        state.lock().unwrap().power_unplug_at = Some(Instant::now() - Duration::from_secs(61));
+        let t0 = BootInstant::now();
+        state.lock().unwrap().power_unplug_at = Some(t0);
 
         let fired = check_power_violation_with(
             || PowerState::Battery,
@@ -2624,6 +3473,8 @@ mod tests {
             &config,
             &baselines,
             &state,
+            move || after(t0, 61),
+            false,
         );
 
         assert!(
@@ -2644,13 +3495,25 @@ mod tests {
         let (config, baselines, state) =
             grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().network_grace.is_some());
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "up")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "up")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.network_grace.is_none(), "a restored link clears it");
@@ -2659,8 +3522,14 @@ mod tests {
 
         config.write().unwrap().network.policy = NetworkPolicy::Monitor;
         running_grace(&state, "link down on eth0");
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None);
         assert!(
             state.lock().unwrap().network_grace.is_none(),
@@ -2678,10 +3547,17 @@ mod tests {
         let (config, baselines, state) =
             grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
         running_grace(&state, "link down on eth0");
-        state.lock().unwrap().network_link_down_at = Some(Instant::now() - Duration::from_secs(61));
+        let t0 = BootInstant::now();
+        state.lock().unwrap().network_link_down_at = Some(t0);
 
-        let fired =
-            check_network_violation_with(|_| net(&[("eth0", "down")]), &config, &baselines, &state);
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 61),
+            false,
+        );
 
         assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
         assert!(state.lock().unwrap().network_grace.is_none());
@@ -2697,11 +3573,25 @@ mod tests {
         cfg.lid.grace_secs = 60;
         let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
 
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().lid_grace.is_some());
 
-        let fired = check_lid_violation_with(|| LidState::Open, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Open,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
         assert!(st.lid_grace.is_none(), "reopening clears the countdown");
@@ -2710,7 +3600,14 @@ mod tests {
 
         config.write().unwrap().lid.policy = LidPolicy::Monitor;
         running_grace(&state, "lid closed");
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
         assert_eq!(fired, None);
         assert!(
             state.lock().unwrap().lid_grace.is_none(),
@@ -2720,10 +3617,558 @@ mod tests {
         config.write().unwrap().lid.policy = LidPolicy::Kill;
         baselines.write().unwrap().lid = Some(LidState::Open);
         running_grace(&state, "lid closed");
-        state.lock().unwrap().lid_close_at = Some(Instant::now() - Duration::from_secs(61));
-        let fired = check_lid_violation_with(|| LidState::Closed, &config, &baselines, &state);
+        let t0 = BootInstant::now();
+        state.lock().unwrap().lid_close_at = Some(t0);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 61),
+            false,
+        );
         assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
         assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// The lid shuts, the machine suspends, and it resumes an hour later with
+    /// the lid still shut. The monotonic clock stood still, the boot clock
+    /// did not, and the grace is over on the first poll after resume.
+    #[test]
+    fn test_a_lid_grace_runs_out_across_a_suspend() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 60;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
+        let mono_before = std::time::Instant::now();
+        let t0 = BootInstant::now();
+
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            false,
+        );
+        assert_eq!(fired, None, "the grace period holds the kill back");
+
+        let resumed = after(t0, 3600);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || resumed,
+            false,
+        );
+        assert!(mono_before.elapsed() < Duration::from_secs(60));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    fn lid_kill_config(grace_secs: u64) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = grace_secs;
+        cfg
+    }
+
+    /// logind suspends a few seconds after the lid closes, and the grace
+    /// cannot count down while the machine sleeps. The next check after the
+    /// "going to sleep" event fires instead of letting the resume cancel it.
+    #[test]
+    fn test_a_pending_lid_grace_fires_when_the_system_goes_to_sleep() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            wake.take_going_to_sleep(),
+        );
+        assert_eq!(fired, None, "the grace period holds the kill back");
+        assert!(state.lock().unwrap().lid_grace.is_some());
+
+        wake.on_prepare_for_sleep(true);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            move || after(t0, 1),
+            wake.take_going_to_sleep(),
+        );
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// With `HandleLidSwitch=suspend`, logind sends `PrepareForSleep(true)`
+    /// as the lid closes, and the event wakes the loop at once. So the first
+    /// check that reads the lid closed is the going-to-sleep check. It
+    /// fires: on resume the lid reads open and would cancel any grace.
+    #[test]
+    fn test_a_lid_first_seen_closed_on_the_sleep_check_fires() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+
+        wake.on_prepare_for_sleep(true);
+        let fired = check_lid_violation_with(
+            || LidState::Closed,
+            &config,
+            &baselines,
+            &state,
+            || t0,
+            wake.take_going_to_sleep(),
+        );
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_pending_power_grace_fires_when_the_system_goes_to_sleep() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_power_violation_with(
+                || PowerState::Battery,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, false), None);
+        assert!(state.lock().unwrap().power_grace.is_some());
+        assert!(check(after(t0, 1), true).is_some_and(|d| d.starts_with("POWER VIOLATION")));
+        assert!(state.lock().unwrap().power_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_pending_network_grace_fires_when_the_system_goes_to_sleep() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_network_violation_with(
+                |_| net(&[("eth0", "down")]),
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, false), None);
+        assert!(state.lock().unwrap().network_grace.is_some());
+        assert!(check(after(t0, 1), true).is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
+    }
+
+    /// Only a countdown that was already running ends. A link that goes
+    /// down after the event, as network managers do before a suspend,
+    /// starts its grace as usual.
+    #[test]
+    fn test_a_grace_that_starts_on_the_sleep_check_counts_down() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+
+        let fired = check_network_violation_with(
+            |_| net(&[("eth0", "down")]),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            true,
+        );
+        assert_eq!(fired, None);
+        assert!(state.lock().unwrap().network_grace.is_some());
+    }
+
+    #[test]
+    fn test_going_to_sleep_is_seen_by_one_check_and_cleared_on_resume() {
+        let wake = PollWake::default();
+        assert!(!wake.take_going_to_sleep());
+        wake.on_prepare_for_sleep(true);
+        assert!(wake.take_going_to_sleep());
+        assert!(!wake.take_going_to_sleep(), "a later grace must count down");
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        assert!(
+            wake.take_going_to_sleep(),
+            "no check took the flag before the resume"
+        );
+        assert!(!wake.take_going_to_sleep());
+    }
+
+    /// The lid closes and its grace starts. The machine sleeps and resumes
+    /// before any check runs, and the lid reads open at the next check. The
+    /// suspend still ends the grace. Without the suspend, the lid that reads
+    /// open drops the grace as before.
+    #[test]
+    fn test_a_lid_grace_ends_on_a_suspend_that_no_check_saw() {
+        for suspended in [true, false] {
+            let (config, baselines, state) =
+                grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+            let wake = PollWake::default();
+            let t0 = BootInstant::now();
+
+            let fired = check_lid_violation_with(
+                || LidState::Closed,
+                &config,
+                &baselines,
+                &state,
+                || t0,
+                wake.take_going_to_sleep(),
+            );
+            assert_eq!(fired, None, "the grace period holds the kill back");
+            assert!(state.lock().unwrap().lid_grace.is_some());
+
+            if suspended {
+                wake.on_prepare_for_sleep(true);
+                wake.on_prepare_for_sleep(false);
+            }
+            let fired = check_lid_violation_with(
+                || LidState::Open,
+                &config,
+                &baselines,
+                &state,
+                move || after(t0, 1),
+                wake.take_going_to_sleep(),
+            );
+            if suspended {
+                assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+            } else {
+                assert_eq!(fired, None, "a lid that reopens drops the grace");
+            }
+            let st = state.lock().unwrap();
+            assert!(st.lid_grace.is_none());
+            assert!(st.lid_close_at.is_none());
+        }
+    }
+
+    /// A reload switched the lid to monitor while its grace ran. The lid
+    /// that reads open after the suspend fires nothing.
+    #[test]
+    fn test_a_lid_grace_under_monitor_does_not_fire_after_a_suspend() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Open));
+        let wake = PollWake::default();
+        running_grace(&state, "lid closed");
+        state.lock().unwrap().lid_close_at = Some(BootInstant::now());
+        config.write().unwrap().lid.policy = LidPolicy::Monitor;
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        let fired = check_lid_violation_with(
+            || LidState::Open,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            wake.take_going_to_sleep(),
+        );
+        assert_eq!(fired, None);
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    #[test]
+    fn test_a_power_grace_ends_on_a_suspend_that_no_check_saw() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let wake = PollWake::default();
+        let t0 = BootInstant::now();
+        let check = |now: BootInstant, going_to_sleep: bool| {
+            check_power_violation_with(
+                || PowerState::Battery,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || now,
+                going_to_sleep,
+            )
+        };
+        assert_eq!(check(t0, wake.take_going_to_sleep()), None);
+        assert!(state.lock().unwrap().power_grace.is_some());
+
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        assert!(
+            check(after(t0, 1), wake.take_going_to_sleep())
+                .is_some_and(|d| d.starts_with("POWER VIOLATION"))
+        );
+        assert!(state.lock().unwrap().power_grace.is_none());
+    }
+
+    /// A resume cuts the poll loop's wait short, so the first check after
+    /// it comes now and not one interval later.
+    #[test]
+    fn test_a_resume_wakes_a_sleeping_poll_loop() {
+        let wake = Arc::new(PollWake::default());
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let poll_loop = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                wake.wait(Duration::from_secs(3600));
+                done_tx.send(()).unwrap();
+            })
+        };
+        // The waiter sets `waiting` and parks under one lock, so once the
+        // flag shows, only a notify can end the wait within the hour.
+        while !wake.lock().waiting {
+            std::thread::yield_now();
+        }
+        wake.on_prepare_for_sleep(false);
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the poll loop slept on after the resume");
+        poll_loop.join().unwrap();
+        assert!(!wake.take_going_to_sleep());
+
+        // An event that came while the loop was checking ends the next wait
+        // at once.
+        wake.on_prepare_for_sleep(true);
+        let (done_tx, done) = std::sync::mpsc::channel::<()>();
+        let poll_loop = {
+            let wake = Arc::clone(&wake);
+            std::thread::spawn(move || {
+                wake.wait(Duration::from_secs(3600));
+                done_tx.send(()).unwrap();
+            })
+        };
+        done.recv_timeout(Duration::from_secs(10))
+            .expect("the poll loop slept through an event");
+        poll_loop.join().unwrap();
+    }
+
+    /// A power reading of Unknown neither starts a countdown nor ends one: a
+    /// failing read must not hold off the kill past the deadline.
+    #[test]
+    fn test_unknown_power_keeps_the_grace_running() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::AcRequired, 60), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+        let t0 = BootInstant::now();
+        let check = |reading: PowerState, at: BootInstant| {
+            check_power_violation_with(
+                move || reading,
+                || None,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
+        };
+
+        assert_eq!(check(PowerState::Unknown, t0), None);
+        assert!(
+            state.lock().unwrap().power_grace.is_none(),
+            "Unknown is no unplug"
+        );
+
+        assert_eq!(check(PowerState::Battery, t0), None);
+        assert_eq!(check(PowerState::Unknown, after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.power_grace.is_some(), "Unknown is no AC either");
+        assert_eq!(st.power_unplug_at, Some(t0));
+        drop(st);
+
+        let fired = check(PowerState::Unknown, after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("POWER VIOLATION")));
+    }
+
+    /// The same for a link that cannot be read (`dormant`, `lowerlayerdown`,
+    /// a failed read) while its countdown runs.
+    #[test]
+    fn test_unknown_link_keeps_the_grace_running() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 60;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+        let t0 = BootInstant::now();
+        let check = |operstate: &'static str, at: BootInstant| {
+            check_network_violation_with(
+                move |_| net(&[("eth0", operstate)]),
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
+        };
+
+        assert_eq!(check("dormant", t0), None);
+        assert!(
+            state.lock().unwrap().network_grace.is_none(),
+            "Unknown is no link down"
+        );
+
+        assert_eq!(check("down", t0), None);
+        assert_eq!(check("lowerlayerdown", after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.network_grace.is_some(), "Unknown is no link up either");
+        assert_eq!(st.network_link_down_at, Some(t0));
+        drop(st);
+
+        let fired = check("dormant", after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
+    }
+
+    /// logind stalls past its timeout while the lid is shut, and /proc has no
+    /// LID0, so every poll reads Unknown. The kill still fires when the
+    /// deadline passes.
+    #[test]
+    fn test_unknown_lid_keeps_the_grace_running() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 60;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Open));
+        let t0 = BootInstant::now();
+        let check = |reading: LidState, at: BootInstant| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
+        };
+
+        assert_eq!(check(LidState::Unknown, t0), None);
+        assert!(
+            state.lock().unwrap().lid_grace.is_none(),
+            "Unknown is no close"
+        );
+
+        assert_eq!(check(LidState::Closed, t0), None);
+        assert_eq!(check(LidState::Unknown, after(t0, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_some(), "Unknown is no reopen either");
+        assert_eq!(st.lid_close_at, Some(t0));
+        drop(st);
+
+        let fired = check(LidState::Unknown, after(t0, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+    }
+
+    /// A trigger-once unplug that was only logged in learn mode, or only
+    /// simulated in dry run, must fire again once a real kill can follow.
+    #[test]
+    fn test_trigger_once_is_spent_only_by_a_real_kill() {
+        for (mode, dry_run, spent) in [
+            (DaemonMode::Learn, false, false),
+            (DaemonMode::Enforce, true, false),
+            (DaemonMode::Enforce, false, true),
+        ] {
+            let mut cfg = power_config(PowerPolicy::TriggerOnce, 0);
+            cfg.general.dry_run = dry_run;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.power = Some(PowerState::Ac));
+            state.lock().unwrap().mode = mode;
+            let check = || {
+                check_power_violation_with(
+                    || PowerState::Battery,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                )
+            };
+            let case = format!("mode={mode:?} dry_run={dry_run}");
+
+            let description = check().expect("the first unplug fires");
+            handle_violation(&state, "usb", "USB VIOLATION", &config.read().unwrap());
+            assert!(
+                !state.lock().unwrap().power_trigger_once_fired,
+                "{case}: another bus's violation does not spend the power trigger"
+            );
+            let killed = handle_violation(&state, "power", &description, &config.read().unwrap());
+            assert_eq!(killed, mode == DaemonMode::Enforce, "{case}");
+            assert_eq!(
+                state.lock().unwrap().power_trigger_once_fired,
+                spent,
+                "{case}"
+            );
+            assert_eq!(
+                check().is_some(),
+                !spent,
+                "{case}: the unplug fires again until a real kill spends it"
+            );
+        }
+    }
+
+    /// A link that was down at the baseline and comes up later is watched from
+    /// then on, so its next up to down fires.
+    #[test]
+    fn test_a_link_up_after_the_baseline_fires_when_it_goes_down() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        let (config, baselines, state) =
+            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "down")])));
+        let check = |operstate: &'static str| {
+            check_network_violation_with(
+                move |_| net(&[("eth0", operstate)]),
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            )
+        };
+
+        assert_eq!(check("down"), None, "down at the baseline is not watched");
+        assert_eq!(check("up"), None);
+        let fired = check("down");
+        assert!(
+            fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")),
+            "a link that came up after the baseline is watched"
+        );
+    }
+
+    #[test]
+    fn test_a_grace_whose_deadline_overflows_is_over() {
+        let t0 = BootInstant::now();
+        assert_eq!(grace_until(t0, Duration::MAX, t0), None);
+        assert_eq!(
+            grace_until(t0, Duration::from_secs(60), t0),
+            Some(after(t0, 60))
+        );
+        assert_eq!(
+            grace_until(t0, Duration::from_secs(60), after(t0, 60)),
+            None
+        );
     }
 
     #[test]
@@ -2732,7 +4177,7 @@ mod tests {
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
         let mut bl = empty_baselines();
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         assert!(
             bl.display.is_some(),
@@ -2748,7 +4193,7 @@ mod tests {
         let mut bl = empty_baselines();
         bl.display = Some(sentinel_display_baseline());
 
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
 
         assert_eq!(
             bl.display,
@@ -2765,14 +4210,14 @@ mod tests {
         bl.display = Some(sentinel_display_baseline());
 
         cfg.general.watch_display = false;
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
         assert_eq!(
             bl.display, None,
             "a bus switched off by reload must lose its baseline"
         );
 
         cfg.general.watch_display = true;
-        capture_baselines(&cfg, &mut bl, &state, true, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, true, BootInstant::now());
         assert!(
             bl.display.is_some(),
             "switching a bus back on must capture a baseline"
@@ -2782,6 +4227,41 @@ mod tests {
             Some(sentinel_display_baseline()),
             "the recaptured baseline must be fresh, not the pre-off one"
         );
+    }
+
+    /// W10: one line for each kind of change that lowers protection, and
+    /// none for a reload that changes nothing or only raises it.
+    #[test]
+    fn test_protection_lowered_names_each_change_that_weakens_the_config() {
+        let mut old = config::Config::default();
+        old.general.require_auth = true;
+        old.general.watch_power = true;
+        old.power.policy = PowerPolicy::AcRequired;
+        old.destruction.files_to_remove =
+            vec![PathBuf::from("/srv/key"), PathBuf::from("/srv/log")];
+        old.destruction.folders_to_remove = vec![PathBuf::from("/srv/vault")];
+        let mut new = old.clone();
+        new.general.dry_run = true;
+        new.general.watch_usb = false;
+        new.power.policy = PowerPolicy::Monitor;
+        new.destruction.files_to_remove.remove(0);
+        new.destruction.folders_to_remove.clear();
+        new.general.require_auth = false;
+
+        assert_eq!(
+            protection_lowered(&old, &new),
+            [
+                "reload switched dry_run on",
+                "reload stopped watching USB",
+                "reload changed the Power supply policy to monitor",
+                "reload removed /srv/key from destruction.files_to_remove",
+                "reload removed /srv/vault from destruction.folders_to_remove",
+                "reload switched require_auth off",
+            ]
+        );
+        assert_eq!(protection_lowered(&old, &old.clone()), Vec::<String>::new());
+        assert_eq!(protection_lowered(&new, &new.clone()), Vec::<String>::new());
+        assert_eq!(protection_lowered(&new, &old), Vec::<String>::new());
     }
 
     /// A drained kill has to reach the kill sequence, and it has to carry the
@@ -2875,9 +4355,325 @@ mod tests {
         let mut bl = empty_baselines();
         bl.display = Some(sentinel_display_baseline());
 
-        capture_baselines(&cfg, &mut bl, &state, false, Instant::now());
+        capture_baselines(&cfg, &mut bl, &state, false, BootInstant::now());
 
         assert_ne!(bl.display, Some(sentinel_display_baseline()));
+    }
+
+    /// No Thunderbolt bus at baseline time is an empty baseline, not none, so
+    /// the checker runs every poll and a device on a bus that shows up later
+    /// is a violation. With no baseline it went unwatched for the life of the
+    /// process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_thunderbolt_device_on_a_bus_that_appears_late_is_a_violation() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let bus_root = sysfs.path().join("thunderbolt");
+        let devices = bus_root.join("devices");
+        let cfg = thunderbolt_only_config();
+        let enumerate = || thunderbolt::enumerate_thunderbolt_devices_from(&devices);
+
+        let (snapshot, names) = capture_thunderbolt_baseline_with(
+            enumerate,
+            || Ok(Vec::new()),
+            bus_root.to_str().unwrap(),
+            &cfg,
+        )
+        .expect("a missing bus is an empty baseline, not a failure");
+        assert!(snapshot.is_empty());
+        let mut bl = empty_baselines();
+        bl.thunderbolt = Some(snapshot);
+        bl.names.thunderbolt = names;
+        let nothing_allowed = HashSet::new();
+
+        assert!(
+            check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed).is_none(),
+            "still no bus, so nothing changed"
+        );
+
+        let dock = devices.join("0-1");
+        std::fs::create_dir_all(&dock).unwrap();
+        std::fs::write(dock.join("unique_id"), "dock-0001\n").unwrap();
+
+        let violation = check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed)
+            .expect("a device on a bus that appeared after the baseline is a violation");
+        assert!(
+            violation.description.starts_with("THUNDERBOLT VIOLATION"),
+            "{}",
+            violation.description
+        );
+        assert!(violation.appeared);
+        assert_eq!(
+            violation.id,
+            Some(DeviceRef::Thunderbolt(tb_id("dock-0001")))
+        );
+    }
+
+    /// A USB baseline that fails on re-arm leaves the bus with no baseline,
+    /// which `status` says, and the next poll tries again. The failure is
+    /// logged once a minute while it lasts, not on every poll.
+    #[test]
+    fn test_a_usb_baseline_that_fails_on_rearm_is_retried_on_the_next_poll() {
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let mut bl = empty_baselines();
+        bl.usb = Some(snapshot_of(&[]));
+        let baselines = Arc::new(RwLock::new(bl));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        let mut failures = BaselineFailures::default();
+        let hub = usb_id("1d6b", "0002");
+        let failing = || Err(Error::Usb("cannot open the USB bus".to_string()));
+        let working = || Ok((snapshot_of(&[(&hub, 1)]), UsbNames::new()));
+        let usb_status = || {
+            socket::bus_states_json(&config.read().unwrap(), &baselines.read().unwrap())["usb"]
+                .clone()
+        };
+        let t0 = BootInstant::now();
+
+        poll_baselines(
+            failing,
+            &config,
+            &baselines,
+            &state,
+            true,
+            &mut failures,
+            t0,
+        );
+        assert!(baselines.read().unwrap().usb.is_none());
+        assert_eq!(usb_status(), "no_baseline");
+        assert_eq!(failures.warned_at.get("USB"), Some(&t0), "logged at once");
+
+        let mut retried = false;
+        let t1 = after(t0, 1);
+        poll_baselines(
+            || {
+                retried = true;
+                failing()
+            },
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t1,
+        );
+        assert!(retried, "the next poll must retry the missing baseline");
+        assert_eq!(usb_status(), "no_baseline");
+        assert_eq!(
+            failures.warned_at.get("USB"),
+            Some(&t0),
+            "a second failure within the minute is not logged again"
+        );
+
+        let t2 = t0.checked_add(BASELINE_RETRY_WARN_EVERY).unwrap();
+        poll_baselines(
+            failing,
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t2,
+        );
+        assert_eq!(
+            failures.warned_at.get("USB"),
+            Some(&t2),
+            "a minute on, logged again"
+        );
+
+        let t3 = after(t2, 1);
+        poll_baselines(
+            working,
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t3,
+        );
+        assert_eq!(
+            baselines
+                .read()
+                .unwrap()
+                .usb
+                .as_ref()
+                .map(|s| s.count_of(&hub)),
+            Some(1)
+        );
+        assert_eq!(usb_status(), "watching");
+        assert!(
+            failures.warned_at.is_empty(),
+            "a bus that captured is forgotten"
+        );
+
+        poll_baselines(
+            || unreachable!("a bus with a baseline is not captured again"),
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut failures,
+            t3,
+        );
+    }
+
+    /// A re-arm captures and strips every watched bus, a retry only the bus
+    /// with no baseline, and neither touches a bus that is not watched. A
+    /// watched bus left out of the strip would keep an allowed device in its
+    /// re-armed baseline, accepted after the allowance ends.
+    #[test]
+    fn test_buses_to_capture_on_rearm_retry_and_unwatched_bus() {
+        let mut g = config::GeneralConfig {
+            watch_usb: true,
+            watch_thunderbolt: true,
+            watch_sdcard: true,
+            watch_display: true,
+            ..config::GeneralConfig::default()
+        };
+        let mut armed = empty_baselines();
+        armed.thunderbolt = Some(ThunderboltSnapshot::from_set(HashSet::new()));
+        armed.sdcard = Some(SdCardSnapshot::from_set(HashSet::new()));
+        armed.display = Some(display::DisplaySnapshot::default());
+
+        assert_eq!(buses_to_capture(&g, &armed, false), ALL_CAPTURED, "re-arm");
+        assert_eq!(
+            buses_to_capture(&g, &armed, true),
+            Captured {
+                usb: true,
+                ..Captured::default()
+            },
+            "retry with only USB missing"
+        );
+
+        g.watch_usb = false;
+        g.watch_thunderbolt = false;
+        g.watch_sdcard = false;
+        g.watch_display = false;
+        armed.display = None;
+        assert_eq!(
+            buses_to_capture(&g, &armed, false),
+            Captured::default(),
+            "re-arm with no bus watched"
+        );
+    }
+
+    /// The retry for a bus with no baseline strips allowances only out of
+    /// what it captured. Stripping the standing baseline of another bus would
+    /// make an ending allowance kill or not depending on an unrelated bus.
+    #[test]
+    fn test_a_retry_leaves_the_baseline_of_another_bus_unchanged() {
+        let mut cfg = usb_only_config();
+        cfg.general.watch_thunderbolt = true;
+        let config = Arc::new(RwLock::new(cfg));
+        let dock = tb_id("dock-0001");
+        let mut bl = empty_baselines();
+        bl.thunderbolt = Some(ThunderboltSnapshot::from_set([dock.clone()].into()));
+        let baselines = Arc::new(RwLock::new(bl));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        granted(&state, DeviceRef::Thunderbolt(dock.clone()));
+        let mut retried = false;
+
+        poll_baselines(
+            || {
+                retried = true;
+                Err(Error::Usb("cannot open the USB bus".to_string()))
+            },
+            &config,
+            &baselines,
+            &state,
+            false,
+            &mut BaselineFailures::default(),
+            BootInstant::now(),
+        );
+
+        assert!(retried, "the USB bus has no baseline and is retried");
+        assert_eq!(
+            baselines.read().unwrap().thunderbolt,
+            Some(ThunderboltSnapshot::from_set([dock].into())),
+            "the Thunderbolt baseline was not captured by this poll"
+        );
+    }
+
+    /// A Thunderbolt bus directory that disappears reads as a bus with no
+    /// devices and not as an enumeration failure: a violation against a
+    /// baseline that had a device, nothing against an empty one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_thunderbolt_bus_directory_that_disappears_reads_as_no_devices() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let devices = sysfs.path().join("thunderbolt").join("devices");
+        let dock = devices.join("0-1");
+        std::fs::create_dir_all(&dock).unwrap();
+        std::fs::write(dock.join("unique_id"), "dock-0001\n").unwrap();
+        let cfg = thunderbolt_only_config();
+        let enumerate = || thunderbolt::enumerate_thunderbolt_devices_from(&devices);
+        let nothing_allowed = HashSet::new();
+        let mut with_dock = empty_baselines();
+        with_dock.thunderbolt = Some(enumerate().unwrap());
+        let mut empty = empty_baselines();
+        empty.thunderbolt = Some(ThunderboltSnapshot::from_set(HashSet::new()));
+
+        std::fs::remove_dir_all(&devices).unwrap();
+
+        let violation = check_thunderbolt_with(enumerate, &cfg, &with_dock, &nothing_allowed)
+            .expect("the dock in the baseline is gone");
+        assert!(!violation.appeared, "a removal, not an enumeration failure");
+        assert_eq!(
+            violation.id,
+            Some(DeviceRef::Thunderbolt(tb_id("dock-0001")))
+        );
+        assert!(check_thunderbolt_with(enumerate, &cfg, &empty, &nothing_allowed).is_none());
+    }
+
+    /// The SD card counterpart of the late Thunderbolt bus: no MMC bus at
+    /// baseline time is an empty baseline, and a card that appears later is
+    /// a violation.
+    #[test]
+    fn test_an_sdcard_on_a_bus_that_appears_late_is_a_violation() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_usb = false;
+        cfg.general.watch_thunderbolt = false;
+        let sysfs = tempfile::tempdir().unwrap();
+        let missing_root = sysfs.path().join("mmc");
+        let card = sd_id("0x0000ba5e");
+
+        let (snapshot, names) = capture_sdcard_baseline_with(
+            || Ok(SdCardSnapshot::from_set(HashSet::new())),
+            || Ok(Vec::new()),
+            missing_root.to_str().unwrap(),
+            &cfg,
+        )
+        .expect("a missing bus is an empty baseline, not a failure");
+        assert!(snapshot.is_empty());
+        let mut bl = empty_baselines();
+        bl.sdcard = Some(snapshot);
+        bl.names.sdcard = names;
+        let nothing_allowed = HashSet::new();
+
+        assert!(
+            check_sdcard_with(
+                || Ok(SdCardSnapshot::from_set(HashSet::new())),
+                &cfg,
+                &bl,
+                &nothing_allowed
+            )
+            .is_none(),
+            "still no bus, so nothing changed"
+        );
+
+        let violation = check_sdcard_with(
+            || Ok(SdCardSnapshot::from_set([card.clone()].into())),
+            &cfg,
+            &bl,
+            &nothing_allowed,
+        )
+        .expect("a card on a bus that appeared after the baseline is a violation");
+        assert!(
+            violation.description.starts_with("SD CARD VIOLATION"),
+            "{}",
+            violation.description
+        );
+        assert!(violation.appeared);
+        assert_eq!(violation.id, Some(DeviceRef::SdCard(card)));
     }
 
     /// `detect_changes` plus the `DisplayChange` formatter for a monitor
@@ -2932,7 +4728,7 @@ mod tests {
         let baselines = Arc::new(RwLock::new(bl));
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        let result = check_display_violation(&config_arc, &baselines, &state, Instant::now());
+        let result = check_display_violation(&config_arc, &baselines, &state, BootInstant::now());
 
         let v = result.expect("sentinel baseline must never match a real capture");
         assert_eq!(
@@ -2962,7 +4758,7 @@ mod tests {
         let baselines = Arc::new(RwLock::new(bl));
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
-        let result = check_display_violation(&config_arc, &baselines, &state, Instant::now());
+        let result = check_display_violation(&config_arc, &baselines, &state, BootInstant::now());
 
         assert!(
             result.is_none(),
@@ -2973,5 +4769,340 @@ mod tests {
             Some(sentinel_display_baseline()),
             "monitor mode must rearm the baseline to the fresh capture"
         );
+    }
+
+    // --- stopping on a signal ----------------------------------------------
+
+    /// Environment variables a re-run of this binary gets: the test it is
+    /// for, and the directory it works in.
+    const CHILD_TEST: &str = "PLUGKILL_MAIN_TEST_CHILD";
+    const CHILD_DIR: &str = "PLUGKILL_MAIN_TEST_DIR";
+
+    /// Run `test` alone in a fresh copy of this test binary, so the signal
+    /// handlers it registers live and die with that process.
+    fn spawn_child(test: &str, dir: &std::path::Path) -> ChildProcess {
+        ChildProcess(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([test, "--exact", "--nocapture", "--test-threads=1"])
+                .env(CHILD_TEST, test)
+                .env(CHILD_DIR, dir)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    /// Killed when dropped, so a failing test does not leave a child behind
+    /// holding the test harness's output pipe open.
+    struct ChildProcess(std::process::Child);
+
+    impl ChildProcess {
+        fn send(&self, sig: nix::sys::signal::Signal) {
+            let pid = nix::unistd::Pid::from_raw(self.0.id() as i32);
+            nix::sys::signal::kill(pid, sig).unwrap();
+        }
+
+        fn wait(&mut self) -> std::process::ExitStatus {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = self.0.try_wait().unwrap() {
+                    return status;
+                }
+                assert!(Instant::now() < deadline, "child did not exit");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    impl Drop for ChildProcess {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn child_dir(test: &str) -> Option<PathBuf> {
+        (std::env::var(CHILD_TEST).ok()? == test)
+            .then(|| PathBuf::from(std::env::var_os(CHILD_DIR).unwrap()))
+    }
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_one_sigterm_ends_the_loop_and_removes_the_socket() {
+        const NAME: &str = "tests::test_one_sigterm_ends_the_loop_and_removes_the_socket";
+        if let Some(dir) = child_dir(NAME) {
+            let socket_path = dir.join("plugkill.sock");
+            let stopping = register_stop_signals().unwrap();
+            let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+            let signals = kill::SignalsBlocked::new();
+            socket::start_socket_listener(
+                socket_path.clone(),
+                None,
+                Arc::clone(&state),
+                Arc::new(RwLock::new(config::Config::default())),
+                Arc::new(RwLock::new(empty_baselines())),
+                Arc::new(plugkill_core::authz::PolkitAuthority),
+                Arc::new(|| Ok::<_, Error>(config::Config::default())),
+            )
+            .unwrap();
+            while !stopping.load(Ordering::Relaxed) {
+                signals.sleep_unblocked(Duration::from_millis(10));
+            }
+            drop(signals);
+            stop_patrol(&socket_path, &state);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("plugkill.sock");
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the socket", || socket_path.exists());
+
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        let status = child.wait();
+
+        assert!(status.success(), "child: {status}");
+        assert!(!socket_path.exists(), "socket file left behind");
+    }
+
+    #[test]
+    fn test_a_second_sigterm_takes_the_default_action() {
+        use std::os::unix::process::ExitStatusExt;
+        const NAME: &str = "tests::test_a_second_sigterm_takes_the_default_action";
+        if let Some(dir) = child_dir(NAME) {
+            let stopping = register_stop_signals().unwrap();
+            let signals = kill::SignalsBlocked::new();
+            std::fs::write(dir.join("ready"), "").unwrap();
+            while !stopping.load(Ordering::Relaxed) {
+                signals.sleep_unblocked(Duration::from_millis(10));
+            }
+            drop(signals);
+            std::fs::write(dir.join("stopping"), "").unwrap();
+            // A shutdown that hangs.
+            loop {
+                thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the child to start", || dir.path().join("ready").exists());
+
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        wait_for("the first SIGTERM", || dir.path().join("stopping").exists());
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        let status = child.wait();
+
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "child: {status}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn thread_ids() -> HashSet<String> {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_threads_a_dbus_call_from_the_patrol_loop_starts_block_signals() {
+        const NAME: &str =
+            "tests::test_threads_a_dbus_call_from_the_patrol_loop_starts_block_signals";
+        if child_dir(NAME).is_some() {
+            // The patrol loop's mask: blocked from startup, open only while
+            // sleeping between polls.
+            let signals = kill::SignalsBlocked::new();
+            signals.sleep_unblocked(Duration::from_millis(1));
+            let before = thread_ids();
+            // What a power unplug with require_locked calls from the loop.
+            // zbus starts its threads whether or not there is a system bus.
+            let _ = power::is_session_locked();
+            let started: Vec<_> = thread_ids().difference(&before).cloned().collect();
+            assert!(!started.is_empty(), "the D-Bus call started no thread");
+            let mut checked = 0;
+            for tid in started {
+                // A blocking-pool thread may have exited already.
+                let Ok(status) = std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+                else {
+                    continue;
+                };
+                let field = |name: &str| {
+                    status
+                        .lines()
+                        .find_map(|l| l.strip_prefix(name))
+                        .unwrap()
+                        .trim()
+                        .to_string()
+                };
+                // A thread that exited while this read its status shows
+                // Threads: 0 and every signal set empty.
+                if field("Threads:") == "0" {
+                    continue;
+                }
+                checked += 1;
+                let blocked = u64::from_str_radix(&field("SigBlk:"), 16).unwrap();
+                for sig in [libc::SIGHUP, libc::SIGTERM] {
+                    assert!(
+                        blocked & (1 << (sig - 1)) != 0,
+                        "thread {tid} ({}) takes signal {sig}: SigBlk {blocked:016x}",
+                        field("Name:")
+                    );
+                }
+            }
+            // async-io lives until the process exits, so one is always left.
+            assert!(
+                checked > 0,
+                "every thread the D-Bus call started had exited"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// A datagram socket standing in for systemd's notify socket.
+    fn notify_listener(dir: &std::path::Path) -> (std::path::PathBuf, UnixDatagram) {
+        let path = dir.join("notify");
+        let sock = UnixDatagram::bind(&path).unwrap();
+        sock.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        (path, sock)
+    }
+
+    #[test]
+    fn test_watchdog_ping_reaches_the_notify_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, listener) = notify_listener(dir.path());
+        let mut warned = false;
+
+        ping_watchdog(Some(path.as_os_str()), &mut warned);
+
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+        assert!(!warned);
+    }
+
+    #[test]
+    fn test_watchdog_ping_does_nothing_without_a_notify_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_path, listener) = notify_listener(dir.path());
+        let mut warned = false;
+
+        ping_watchdog(None, &mut warned);
+        assert!(sd_notify(Some(OsStr::new("")), b"WATCHDOG=1").is_ok());
+
+        let mut buf = [0u8; 64];
+        assert!(
+            listener.recv(&mut buf).is_err(),
+            "nothing may be sent without NOTIFY_SOCKET"
+        );
+        assert!(!warned, "an unset NOTIFY_SOCKET is not a failure");
+    }
+
+    #[test]
+    fn test_watchdog_ping_failure_is_logged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("no-such-socket");
+        let mut warned = false;
+        ping_watchdog(Some(gone.as_os_str()), &mut warned);
+        assert!(warned);
+    }
+
+    /// systemd may hand out an abstract socket, written with a leading `@`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sd_notify_reaches_an_abstract_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        let name = format!("plugkill-test-notify-{}", std::process::id());
+        let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let listener = UnixDatagram::bind_addr(&addr).unwrap();
+        listener
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+
+        sd_notify(Some(OsStr::new(&format!("@{name}"))), b"WATCHDOG=1").unwrap();
+
+        let mut buf = [0u8; 64];
+        let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
+        assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    #[test]
+    fn test_core_dumps_are_turned_off() {
+        disable_core_dumps().unwrap();
+        let mut limit = libc::rlimit {
+            rlim_cur: 1,
+            rlim_max: 1,
+        };
+        // SAFETY: getrlimit only writes the struct, which outlives the call.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut limit) }, 0);
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (0, 0));
+    }
+
+    #[test]
+    fn test_a_failing_mlockall_does_not_stop_the_daemon() {
+        let locked = lock_memory_with(true, || Err(std::io::Error::from_raw_os_error(libc::EPERM)));
+        assert!(
+            !locked,
+            "a refused mlockall is reported and the caller carries on"
+        );
+    }
+
+    #[test]
+    fn test_mlockall_is_not_called_under_a_finite_memlock_limit() {
+        let locked = lock_memory_with(false, || panic!("mlockall must not run"));
+        assert!(!locked);
+    }
+
+    #[test]
+    fn test_a_successful_mlockall_reports_locked() {
+        assert!(lock_memory_with(true, || Ok(())));
+    }
+
+    #[test]
+    fn test_an_empty_path_reports_every_swap_tool_missing() {
+        assert_eq!(
+            missing_swap_tools(Some(std::ffi::OsStr::new(""))),
+            vec!["swapoff", "swapon", "dd"]
+        );
+    }
+
+    #[test]
+    fn test_swap_tools_on_the_path_report_nothing_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let empty = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        for tool in SWAP_TOOLS {
+            let p = bin.path().join(tool);
+            std::fs::write(&p, "").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::join_paths([empty.path(), bin.path()]).unwrap();
+        assert!(missing_swap_tools(Some(&path)).is_empty());
+    }
+
+    #[test]
+    fn test_a_non_executable_swap_tool_counts_as_missing() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        for tool in SWAP_TOOLS {
+            let p = bin.path().join(tool);
+            std::fs::write(&p, "").unwrap();
+            let mode = if tool == "dd" { 0o644 } else { 0o755 };
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
     }
 }

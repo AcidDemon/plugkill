@@ -8,20 +8,39 @@ flake:
 let
   cfg = config.services.plugkill;
   tomlFormat = pkgs.formats.toml { };
+  # The relay module is optional: `or` covers a system that does not import it.
+  relayCfg = config.services.plugkill-relay or { };
   # requireAuth is an option rather than a settings key, so it is written into
-  # the generated config here.
+  # the generated config here. So is the relay's notify socket, when the relay
+  # runs on this machine.
   configFile = tomlFormat.generate "plugkill-config.toml" (
-    lib.recursiveUpdate cfg.settings { general.require_auth = cfg.requireAuth; }
+    lib.recursiveUpdate cfg.settings {
+      general = {
+        require_auth = cfg.requireAuth;
+      }
+      // lib.optionalAttrs (relayCfg.enable or false) {
+        relay_socket = relayCfg.notifySocket;
+      };
+    }
   );
   defaultPackage = flake.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
   # Collect paths that need write access from the destruction config
   destruction = cfg.settings.destruction or {};
-  destructionWritePaths =
+  destructionPaths =
     (destruction.files_to_remove or [ ])
     ++ (destruction.folders_to_remove or [ ])
     ++ lib.optional (destruction ? swap_device && destruction.swap_device != null)
       destruction.swap_device;
+  # systemd refuses to start a unit whose ReadWritePaths entry is missing
+  # unless it carries the "-" prefix, so one rotated key file would leave the
+  # machine unprotected from boot on.
+  destructionWritePaths = map (p: "-${p}") destructionPaths;
+  # PrivateTmp gives the daemon its own /tmp and /var/tmp, so a path there
+  # names the daemon's empty copy, not the file on the host.
+  destructionPathsInTmp = lib.filter (
+    p: lib.any (dir: p == dir || lib.hasPrefix "${dir}/" p) [ "/tmp" "/var/tmp" ]
+  ) destructionPaths;
 in
 {
   options.services.plugkill = {
@@ -165,6 +184,10 @@ in
         assertion = !cfg.requireAuth || config.security.polkit.enable;
         message = "services.plugkill.requireAuth needs security.polkit.enable; without it every non-root disarm, learn, reload and allowance is refused.";
       }
+      {
+        assertion = destructionPathsInTmp == [ ];
+        message = "services.plugkill.settings.destruction has paths under /tmp or /var/tmp: ${lib.concatStringsSep ", " destructionPathsInTmp}. The unit runs with PrivateTmp, so plugkill would shred its own private copy and leave the real file. Move them elsewhere.";
+      }
     ];
 
     # Create the plugkill group so GUI/CLI users can access the control socket
@@ -199,6 +222,8 @@ in
       description = "plugkill hardware kill-switch daemon";
       after = [ "local-fs.target" "sysinit.target" ];
       wantedBy = [ "multi-user.target" ];
+      # wipe_swap runs swapoff, swapon and dd by bare name.
+      path = [ pkgs.util-linux pkgs.coreutils ];
 
       serviceConfig = {
         Type = "simple";
@@ -209,8 +234,23 @@ in
         ]
           ++ lib.optional cfg.learnMode "--learn-mode"
           ++ lib.optional cfg.dryRun "--dry-run");
-        Restart = "on-failure";
+        Restart = "always";
         RestartSec = 5;
+        # The daemon pings after every poll; a poll loop stuck for 30s is
+        # restarted instead of looking alive with nothing watching.
+        WatchdogSec = 30;
+        NotifyAccess = "main";
+        # The default SIGABRT would core dump the daemon's memory, config and
+        # device lists included, to disk where melt_self does not reach.
+        WatchdogSignal = "SIGKILL";
+        # Nor may any other crash write one; systemd-coredump honours this.
+        LimitCORE = 0;
+        TimeoutStopSec = 120;
+        # The OOM killer must not take the daemon before the machine it guards.
+        OOMScoreAdjust = -1000;
+        LimitNOFILE = 4096;
+        # The daemon only locks its memory when this is unlimited.
+        LimitMEMLOCK = "infinity";
 
         # Must run as root for shutdown capability, sysfs access, and file shredding
         User = "root";

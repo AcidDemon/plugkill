@@ -57,13 +57,23 @@ fn start(app: &gtk::Application, socket_path: PathBuf) -> bool {
     }
     if let Some(display) = gtk::gdk::Display::default() {
         gtk::IconTheme::for_display(&display).add_search_path(&icon_theme_path);
-        let css = gtk::CssProvider::new();
-        css.load_from_data(include_str!("dashboard/style.css"));
-        gtk::style_context_add_provider_for_display(
-            &display,
-            &css,
-            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
+        // The fallback file only names colours, below the theme, so whatever
+        // the theme defines wins. The stylesheet sits above the theme and
+        // takes every colour from those names.
+        for (css, priority) in [
+            (
+                include_str!("dashboard/theme-fallback.css"),
+                gtk::STYLE_PROVIDER_PRIORITY_FALLBACK,
+            ),
+            (
+                include_str!("dashboard/style.css"),
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            ),
+        ] {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_data(css);
+            gtk::style_context_add_provider_for_display(&display, &provider, priority);
+        }
     }
 
     let (commands_tx, commands_rx) = async_channel::unbounded();

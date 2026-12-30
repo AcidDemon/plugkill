@@ -1,11 +1,15 @@
-use crate::daemon_state::{DaemonState, PairingWindow};
+use crate::daemon_state::{DaemonState, Mutex, PairingWindow, RwLock};
 use log::{debug, error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
     ACTION_ALLOW, ACTION_DISARM, ACTION_LEARN, ACTION_RELOAD, Authority, Authorization, Caller,
 };
-use plugkill_core::config::{Config, LidPolicy, NetworkPolicy, PowerPolicy};
-use plugkill_core::ipc::{AUTH_REQUIRED_ERROR, Request, Response, format_duration};
+use plugkill_core::clock::BootInstant;
+use plugkill_core::config::{
+    Config, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
+};
+use plugkill_core::error::Error;
+use plugkill_core::ipc::{self, AUTH_REQUIRED_ERROR, BusState, Request, Response, format_duration};
 use plugkill_core::lid::{self, LidState};
 use plugkill_core::network::{self, LinkState};
 use plugkill_core::power::{self, PowerState};
@@ -14,12 +18,49 @@ use plugkill_core::state::{Baselines, DaemonMode};
 use plugkill_core::thunderbolt::{self, ThunderboltDeviceInfo};
 use plugkill_core::usb::{self, UsbDeviceInfo};
 use plugkill_core::{display, pci};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, hash_map};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Connections served at once. Each holds a thread and two descriptors, and a
+/// kill that finds the descriptors used up cannot open what it should shred.
+const MAX_CONNECTIONS: usize = 32;
+
+/// Places only root may take. The relay and `sudo plugkill --kill` run as
+/// root, so a kill gets a place however many other clients hold theirs open.
+const KEPT_FOR_ROOT: usize = 4;
+
+/// What all peers other than root may hold together.
+const MAX_NOT_ROOT: usize = MAX_CONNECTIONS - KEPT_FOR_ROOT;
+
+/// What one user other than root may hold, so one desktop user cannot keep
+/// another user's tray out.
+const MAX_PER_USER: usize = 8;
+
+/// Every request is one short JSON object.
+const MAX_REQUEST_LINE: usize = 4096;
+
+/// How long a connection may sit without sending anything.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// After this no further request is read. One already being handled, such as
+/// a polkit prompt waiting on a person, still gets its answer.
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(30);
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keeps an accept error that repeats, such as running out of descriptors,
+/// from spinning the listener thread.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
+/// Reads the config file. The daemon gives `reload` the loader its poll loop
+/// reloads with, so the answer comes from the same checks.
+pub type LoadConfig = dyn Fn() -> Result<Config, Error> + Send + Sync;
 
 /// Spawn a background thread that accepts connections on the Unix domain socket
 /// and dispatches commands.
@@ -30,6 +71,7 @@ pub fn start_socket_listener(
     config: Arc<RwLock<Config>>,
     baselines: Arc<RwLock<Baselines>>,
     authority: Arc<dyn Authority>,
+    load_config: Arc<LoadConfig>,
 ) -> std::io::Result<()> {
     // Clean up stale socket from previous run
     if socket_path.exists() {
@@ -52,39 +94,259 @@ pub fn start_socket_listener(
 
     info!("control socket listening on {}", socket_path.display());
 
+    accept_connections(
+        listener,
+        peer_uid,
+        state,
+        config,
+        baselines,
+        authority,
+        load_config,
+    )
+}
+
+/// The accept loop, on a thread of its own. `uid_of` says who connected, which
+/// decides whether the connection gets a place.
+fn accept_connections(
+    listener: UnixListener,
+    mut uid_of: impl FnMut(&UnixStream) -> Option<u32> + Send + 'static,
+    state: Arc<Mutex<DaemonState>>,
+    config: Arc<RwLock<Config>>,
+    baselines: Arc<RwLock<Baselines>>,
+    authority: Arc<dyn Authority>,
+    load_config: Arc<LoadConfig>,
+) -> std::io::Result<()> {
+    let places = Arc::new(Mutex::new(Places::default()));
     std::thread::Builder::new()
         .name("socket-listener".into())
         .spawn(move || {
+            // Set while connections are turned away, so a flood logs once
+            // rather than once per connection.
+            let mut refusing = false;
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
+                        let uid = uid_of(&stream);
+                        let slot = match Slot::take(&places, uid) {
+                            Ok(slot) => slot,
+                            Err(full) => {
+                                if !refusing {
+                                    // No passwd lookup here: it can wait on
+                                    // the network, and this loop must not.
+                                    let who = uid.map_or_else(
+                                        || "an unidentified peer".to_string(),
+                                        |uid| format!("uid {uid}"),
+                                    );
+                                    warn!("control socket refusing connections ({who}): {full}");
+                                    refusing = true;
+                                }
+                                refuse(&stream, full);
+                                continue;
+                            }
+                        };
+                        refusing = false;
                         let state = Arc::clone(&state);
                         let config = Arc::clone(&config);
                         let baselines = Arc::clone(&baselines);
                         let authority = Arc::clone(&authority);
-                        std::thread::Builder::new()
+                        let load_config = Arc::clone(&load_config);
+                        let spawned = std::thread::Builder::new()
                             .name("socket-handler".into())
                             .spawn(move || {
+                                let _slot = slot;
                                 if let Err(e) = handle_connection(
                                     stream,
                                     &state,
                                     &config,
                                     &baselines,
                                     authority.as_ref(),
+                                    load_config.as_ref(),
+                                    CONNECTION_LIFETIME,
                                 ) {
                                     warn!("socket connection error: {e}");
                                 }
-                            })
-                            .ok();
+                            });
+                        if let Err(e) = spawned {
+                            error!("cannot start a socket handler thread, connection dropped: {e}");
+                        }
                     }
                     Err(e) => {
                         error!("socket accept error: {e}");
+                        std::thread::sleep(ACCEPT_ERROR_PAUSE);
                     }
                 }
             }
         })?;
 
     Ok(())
+}
+
+/// Why a connection gets no place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Full {
+    All,
+    NotRoot,
+    User,
+}
+
+impl fmt::Display for Full {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (limit, whose) = match self {
+            Full::All => (MAX_CONNECTIONS, ""),
+            Full::NotRoot => (MAX_NOT_ROOT, " for users other than root"),
+            Full::User => (MAX_PER_USER, " for one user"),
+        };
+        write!(f, "too many connections, at most {limit} at a time{whose}")
+    }
+}
+
+/// Who holds the `MAX_CONNECTIONS` places.
+#[derive(Debug, Default)]
+struct Places {
+    taken: usize,
+    not_root: usize,
+    /// The places each user other than root holds. `None` stands for every
+    /// peer whose uid cannot be read, counted as one such user. A user with
+    /// no connection left has no entry.
+    per_user: HashMap<Option<u32>, usize>,
+}
+
+impl Places {
+    /// Take a place for a peer, or say why there is none. Root may take any
+    /// place, every other peer one not kept for root and no more than its
+    /// user's share.
+    fn take(&mut self, uid: Option<u32>) -> Result<(), Full> {
+        if uid != Some(0) {
+            if self
+                .per_user
+                .get(&uid)
+                .is_some_and(|&held| held >= MAX_PER_USER)
+            {
+                return Err(Full::User);
+            }
+            if self.not_root >= MAX_NOT_ROOT {
+                return Err(Full::NotRoot);
+            }
+        }
+        if self.taken >= MAX_CONNECTIONS {
+            return Err(Full::All);
+        }
+        self.taken += 1;
+        if uid != Some(0) {
+            self.not_root += 1;
+            *self.per_user.entry(uid).or_default() += 1;
+        }
+        Ok(())
+    }
+
+    fn give_back(&mut self, uid: Option<u32>) {
+        // Saturating: a panic here, in a handler that is already unwinding,
+        // would abort the daemon.
+        self.taken = self.taken.saturating_sub(1);
+        if uid == Some(0) {
+            return;
+        }
+        self.not_root = self.not_root.saturating_sub(1);
+        if let hash_map::Entry::Occupied(mut held) = self.per_user.entry(uid) {
+            *held.get_mut() -= 1;
+            if *held.get() == 0 {
+                held.remove();
+            }
+        }
+    }
+}
+
+/// One of the `MAX_CONNECTIONS` places. The handler thread owns it, so it is
+/// given back when the handler ends, whether it returns or panics.
+struct Slot {
+    places: Arc<Mutex<Places>>,
+    uid: Option<u32>,
+}
+
+impl Slot {
+    fn take(places: &Arc<Mutex<Places>>, uid: Option<u32>) -> Result<Self, Full> {
+        places.lock().unwrap().take(uid)?;
+        Ok(Self {
+            places: Arc::clone(places),
+            uid,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.places.lock().unwrap().give_back(self.uid);
+    }
+}
+
+/// Turn a connection away with one error line. Non-blocking, so a client
+/// that does not read cannot stall the accept loop; it only loses the line.
+fn refuse(stream: &UnixStream, full: Full) {
+    let _ = stream.set_nonblocking(true);
+    let _ = write_response(stream, &Response::err(full.to_string()));
+}
+
+fn write_response(mut stream: &UnixStream, response: &Response) -> io::Result<()> {
+    let mut resp_json = serde_json::to_string(response)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
+    resp_json.push('\n');
+    stream.write_all(resp_json.as_bytes())?;
+    stream.flush()
+}
+
+/// The connection's stream, each read waiting at most `IDLE_TIMEOUT` and none
+/// starting after `until`. A client that trickles a byte at a time cannot
+/// keep its connection past the lifetime either.
+struct Deadline<'a> {
+    stream: &'a UnixStream,
+    until: Instant,
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "connection lifetime is over",
+            ));
+        }
+        self.stream.set_read_timeout(Some(left.min(IDLE_TIMEOUT)))?;
+        self.stream.read(buf)
+    }
+}
+
+/// What reading one request line found.
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    /// A line is in the buffer, without its newline.
+    Request,
+    /// The client closed the connection.
+    Closed,
+    /// More than `MAX_REQUEST_LINE` bytes and no newline.
+    TooLong,
+}
+
+/// Read one request line into `buf`. Takes at most `MAX_REQUEST_LINE + 1`
+/// bytes, so a client that never sends a newline cannot make the daemon hold
+/// more than that.
+fn read_request_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> io::Result<Line> {
+    buf.clear();
+    let read = reader
+        .by_ref()
+        .take(MAX_REQUEST_LINE as u64 + 1)
+        .read_until(b'\n', buf)?;
+    if read == 0 {
+        Ok(Line::Closed)
+    } else if buf.last() == Some(&b'\n') {
+        buf.pop();
+        Ok(Line::Request)
+    } else if buf.len() > MAX_REQUEST_LINE {
+        Ok(Line::TooLong)
+    } else {
+        // The client closed right after a last line with no newline.
+        Ok(Line::Request)
+    }
 }
 
 fn set_socket_permissions(path: &Path) -> std::io::Result<()> {
@@ -163,6 +425,12 @@ fn peer_creds<'fd>(stream: &UnixStream, pidfd: Option<BorrowedFd<'fd>>) -> Optio
     }
 }
 
+/// The uid alone, for the accept loop to give a place by. One sockopt that
+/// reads what the kernel stored at connect, so it does not wait on anything.
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    peer_creds(stream, None).map(|c| c.uid)
+}
+
 /// The peer's process as a handle, for polkit to name the subject by.
 ///
 /// `SO_PEERPIDFD` pins the process that actually connected, so there is no
@@ -230,9 +498,11 @@ fn handle_connection(
     config: &Arc<RwLock<Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     authority: &dyn Authority,
+    load_config: &LoadConfig,
+    lifetime: Duration,
 ) -> std::io::Result<()> {
-    // Set a read timeout so we don't hang forever on misbehaving clients
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let closes_at = Instant::now() + lifetime;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
 
     // Read once here: handle_request no longer has the stream to ask. The
     // pidfd is owned for the life of the connection so the borrow the creds
@@ -240,35 +510,48 @@ fn handle_connection(
     let peer_process = peer_pidfd(&stream);
     let creds = peer_creds(&stream, peer_process.as_ref().map(AsFd::as_fd));
 
-    let reader = BufReader::new(&stream);
-    let mut writer = &stream;
+    let mut reader = BufReader::new(Deadline {
+        stream: &stream,
+        until: closes_at,
+    });
+    let mut buf = Vec::with_capacity(MAX_REQUEST_LINE + 1);
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(e) => {
-                // Timeout or connection closed
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    break;
-                }
-                return Err(e);
+    loop {
+        // Deadline guards reads from the socket, not lines already buffered.
+        if Instant::now() >= closes_at {
+            break;
+        }
+        match read_request_line(&mut reader, &mut buf) {
+            Ok(Line::Request) => {}
+            Ok(Line::Closed) => break,
+            Ok(Line::TooLong) => {
+                let refusal = format!("request longer than {MAX_REQUEST_LINE} bytes");
+                let _ = write_response(&stream, &Response::err(refusal.as_str()));
+                return Err(io::Error::new(io::ErrorKind::InvalidData, refusal));
             }
-        };
+            // Silent for IDLE_TIMEOUT, or at the end of its lifetime.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(e),
+        }
 
+        let line =
+            std::str::from_utf8(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if line.trim().is_empty() {
             continue;
         }
 
-        let response = match serde_json::from_str::<Request>(&line) {
-            Ok(req) => handle_request(req, state, config, baselines, creds, authority),
+        let response = match serde_json::from_str::<Request>(line) {
+            Ok(req) => handle_request(req, state, config, baselines, creds, authority, load_config),
             Err(e) => Response::err(format!("invalid request: {e}")),
         };
-
-        let mut resp_json = serde_json::to_string(&response)
-            .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization error"}"#.to_string());
-        resp_json.push('\n');
-        writer.write_all(resp_json.as_bytes())?;
-        writer.flush()?;
+        write_response(&stream, &response)?;
     }
 
     Ok(())
@@ -368,6 +651,7 @@ fn handle_request(
     baselines: &Arc<RwLock<Baselines>>,
     creds: Option<PeerCreds<'_>>,
     authority: &dyn Authority,
+    load_config: &LoadConfig,
 ) -> Response {
     if let Some(refusal) = authorize(&req, config, creds, authority) {
         return refusal;
@@ -382,7 +666,7 @@ fn handle_request(
         Request::Arm => handle_arm(state, peer_uid),
         Request::Learn => handle_learn(state, peer_uid),
         Request::Enforce => handle_enforce(state, peer_uid),
-        Request::Reload => handle_reload(state, peer_uid),
+        Request::Reload => handle_reload(state, load_config, peer_uid),
         Request::Pair {
             window_secs,
             for_secs,
@@ -419,7 +703,7 @@ fn lid_state_key(state: LidState) -> &'static str {
 /// A disarmed daemon reports none, because its poll loop is not counting. A
 /// bus a reload switched off, or to the monitor policy, reports none either,
 /// so a grace its checker will never finish cannot show up as a countdown.
-fn pending_violation_json(st: &DaemonState, cfg: &Config, now: Instant) -> serde_json::Value {
+fn pending_violation_json(st: &DaemonState, cfg: &Config, now: BootInstant) -> serde_json::Value {
     if !st.armed {
         return serde_json::Value::Null;
     }
@@ -463,6 +747,80 @@ fn links_down(
     })
 }
 
+/// For each bus in `ipc::BUSES` order: whether the config switches it on, and
+/// whether its policy is `monitor`. USB, Thunderbolt and SD card have no
+/// policy: a change there is always a violation.
+pub(crate) fn bus_flags(cfg: &Config) -> [(bool, bool); ipc::BUSES.len()] {
+    let g = &cfg.general;
+    [
+        (g.watch_usb, false),
+        (g.watch_thunderbolt, false),
+        (g.watch_sdcard, false),
+        (g.watch_power, cfg.power.policy == PowerPolicy::Monitor),
+        (
+            g.watch_network,
+            cfg.network.policy == NetworkPolicy::Monitor,
+        ),
+        (g.watch_lid, cfg.lid.policy == LidPolicy::Monitor),
+        (g.watch_pci, cfg.pci.policy == PciPolicy::Monitor),
+        (
+            g.watch_display,
+            cfg.display.policy == DisplayPolicy::Monitor,
+        ),
+    ]
+}
+
+/// What each bus in `ipc::BUSES` order is doing. A bus with no baseline is
+/// compared against nothing, whatever its policy, so that wins over
+/// `monitor_only`.
+pub(crate) fn bus_states(cfg: &Config, bl: &Baselines) -> [BusState; ipc::BUSES.len()] {
+    let baselined = [
+        bl.usb.is_some(),
+        bl.thunderbolt.is_some(),
+        bl.sdcard.is_some(),
+        bl.power.is_some(),
+        bl.network.is_some(),
+        bl.lid.is_some(),
+        bl.pci.is_some(),
+        bl.display.is_some(),
+    ];
+    let mut states = [BusState::Off; ipc::BUSES.len()];
+    for (i, (on, monitor)) in bus_flags(cfg).into_iter().enumerate() {
+        states[i] = match (on, baselined[i], monitor) {
+            (false, _, _) => BusState::Off,
+            (true, false, _) => BusState::NoBaseline,
+            (true, true, true) => BusState::MonitorOnly,
+            (true, true, false) => BusState::Watching,
+        };
+    }
+    states
+}
+
+/// `bus_states` as the `status` response carries it.
+pub(crate) fn bus_states_json(cfg: &Config, bl: &Baselines) -> serde_json::Value {
+    ipc::BUSES
+        .iter()
+        .zip(bus_states(cfg, bl))
+        .map(|((key, _), state)| {
+            (
+                ipc::bus_state_key(key).to_string(),
+                serde_json::Value::from(state.as_str()),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// The buses the config switches on with policy `monitor`, by label.
+pub(crate) fn monitor_only_buses(cfg: &Config) -> Vec<&'static str> {
+    ipc::BUSES
+        .iter()
+        .zip(bus_flags(cfg))
+        .filter(|&(_, (on, monitor))| on && monitor)
+        .map(|((_, label), _)| *label)
+        .collect()
+}
+
 fn handle_status(
     state: &Arc<Mutex<DaemonState>>,
     config: &Arc<RwLock<Config>>,
@@ -494,14 +852,10 @@ fn handle_status(
     let st = state.lock().unwrap();
 
     let uptime_secs = st.started_at.elapsed().as_secs();
-    let disarm_remaining_secs = st.disarm_until.map(|deadline| {
-        let now = Instant::now();
-        if deadline > now {
-            (deadline - now).as_secs()
-        } else {
-            0
-        }
-    });
+    let now = BootInstant::now();
+    let disarm_remaining_secs = st
+        .disarm_until
+        .map(|deadline| deadline.saturating_duration_since(now).as_secs());
 
     let usb_devices = bl.usb.as_ref().map(|s| s.len()).unwrap_or(0);
     let thunderbolt_devices = bl.thunderbolt.as_ref().map(|s| s.len()).unwrap_or(0);
@@ -513,7 +867,6 @@ fn handle_status(
         .map(|now| links_down(now, bl.network.as_ref()));
 
     let last_poll_ms_ago = st.last_poll.map(|t| t.elapsed().as_millis() as u64);
-    let now = Instant::now();
     let pending_violation = pending_violation_json(&st, &cfg, now);
     let allowances = allowances_json(&st.allowances, now);
     let pairing_window_secs_left = st
@@ -538,9 +891,12 @@ fn handle_status(
         "lid_watching": cfg.general.watch_lid,
         "pci_watching": cfg.general.watch_pci,
         "display_watching": cfg.general.watch_display,
+        "bus_states": bus_states_json(&cfg, &bl),
         "violations_logged": st.violations_logged,
         "last_poll_ms_ago": last_poll_ms_ago,
         "dry_run": cfg.general.dry_run,
+        "sleep_ms": cfg.general.sleep_ms,
+        "kill_started": crate::kill::kill_started(),
         "pending_violation": pending_violation,
         "power_state": power_state,
         "lid_state": lid_state,
@@ -841,9 +1197,12 @@ fn handle_disarm(
         ));
     }
 
+    let Some(until) = BootInstant::now().checked_add(Duration::from_secs(timeout_secs)) else {
+        return Response::err("timeout_secs does not fit on the clock");
+    };
     let mut st = state.lock().unwrap();
     st.armed = false;
-    st.disarm_until = Some(Instant::now() + Duration::from_secs(timeout_secs));
+    st.disarm_until = Some(until);
     info!(
         "daemon disarmed for {} by {}",
         format_duration(timeout_secs),
@@ -906,9 +1265,30 @@ fn handle_enforce(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Res
     }))
 }
 
-fn handle_reload(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Response {
-    let mut st = state.lock().unwrap();
-    st.reload_pending = true;
+fn handle_reload(
+    state: &Arc<Mutex<DaemonState>>,
+    load_config: &LoadConfig,
+    peer_uid: Option<u32>,
+) -> Response {
+    // The poll loop loads the file again and can only log a failure, so the
+    // client hears about one here, before anything is scheduled.
+    if let Err(e) = load_config() {
+        error!(
+            "config reload requested by {} failed: {e}",
+            peer_label(peer_uid)
+        );
+        // The loader's message can quote a line of the file, which is
+        // normally readable by root alone.
+        let reason = if peer_uid == Some(0) {
+            e.to_string()
+        } else {
+            "the config file does not load, see the daemon log".to_string()
+        };
+        return Response::err(format!(
+            "not reloaded, the running config is unchanged: {reason}"
+        ));
+    }
+    state.lock().unwrap().reload_pending = true;
     info!("configuration reload scheduled by {}", peer_label(peer_uid));
 
     Response::ok(serde_json::json!({
@@ -918,6 +1298,30 @@ fn handle_reload(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Resp
 
 /// The pairing window cap, the same hour disarm has (B1).
 const MAX_PAIR_SECS: u64 = 3600;
+
+/// The longest expiry `--for` may set (W9).
+const MAX_FOR_SECS: u64 = 30 * 24 * 3600;
+
+/// `window_secs`, or the refusal. The CLI checks `--pair` with this too, so
+/// it refuses the same values before it sends them.
+pub(crate) fn check_window_secs(secs: u64) -> Result<u64, String> {
+    if secs > MAX_PAIR_SECS {
+        return Err(format!("window_secs must be <= {MAX_PAIR_SECS} (1 hour)"));
+    }
+    Ok(secs)
+}
+
+/// `for_secs`, or the refusal. Shared with the CLI the same way. Zero would
+/// grant something already expired.
+pub(crate) fn check_for_secs(secs: u64) -> Result<u64, String> {
+    if secs == 0 {
+        return Err("for_secs must be > 0".to_string());
+    }
+    if secs > MAX_FOR_SECS {
+        return Err(format!("for_secs must be <= {MAX_FOR_SECS} (30 days)"));
+    }
+    Ok(secs)
+}
 
 /// Whether this platform reports which monitor is attached. FreeBSD reports a
 /// display event counter with no connector data, so a display allowance could
@@ -935,13 +1339,12 @@ pub(crate) fn display_limit(id: &DeviceRef, has_identity: bool) -> Option<String
     })
 }
 
-/// `--for`, as an expiry. `Some(0)` would grant something already expired.
+/// `--for`, as an expiry.
 fn ttl(for_secs: Option<u64>) -> Result<Option<Duration>, Response> {
-    match for_secs {
-        Some(0) => Err(Response::err("for_secs must be > 0")),
-        Some(secs) => Ok(Some(Duration::from_secs(secs))),
-        None => Ok(None),
-    }
+    for_secs
+        .map(|secs| check_for_secs(secs).map(Duration::from_secs))
+        .transpose()
+        .map_err(Response::err)
 }
 
 /// `" (Kingston DataTraveler)"`, or nothing when no name is known.
@@ -950,7 +1353,7 @@ fn named(name: &Option<String>) -> String {
 }
 
 /// The active allowances as `status` reports them (D2).
-fn allowances_json(table: &AllowanceTable, now: Instant) -> serde_json::Value {
+fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Value {
     table
         .active(now)
         .map(|a| {
@@ -977,8 +1380,8 @@ fn handle_pair(
     for_secs: Option<u64>,
     peer_uid: Option<u32>,
 ) -> Response {
-    if window_secs > MAX_PAIR_SECS {
-        return Response::err(format!("window_secs must be <= {MAX_PAIR_SECS} (1 hour)"));
+    if let Err(refusal) = check_window_secs(window_secs) {
+        return Response::err(refusal);
     }
     let ttl = match ttl(for_secs) {
         Ok(ttl) => ttl,
@@ -995,10 +1398,15 @@ fn handle_pair(
         }));
     }
 
-    st.pairing = Some(PairingWindow {
-        until: Instant::now() + Duration::from_secs(window_secs),
-        ttl,
-    });
+    let Some(until) = BootInstant::now().checked_add(Duration::from_secs(window_secs)) else {
+        return Response::err("window_secs does not fit on the clock");
+    };
+    // A device admitted at the last moment of the window must still get an
+    // expiry, so refuse here rather than at admission.
+    if ttl.is_some_and(|d| until.checked_add(d).is_none()) {
+        return Response::err("for_secs does not fit on the clock");
+    }
+    st.pairing = Some(PairingWindow { until, ttl });
     info!(
         "pairing window open for {} by {}",
         format_duration(window_secs),
@@ -1041,8 +1449,10 @@ fn handle_allow_last(
     }
 
     let selector = id.selector();
-    let allowance =
-        Allowance::new(id, Grant::Promoted, Instant::now(), ttl).with_name(last.name.clone());
+    let allowance = match Allowance::new(id, Grant::Promoted, BootInstant::now(), ttl) {
+        Ok(allowance) => allowance.with_name(last.name.clone()),
+        Err(e) => return Response::err(e),
+    };
     st.allowances.add(allowance);
     info!(
         "allowed {selector}{} promoted from the last violation, asked for by {}",
@@ -1207,6 +1617,11 @@ mod tests {
         }
     }
 
+    /// The loader for every test that is not about the config file.
+    fn file_loads() -> Result<Config, Error> {
+        Ok(Config::default())
+    }
+
     /// Helper: bind a listener on a socket inside a fresh temp dir.
     /// Returns (tempdir guard, socket path, the shared state the listener mutates).
     fn start_test_listener() -> (tempfile::TempDir, PathBuf, Arc<Mutex<DaemonState>>) {
@@ -1230,6 +1645,7 @@ mod tests {
             config,
             baselines,
             authority,
+            Arc::new(file_loads),
         )
         .unwrap();
 
@@ -1395,6 +1811,63 @@ mod tests {
                 "status response is missing a boolean {key} for {label}: {data}"
             );
         }
+    }
+
+    /// `bus_states` names all eight buses over the socket. The default
+    /// config switches USB, Thunderbolt and SD card on, and the test listener
+    /// has no baselines, so those three have none.
+    #[test]
+    fn test_status_reports_a_state_for_every_bus() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+        let states = &resp["data"]["bus_states"];
+        let expected = serde_json::json!({
+            "usb": "no_baseline", "thunderbolt": "no_baseline", "sdcard": "no_baseline",
+            "power": "off", "network": "off", "lid": "off", "pci": "off", "display": "off",
+        });
+        assert_eq!(states, &expected);
+    }
+
+    /// One bus in each state. `*_watching` follows the config flag alone, so
+    /// it reads true for every bus that is on, whether or not anything is
+    /// compared; `bus_states` tells them apart.
+    #[test]
+    fn test_bus_states_tell_watching_from_monitor_only_and_off() {
+        let mut cfg = nothing_watched();
+        cfg.general.watch_usb = true;
+        cfg.general.watch_sdcard = true;
+        cfg.general.watch_power = true;
+        cfg.general.watch_network = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.general.watch_pci = true;
+        cfg.general.watch_display = true;
+        cfg.display.policy = DisplayPolicy::Kill;
+        let mut bl = empty_baselines();
+        bl.usb = Some(usb::DeviceSnapshot::from_map(Default::default()));
+        bl.power = Some(PowerState::Ac);
+        let no_nics = tempfile::tempdir().unwrap();
+        bl.network = Some(network::enumerate_interfaces_from(no_nics.path(), &[]));
+        bl.lid = Some(LidState::Open);
+        bl.pci = Some(pci::PciSnapshot::from_set(Default::default()));
+
+        let states = bus_states_json(&cfg, &bl);
+
+        assert_eq!(
+            states,
+            serde_json::json!({
+                "usb": "watching",
+                "thunderbolt": "off",
+                "sdcard": "no_baseline",
+                "power": "monitor_only",
+                "network": "watching",
+                "lid": "watching",
+                "pci": "monitor_only",
+                "display": "no_baseline",
+            })
+        );
+        assert_eq!(monitor_only_buses(&cfg), ["Power supply", "PCI"]);
     }
 
     /// The eight bus keys a `devices` response carries. The order here is the
@@ -1732,6 +2205,391 @@ mod tests {
         );
     }
 
+    /// W9: connections are capped, so clients holding them open cannot use
+    /// up the descriptors a kill needs. The one over the cap is told why and
+    /// closed at once, and a place that frees up is taken again. Every
+    /// connection here comes from the user the tests run as, whose cap is
+    /// every place for root and one user's share for anyone else.
+    #[test]
+    fn test_the_connection_over_the_cap_is_refused_until_one_closes() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let cap = if nix::unistd::geteuid().is_root() {
+            MAX_CONNECTIONS
+        } else {
+            MAX_PER_USER
+        };
+        let mut held: Vec<UnixStream> = (0..cap)
+            .map(|_| UnixStream::connect(&socket_path).unwrap())
+            .collect();
+
+        // Accepted in order, so every connection above holds a place by the
+        // time this one is accepted.
+        let over = UnixStream::connect(&socket_path).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&over);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("too many connections"),
+            "{refused}"
+        );
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "closed at once");
+
+        drop(held.pop());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resp = plugkill_core::ipc::send_request(
+                &socket_path,
+                &serde_json::json!({"command": "violations"}),
+            );
+            if matches!(&resp, Ok(r) if r["ok"] == true) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the freed place was never taken: {resp:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// With every place open to them held by users other than root, root
+    /// still gets its answer and one more user is refused. The listener is
+    /// told who connected in the order the connections are made, which is
+    /// the order it accepts them in.
+    #[test]
+    fn test_root_is_answered_while_other_users_hold_every_place_open_to_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket_path = dir.path().join("plugkill.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let mut uids = (0..MAX_NOT_ROOT)
+            .map(|n| 1000 + (n / MAX_PER_USER) as u32)
+            .chain([0, 2000]);
+        let (st, cfg, bl) = parts(false);
+        accept_connections(
+            listener,
+            move |_: &UnixStream| uids.next(),
+            st,
+            cfg,
+            bl,
+            Arc::new(FakeAuthority::refusing()),
+            Arc::new(file_loads),
+        )
+        .unwrap();
+        let _held: Vec<UnixStream> = (0..MAX_NOT_ROOT)
+            .map(|_| UnixStream::connect(&socket_path).unwrap())
+            .collect();
+
+        let status = send(&socket_path, serde_json::json!({"command": "status"}));
+        assert!(status.get("data").is_some(), "{status}");
+
+        let over = UnixStream::connect(&socket_path).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&over);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let refused: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["error"], Full::NotRoot.to_string(), "{refused}");
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "closed at once");
+    }
+
+    /// One user other than root cannot hold every place: its ninth
+    /// connection is refused, and another user still gets one.
+    #[test]
+    fn test_one_user_holds_no_more_than_its_share_of_the_places() {
+        let mut places = Places::default();
+        for _ in 0..MAX_PER_USER {
+            places.take(Some(1000)).unwrap();
+        }
+
+        assert_eq!(places.take(Some(1000)), Err(Full::User));
+        assert_eq!(places.take(Some(1001)), Ok(()));
+    }
+
+    /// With every place not kept for root held by other users, a user who
+    /// holds none is refused, root gets each place kept for it, and with all
+    /// places taken root is refused too.
+    #[test]
+    fn test_the_places_kept_for_root_go_to_root_alone() {
+        let mut places = Places::default();
+        for n in 0..MAX_NOT_ROOT {
+            places.take(Some(1000 + (n / MAX_PER_USER) as u32)).unwrap();
+        }
+
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
+        for _ in 0..KEPT_FOR_ROOT {
+            assert_eq!(places.take(Some(0)), Ok(()));
+        }
+        assert_eq!(places.take(Some(0)), Err(Full::All));
+        places.give_back(Some(0));
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
+    }
+
+    /// Root has no share of one user to run out of.
+    #[test]
+    fn test_root_may_take_every_place() {
+        let mut places = Places::default();
+        for _ in 0..MAX_CONNECTIONS {
+            assert_eq!(places.take(Some(0)), Ok(()));
+        }
+
+        assert_eq!(places.take(Some(0)), Err(Full::All));
+        assert_eq!(places.take(Some(1000)), Err(Full::All));
+    }
+
+    /// A peer whose uid cannot be read may be anyone but root: all such
+    /// peers share the places of one user, and those kept for root are not
+    /// theirs either.
+    #[test]
+    fn test_a_peer_without_a_readable_uid_counts_as_one_user_other_than_root() {
+        let mut places = Places::default();
+        for _ in 0..MAX_PER_USER {
+            places.take(None).unwrap();
+        }
+        assert_eq!(places.take(None), Err(Full::User));
+
+        for n in MAX_PER_USER..MAX_NOT_ROOT {
+            places.take(Some(1000 + (n / MAX_PER_USER) as u32)).unwrap();
+        }
+        assert_eq!(places.take(Some(2000)), Err(Full::NotRoot));
+    }
+
+    /// A place goes back with the slot that holds it, from a handler that
+    /// panics too, and the count of its user goes back with it: a user at its
+    /// share gets a place again once one connection ends, and once every
+    /// slot is gone no user has a count left.
+    #[test]
+    fn test_every_place_given_back_leaves_no_count_behind() {
+        let places = Arc::new(Mutex::new(Places::default()));
+        let mut slots: Vec<Slot> = (0..MAX_PER_USER)
+            .map(|_| Slot::take(&places, Some(1000)).unwrap())
+            .collect();
+        assert!(Slot::take(&places, Some(1000)).is_err());
+        drop(slots.pop());
+        slots.push(Slot::take(&places, Some(1000)).expect("the place went back to its user"));
+        slots.extend((0..KEPT_FOR_ROOT).map(|_| Slot::take(&places, Some(0)).unwrap()));
+        slots.extend((0..3).map(|_| Slot::take(&places, None).unwrap()));
+        let in_handler = Slot::take(&places, Some(1001)).unwrap();
+        let handler = std::thread::spawn(move || {
+            let _slot = in_handler;
+            panic!("a handler that panics still gives its place back");
+        });
+        assert!(handler.join().is_err());
+
+        drop(slots);
+
+        let left = places.lock().unwrap();
+        assert_eq!((left.taken, left.not_root), (0, 0), "{left:?}");
+        assert!(left.per_user.is_empty(), "{left:?}");
+    }
+
+    /// Every refusal starts with the same words, whichever limit it hit, and
+    /// then names that limit.
+    #[test]
+    fn test_every_refusal_says_too_many_connections_and_names_its_limit() {
+        assert_eq!(
+            Full::User.to_string(),
+            "too many connections, at most 8 at a time for one user"
+        );
+        assert_eq!(
+            Full::NotRoot.to_string(),
+            "too many connections, at most 28 at a time for users other than root"
+        );
+        assert_eq!(
+            Full::All.to_string(),
+            "too many connections, at most 32 at a time"
+        );
+    }
+
+    /// W9: bytes with no newline grew the daemon's heap until it was killed.
+    /// A line over the cap closes the connection, with the reason first.
+    #[test]
+    fn test_a_line_over_the_cap_closes_the_connection() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let mut client = UnixStream::connect(&socket_path).unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let error = client
+            .write_all(&vec![b'x'; 1 << 20])
+            .expect_err("the daemon stops reading, so a MiB cannot go through");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "closed by the daemon, not stalled: {error}"
+        );
+
+        let mut line = String::new();
+        BufReader::new(&client).read_line(&mut line).unwrap();
+        assert!(line.contains("longer than 4096 bytes"), "{line}");
+    }
+
+    /// The other half of the line cap: the daemon never holds more than it.
+    /// The whole MiB is ready to read here, the worst case for the buffer.
+    #[test]
+    fn test_an_endless_line_is_read_no_further_than_the_cap() {
+        let mut source = io::Cursor::new(vec![b'x'; 1 << 20]);
+        let mut reader = BufReader::new(&mut source);
+        let buffered = reader.capacity();
+        let mut buf = Vec::with_capacity(MAX_REQUEST_LINE + 1);
+        let allocated = buf.capacity();
+
+        let read = read_request_line(&mut reader, &mut buf).unwrap();
+
+        assert_eq!(read, Line::TooLong);
+        assert_eq!(buf.len(), MAX_REQUEST_LINE + 1);
+        assert_eq!(buf.capacity(), allocated, "the line buffer never grew");
+        drop(reader);
+        assert!(
+            source.position() as usize <= MAX_REQUEST_LINE + 1 + buffered,
+            "read {} bytes off the client",
+            source.position()
+        );
+    }
+
+    /// A client that sends a byte now and then never trips the idle timeout,
+    /// so the lifetime ends it, in the middle of a line if need be.
+    #[test]
+    fn test_a_trickling_client_is_cut_off_at_the_end_of_its_lifetime() {
+        let (server, client) = UnixStream::pair().unwrap();
+        let trickle = std::thread::spawn(move || {
+            while (&client).write_all(b"x").is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+        let mut reader = BufReader::new(Deadline {
+            stream: &server,
+            until: started + Duration::from_millis(300),
+        });
+        let mut buf = Vec::new();
+
+        let error = read_request_line(&mut reader, &mut buf).expect_err("the lifetime ends it");
+
+        // TimedOut when the deadline had passed before a read, WouldBlock when
+        // it passed during one: that read's timeout is what was left of it.
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "{error}"
+        );
+        assert!(!buf.is_empty(), "bytes kept coming the whole time");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cut off at the deadline, not later: {:?}",
+            started.elapsed()
+        );
+        drop(reader);
+        drop(server);
+        trickle.join().unwrap();
+    }
+
+    /// Each line gets its answer, the last one too when the client closes
+    /// right after it with no newline, and every answer is written with a
+    /// timeout so a client that stops reading cannot hold the thread.
+    #[test]
+    fn test_a_connection_answers_every_line_and_writes_with_a_timeout() {
+        let (st, cfg, bl) = parts(false);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let probe = server.try_clone().unwrap();
+        let handler = std::thread::spawn(move || {
+            handle_connection(
+                server,
+                &st,
+                &cfg,
+                &bl,
+                &FakeAuthority::refusing(),
+                &file_loads,
+                CONNECTION_LIFETIME,
+            )
+        });
+
+        (&client)
+            .write_all(b"{\"command\":\"violations\"}\n{\"command\":\"violations\"}")
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let answers: Vec<String> = BufReader::new(&client)
+            .lines()
+            .take(2)
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        assert!(
+            answers.iter().all(|a| a.contains("\"ok\":true")),
+            "{answers:?}"
+        );
+        assert_eq!(probe.write_timeout().unwrap(), Some(WRITE_TIMEOUT));
+        handler
+            .join()
+            .unwrap()
+            .expect("the client closing ends the connection cleanly");
+    }
+
+    /// Lines sent in one write wait in the reader's buffer, out of reach of
+    /// the deadline on the stream. The request being handled when the
+    /// lifetime ends gets its answer; the one behind it is not run.
+    #[test]
+    fn test_no_buffered_request_runs_after_the_lifetime() {
+        let (st, cfg, bl) = parts(false);
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (&client)
+            .write_all(b"{\"command\":\"violations\"}\n{\"command\":\"violations\"}\n")
+            .unwrap();
+        // The first request waits on this until the lifetime is over.
+        let held = st.lock().unwrap();
+        let handler = {
+            let st = Arc::clone(&st);
+            std::thread::spawn(move || {
+                handle_connection(
+                    server,
+                    &st,
+                    &cfg,
+                    &bl,
+                    &FakeAuthority::refusing(),
+                    &file_loads,
+                    Duration::from_millis(300),
+                )
+            })
+        };
+        std::thread::sleep(Duration::from_millis(600));
+        drop(held);
+
+        let answers: Vec<String> = BufReader::new(&client)
+            .lines()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert!(answers[0].contains("\"ok\":true"), "{answers:?}");
+        handler
+            .join()
+            .unwrap()
+            .expect("the end of the lifetime ends the connection cleanly");
+    }
+
     fn state() -> Arc<Mutex<DaemonState>> {
         Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)))
     }
@@ -1766,6 +2624,11 @@ mod tests {
             creds.uid,
             nix::unistd::geteuid().as_raw(),
             "peer credentials must be readable, or the kill gate denies everyone"
+        );
+        assert_eq!(
+            peer_uid(&server_side),
+            Some(creds.uid),
+            "the accept loop must read the uid too, or root loses its places"
         );
         // The client is this process, so its pid is ours.
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1866,7 +2729,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(!resp.ok, "{action} must be refused");
             let error = resp.error.expect("a refusal carries an error");
@@ -1890,7 +2753,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::allowing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{action} must run once allowed: {:?}", resp.error);
             assert_eq!(
@@ -1911,7 +2774,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{label} must run: {:?}", resp.error);
             assert!(
@@ -1931,7 +2794,7 @@ mod tests {
         let fake = FakeAuthority::refusing();
         assert!(st.lock().unwrap().armed, "the daemon starts armed");
 
-        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake);
+        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake, &file_loads);
 
         assert!(resp.ok, "arm stays ungated: {:?}", resp.error);
         assert!(
@@ -1955,7 +2818,7 @@ mod tests {
             let (st, cfg, bl) = parts(false);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &fake, &file_loads);
 
             assert!(resp.ok, "{label} must run: {:?}", resp.error);
             assert!(
@@ -1974,7 +2837,7 @@ mod tests {
             let (st, cfg, bl) = parts(true);
             let fake = FakeAuthority::refusing();
 
-            let resp = handle_request(req, &st, &cfg, &bl, ROOT, &fake);
+            let resp = handle_request(req, &st, &cfg, &bl, ROOT, &fake, &file_loads);
 
             assert!(resp.ok, "root must pass: {label}: {:?}", resp.error);
             assert!(fake.calls().is_empty(), "root must not be asked: {label}");
@@ -2001,6 +2864,7 @@ mod tests {
             &bl,
             no_pid,
             &fake,
+            &file_loads,
         );
 
         assert!(!resp.ok);
@@ -2165,6 +3029,61 @@ mod tests {
         );
     }
 
+    /// The relay used to poll `status` and read a learn-mode violation seen
+    /// after `enforce` as a new one. Switching to enforce queues no kill and
+    /// tells the relay nothing.
+    #[test]
+    fn test_learn_violation_then_enforce_queues_no_kill_and_sends_no_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_path = dir.path().join("notify.sock");
+        let relay = UnixListener::bind(&relay_path).unwrap();
+        relay.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.general.relay_socket = Some(relay_path);
+        let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+
+        assert!(!crate::handle_violation(
+            &st,
+            "usb",
+            "USB VIOLATION: test",
+            &cfg
+        ));
+        assert!(handle_enforce(&st, Some(0)).ok);
+
+        let s = st.lock().unwrap();
+        assert_eq!(s.mode, DaemonMode::Enforce);
+        assert_eq!(s.violations_logged, 1);
+        assert!(s.kill_pending.is_none(), "enforce queued a kill");
+        drop(s);
+        assert!(
+            matches!(relay.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the relay got a notice"
+        );
+    }
+
+    #[test]
+    fn test_status_reports_kill_started() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+        let data = resp.get("data").expect("status response has no data");
+
+        assert_eq!(data["kill_started"], crate::kill::kill_started(), "{data}");
+        assert!(data["kill_started"].is_boolean(), "{data}");
+    }
+
+    /// A relay waits for `kill_started` at least as long as the poll loop
+    /// sleeps.
+    #[test]
+    fn test_status_reports_the_poll_interval() {
+        let mut config = Config::default();
+        config.general.sleep_ms = 2500;
+        let (_dir, socket_path, _state) =
+            start_test_listener_with(config, Arc::new(FakeAuthority::refusing()));
+        let resp = send(&socket_path, serde_json::json!({"command": "status"}));
+
+        assert_eq!(resp["data"]["sleep_ms"], 2500, "{resp}");
+    }
+
     /// Authorization is checked before mode, so a non-root kill is refused as
     /// unauthorized rather than leaking whether the node is in learn mode.
     #[test]
@@ -2192,6 +3111,60 @@ mod tests {
         assert_eq!(data["disarm_until_secs"], 90);
     }
 
+    /// An hour's disarm, then the lid shut for two hours. The monotonic clock
+    /// did not move during the suspend, the boot clock did, and the daemon
+    /// re-arms on the boot clock.
+    #[test]
+    fn test_a_disarm_runs_out_across_a_suspend() {
+        let st = state();
+        let mono_before = std::time::Instant::now();
+        assert!(handle_disarm(&st, 3600, Some(1000)).ok);
+
+        let resumed = BootInstant::now()
+            .checked_add(Duration::from_secs(7200))
+            .unwrap();
+        assert!(mono_before.elapsed() < Duration::from_secs(3600));
+        assert!(st.lock().unwrap().is_disarm_expired(resumed));
+    }
+
+    #[test]
+    fn test_a_pairing_window_runs_out_across_a_suspend() {
+        let st = state();
+        let mono_before = std::time::Instant::now();
+        assert!(handle_pair(&st, 60, None, Some(1000)).ok);
+
+        let resumed = BootInstant::now()
+            .checked_add(Duration::from_secs(120))
+            .unwrap();
+        assert!(mono_before.elapsed() < Duration::from_secs(60));
+        let mut guard = st.lock().unwrap();
+        assert_eq!(
+            guard.admit_paired(usb_ref(), None, resumed, true),
+            Ok(false)
+        );
+        assert!(guard.allowances.is_empty());
+    }
+
+    /// An expiry past the end of the clock is refused with an error. It used
+    /// to panic on the socket thread while it held the state lock.
+    #[test]
+    fn test_an_expiry_that_overflows_the_clock_is_refused() {
+        let st = state();
+        seen(&st, usb_ref(), "Kingston DataTraveler");
+
+        let pair = handle_pair(&st, 60, Some(u64::MAX), Some(1000));
+        assert!(!pair.ok);
+        assert!(pair.error.unwrap().contains("for_secs"));
+
+        let allow = handle_allow_last(&st, Some(u64::MAX), Some(1000), true);
+        assert!(!allow.ok);
+        assert!(allow.error.unwrap().contains("for_secs"));
+
+        let guard = st.lock().expect("the state lock is not poisoned");
+        assert!(guard.pairing.is_none());
+        assert!(guard.allowances.is_empty());
+    }
+
     /// Power, network and lid watched under policies that can fire.
     fn kill_policies_watched() -> Config {
         let mut cfg = Config::default();
@@ -2204,9 +3177,9 @@ mod tests {
         cfg
     }
 
-    fn grace_at(now: Instant, secs: u64, reason: &str) -> Grace {
+    fn grace_at(now: BootInstant, secs: u64, reason: &str) -> Grace {
         Grace {
-            until: now + Duration::from_secs(secs),
+            until: now.checked_add(Duration::from_secs(secs)).unwrap(),
             reason: reason.to_string(),
         }
     }
@@ -2214,13 +3187,13 @@ mod tests {
     #[test]
     fn test_pending_violation_is_null_without_a_grace() {
         let st = DaemonState::new_for_test(DaemonMode::Enforce);
-        let value = pending_violation_json(&st, &kill_policies_watched(), Instant::now());
+        let value = pending_violation_json(&st, &kill_policies_watched(), BootInstant::now());
         assert!(value.is_null(), "{value}");
     }
 
     #[test]
     fn test_pending_violation_reports_the_soonest_grace() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.network_grace = Some(grace_at(now, 40, "link down on eth0"));
         st.lid_grace = Some(grace_at(now, 12, "lid closed"));
@@ -2235,7 +3208,7 @@ mod tests {
 
     #[test]
     fn test_pending_violation_is_null_while_disarmed() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(grace_at(now, 30, "AC power removed"));
         st.armed = false;
@@ -2250,7 +3223,7 @@ mod tests {
 
     #[test]
     fn test_pending_violation_ignores_an_unwatched_or_monitor_bus() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.lid_grace = Some(grace_at(now, 5, "lid closed"));
         st.network_grace = Some(grace_at(now, 8, "link down on eth0"));
@@ -2266,10 +3239,10 @@ mod tests {
 
     #[test]
     fn test_pending_violation_rounds_seconds_up() {
-        let now = Instant::now();
+        let now = BootInstant::now();
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
         st.power_grace = Some(Grace {
-            until: now + Duration::from_millis(1500),
+            until: now.checked_add(Duration::from_millis(1500)).unwrap(),
             reason: "AC power removed".to_string(),
         });
 
@@ -2376,6 +3349,7 @@ mod tests {
             bl,
             USER,
             &FakeAuthority::refusing(),
+            &file_loads,
         );
         resp.data.expect("status has data")["allowances"]
             .as_array()
@@ -2389,7 +3363,15 @@ mod tests {
         cfg: &Arc<RwLock<Config>>,
         bl: &Arc<RwLock<Baselines>>,
     ) -> Response {
-        handle_request(req, st, cfg, bl, USER, &FakeAuthority::refusing())
+        handle_request(
+            req,
+            st,
+            cfg,
+            bl,
+            USER,
+            &FakeAuthority::refusing(),
+            &file_loads,
+        )
     }
 
     /// B1 and D2: a window opens, status counts it down, and the cap is the
@@ -2511,6 +3493,60 @@ mod tests {
         assert!(!zero.ok, "an allowance that expires at once is refused");
     }
 
+    /// W9: both requests used to panic a thread on an expiry past the end of
+    /// the clock, allow_last with the state lock held. Both are refused now,
+    /// the lock is not poisoned, and the same commands within the cap work.
+    #[test]
+    fn test_an_expiry_past_the_cap_is_refused_and_the_state_stays_usable() {
+        let (_dir, socket_path, state) = start_test_listener();
+        // Something to promote, so allow_last gets as far as the expiry.
+        seen(&state, usb_ref(), "Kingston DataTraveler");
+
+        for request in [
+            serde_json::json!({"command": "allow_last", "for_secs": u64::MAX}),
+            serde_json::json!({"command": "pair", "window_secs": 60, "for_secs": u64::MAX}),
+        ] {
+            let resp = plugkill_core::ipc::send_request(&socket_path, &request)
+                .unwrap_or_else(|e| panic!("{request}: no answer: {e}"));
+            assert_eq!(resp["ok"], false, "{request}: {resp}");
+            assert!(
+                resp["error"].as_str().unwrap().contains("30 days"),
+                "{request}: the refusal names the cap: {resp}"
+            );
+        }
+
+        assert!(!state.is_poisoned(), "no handler panicked holding the lock");
+        {
+            let st = state.lock().unwrap();
+            assert!(st.allowances.is_empty(), "nothing was allowed");
+            assert!(st.pairing.is_none(), "no window was opened");
+        }
+        send(
+            &socket_path,
+            serde_json::json!({"command": "allow_last", "for_secs": MAX_FOR_SECS}),
+        );
+        send(
+            &socket_path,
+            serde_json::json!({"command": "pair", "window_secs": 60, "for_secs": MAX_FOR_SECS}),
+        );
+    }
+
+    /// The caps the daemon enforces and the CLI checks before it sends.
+    #[test]
+    fn test_for_secs_and_window_secs_have_a_cap() {
+        assert_eq!(check_for_secs(MAX_FOR_SECS), Ok(30 * 24 * 3600));
+        for over in [MAX_FOR_SECS + 1, u64::MAX] {
+            let refusal = check_for_secs(over).unwrap_err();
+            assert!(refusal.contains("<= 2592000 (30 days)"), "{refusal}");
+        }
+        assert!(check_for_secs(0).unwrap_err().contains("> 0"));
+
+        assert_eq!(check_window_secs(MAX_PAIR_SECS), Ok(3600));
+        assert_eq!(check_window_secs(0), Ok(0), "zero closes a window");
+        let refusal = check_window_secs(MAX_PAIR_SECS + 1).unwrap_err();
+        assert!(refusal.contains("<= 3600 (1 hour)"), "{refusal}");
+    }
+
     /// G6: nothing recorded, and a recorded event with no device behind it.
     #[test]
     fn test_allow_last_refuses_with_nothing_to_promote() {
@@ -2593,6 +3629,108 @@ mod tests {
             "reload and arm left the table alone: {list:?}"
         );
         assert_eq!(list[0]["selector"], "usb:1d6b:0002");
+    }
+
+    /// Mode 0600, which the loader accepts. The owner is whoever runs the test.
+    fn write_config_file(path: &Path, text: &str) {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+            .unwrap();
+    }
+
+    /// The answer to a reload of a file that does not load, for every caller
+    /// but root.
+    const SEE_THE_LOG: &str = "not reloaded, the running config is unchanged: the config file does not load, see the daemon log";
+
+    /// W10: a file that does not load is refused before anything is
+    /// scheduled, and the running config stays. Root reads the loader's
+    /// message, which can quote a line of the file; anyone else is sent to
+    /// the log. Once the file loads, the same request schedules the reload.
+    #[test]
+    fn test_a_reload_of_a_file_that_does_not_load_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_config_file(&path, "[general]\nwatch_usb = maybe\n");
+        // The daemon's loader also wants root as the owner, which only a test
+        // run as root can give the file. This one runs the same parse and
+        // checks on it.
+        let file = path.clone();
+        let load = move || -> Result<Config, Error> {
+            plugkill_core::config::parse(&std::fs::read_to_string(&file)?)
+        };
+        let expected = load().unwrap_err().to_string();
+        assert!(expected.contains("failed to parse config"), "{expected}");
+        let (st, cfg, bl) = parts(false);
+        let running = cfg.read().unwrap().clone();
+        let fake = FakeAuthority::refusing();
+
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, ROOT, &fake, &load);
+
+        assert_eq!(
+            resp.error,
+            Some(format!(
+                "not reloaded, the running config is unchanged: {expected}"
+            ))
+        );
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        assert_eq!(*cfg.read().unwrap(), running);
+
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+
+        assert_eq!(
+            resp.error.as_deref(),
+            Some(SEE_THE_LOG),
+            "no part of the loader's message may reach a caller other than root"
+        );
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        assert_eq!(*cfg.read().unwrap(), running);
+
+        write_config_file(&path, "[general]\nwatch_usb = false\n");
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, USER, &fake, &load);
+
+        assert!(resp.ok, "a file that loads was refused: {:?}", resp.error);
+        assert!(st.lock().unwrap().reload_pending);
+    }
+
+    /// The loader the daemon runs, on a file that does not parse. Run as root
+    /// the parse fails, run as anyone else the owner check does. Either way
+    /// a root caller gets that error, every other caller, one with no
+    /// readable uid too, only the pointer to the log, and nothing is
+    /// scheduled.
+    #[test]
+    fn test_reload_answers_with_the_error_of_the_daemons_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        write_config_file(&path, "[general]\nwatch_usb = maybe\n");
+        let expected = plugkill_core::config::reload(&path)
+            .unwrap_err()
+            .to_string();
+        let load = move || plugkill_core::config::reload(&path);
+        let (st, cfg, bl) = parts(false);
+        let fake = FakeAuthority::refusing();
+
+        let resp = handle_request(Request::Reload, &st, &cfg, &bl, ROOT, &fake, &load);
+
+        assert_eq!(
+            resp.error,
+            Some(format!(
+                "not reloaded, the running config is unchanged: {expected}"
+            ))
+        );
+        assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+
+        for caller in [USER, None] {
+            let resp = handle_request(Request::Reload, &st, &cfg, &bl, caller, &fake, &load);
+
+            assert_eq!(resp.error.as_deref(), Some(SEE_THE_LOG), "{caller:?}");
+            assert!(!st.lock().unwrap().reload_pending, "a reload was scheduled");
+        }
     }
 
     /// A3 and G10: the event buses have nothing to identify, so a command
@@ -2711,6 +3849,7 @@ mod tests {
             &bl,
             USER,
             &refusing,
+            &file_loads,
         );
         assert!(!resp.ok, "a refused authority stops allow_last");
         assert!(resp.error.unwrap().contains(AUTH_REQUIRED_ERROR));
@@ -2729,7 +3868,8 @@ mod tests {
                 &cfg,
                 &bl,
                 USER,
-                &allowing
+                &allowing,
+                &file_loads,
             )
             .ok
         );
@@ -2748,7 +3888,7 @@ mod tests {
             Request::RevokeAll,
         ] {
             let label = format!("{req:?}");
-            let resp = handle_request(req, &st, &cfg, &bl, USER, &never);
+            let resp = handle_request(req, &st, &cfg, &bl, USER, &never, &file_loads);
             assert!(resp.ok, "{label} is never gated: {:?}", resp.error);
         }
         assert!(
