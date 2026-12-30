@@ -1,7 +1,6 @@
 /* Every colour comes from the GTK theme, through the names theme-fallback.css
-   defines. Nothing here paints a control: the theme draws the buttons, the
-   toggles, the entries and the sidebar, and a rule that still overrides what
-   it draws says why. */
+   defines. The keys and the wells are painted here, in those colours; every
+   other control (entries, switches, drop downs, the sidebar) is the theme's. */
 
 /* The window paints nothing and the root box is the card, so the desktop
    shows behind the card's rounded corners. */
@@ -71,35 +70,116 @@ window.plugkill-dashboard {
 .dashboard button:focus:not(:focus-visible) {
   outline: none;
 }
-/* The dashboard keeps its width (WIDTH in mod.rs) under every theme, and the
-   themes pad a button that holds only a label by 16px a side. Five presets
-   share one row, and the footer shares one line between the uptime and three
-   buttons, so the sides come down here or the window grows and the uptime is
-   cut off. */
-.presets > button {
-  padding-left: 0;
-  padding-right: 0;
-}
-window.plugkill-dashboard .foot > button {
-  padding-left: 10px;
-  padding-right: 10px;
-}
-
-/* Wells: the bus grid, and the lists and controls of a settings panel. The
-   border sits inside the 5px padding the bus grid had before it, so a bus tile
-   is no narrower than its column was measured for. */
+/* Wells: the mode switch, the bus grid, and the lists and controls of a
+   settings panel are recessed into the card. The window colour darkened is
+   the well, and darkened further it is every shadow, so a light theme gets a
+   grey shadow where a dark one gets a near black one. */
+.segm,
 .well {
-  background-color: @view_bg_color;
-  border: 1px solid alpha(@window_fg_color, 0.12);
+  background-color: shade(@window_bg_color, 0.86);
   border-radius: 10px;
-  padding: 4px;
+  padding: 5px;
+  box-shadow:
+    inset 0 2px 5px alpha(shade(@window_bg_color, 0.35), 0.65),
+    inset 0 -1px 0 alpha(shade(@window_bg_color, 1.4), 0.5);
 }
 
-/* Arm now, Disarm 5 min and the editor's Reload. The theme draws them as its
-   suggested or destructive action; only the label is set here. */
+/* Keys: what sits on the card is raised and lit from the top. The face is
+   the window colour a step toward the text colour. shade() above 1 is the
+   lit side and clamps at white, so the same rule holds on a light theme.
+   Only the keys are reset: every other control stays the theme's. */
+.presets > button,
+.foot > button,
+.dashboard button.rowbtn,
+.segm > button.seg,
+.dashboard button.bigbtn {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  border-top: 1px solid transparent;
+  border-bottom: 1px solid transparent;
+  box-shadow: none;
+  text-shadow: none;
+  min-height: 0;
+  min-width: 0;
+  font-weight: 500;
+  color: inherit;
+  border-radius: 7px;
+}
+.tile,
+.presets > button,
+.foot > button,
+.dashboard button.rowbtn,
+.segm > button.seg:checked,
+.dashboard button.bigbtn {
+  background-image: linear-gradient(
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.14),
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.9)
+  );
+  border-top: 1px solid shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.55);
+  border-bottom: 1px solid shade(@window_bg_color, 0.6);
+  box-shadow: 0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55);
+}
+.presets > button:hover,
+.foot > button:hover,
+.dashboard button.rowbtn:hover,
+.settings .tile:hover {
+  background-image: linear-gradient(
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.5),
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.15)
+  );
+  border-top-color: shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.9);
+}
+/* Pressed: the drop shadow becomes an inset one, so the key sinks. */
+.presets > button:active,
+.foot > button:active,
+.dashboard button.rowbtn:active,
+.segm > button.seg:active,
+.dashboard button.bigbtn:active {
+  box-shadow: inset 0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.7);
+}
+
+.segm > button.seg {
+  color: alpha(@window_fg_color, 0.75);
+  border-radius: 6px;
+  padding: 6px;
+}
+.segm > button.seg:hover {
+  background-color: alpha(@window_fg_color, 0.11);
+}
+/* The accent keys: the selected mode and Arm now. The theme's accent is the
+   face and the theme's own colour for text on it is the label. */
+.segm > button.seg:checked,
+.dashboard button.bigbtn {
+  background-color: transparent;
+  background-image: linear-gradient(shade(@accent_bg_color, 1.1), shade(@accent_bg_color, 0.92));
+  border-top-color: shade(@accent_bg_color, 1.3);
+  color: @accent_fg_color;
+}
+.segm > button.seg:checked:hover,
+.dashboard button.bigbtn:hover {
+  background-image: linear-gradient(shade(@accent_bg_color, 1.2), shade(@accent_bg_color, 1.02));
+}
+.presets > button {
+  padding: 7px 0;
+}
+.foot > button {
+  padding: 6px 10px;
+}
+/* Arm now, Disarm 5 min and the editor's Reload. */
 .dashboard button.bigbtn {
   font-size: 12.5px;
   font-weight: 600;
+  padding: 8px 12px;
+}
+/* Disarm 5 min: a plain key under a translucent wash of the error hue, with
+   the label in the text colour, as the kill-pending box carries it. */
+.dashboard button.bigbtn.destructive-action,
+.dashboard button.bigbtn.destructive-action:hover {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.12);
+  background-image: linear-gradient(alpha(@error_color, 0.5), alpha(@error_color, 0.35));
+  border-top-color: alpha(@error_color, 0.8);
+  color: @window_fg_color;
 }
 
 /* A command the daemon did not run. Wears the disarmed form: it is a warning
@@ -144,7 +224,6 @@ window.plugkill-dashboard .foot > button {
 .tile {
   padding: 7px 8px;
   border-radius: 8px;
-  background-color: alpha(@window_fg_color, 0.05);
 }
 /* Unwatched buses stay readable, at 3:1 or more; the lamp carries the state. */
 .tile.off,
@@ -244,21 +323,17 @@ window.plugkill-dashboard .foot > button {
   color: alpha(@window_fg_color, 0.6);
 }
 
-/* A row in a panel's list answers the pointer, as the controls in it do (K4). */
-.settings .tile:hover {
-  background-color: alpha(currentColor, 0.1);
-}
-
 /* The line numbers beside a code pane: dimmer than the code, and a label of
    its own, so a selection never takes them with it (K3). */
 .settings .gutter {
   color: alpha(@window_fg_color, 0.6);
 }
 
-/* A per-row action in a panel. A row with one has to stand as tall as a row
-   without, so the button is capped to the line it sits on rather than
-   carrying the theme's own button height and padding. */
+/* A per-row action in a panel: the footer key, sized for a table row. A row
+   with one has to stand as tall as a row without, so the key is capped to the
+   line it sits on. */
 .dashboard button.rowbtn {
+  border-radius: 6px;
   padding: 0 9px;
   font-size: 11.5px;
   min-height: 18px;
