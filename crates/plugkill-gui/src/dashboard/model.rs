@@ -113,7 +113,7 @@ pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
             .iter()
             .map(|&(key, name, on)| Tile {
                 icon: bus_icon(key),
-                // "Power supply" is ellipsized beside "on battery" in a half-width tile.
+                // "Power supply" would leave no room for a reading beside it, not even "off".
                 name: if key == "power_watching" {
                     "Power"
                 } else {
