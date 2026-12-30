@@ -24,10 +24,11 @@ const BANNER: &str = concat!(
     ": kill signal relay mesh for plugkill"
 );
 
-/// How long `--trigger` waits for peer hostnames before it sends. This
-/// covers the first lookup of each hostname. A lookup that failed tries
+/// How long `--trigger` waits at most, before it sends, for the first lookup
+/// of each peer hostname to finish. The wait ends once every first lookup
+/// has finished, with an answer or without one: a lookup that failed tries
 /// again only after `resolve::FIRST_RETRY` (1 second), so the answer of that
-/// second lookup comes after the wait.
+/// second lookup would come after the wait.
 const TRIGGER_HOSTNAME_WAIT: Duration = Duration::from_secs(1);
 
 #[derive(Parser, Debug)]
@@ -273,19 +274,7 @@ fn run_trigger(
     }
 
     resolve::start(&cfg.peers);
-    let deadline = Instant::now() + TRIGGER_HOSTNAME_WAIT;
-    while cfg
-        .peers
-        .iter()
-        .flat_map(|peer| &peer.addresses)
-        .any(|address| resolve::answers().get(address).is_empty())
-    {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10).min(left));
-    }
+    wait_for_first_lookups(&cfg.peers, TRIGGER_HOSTNAME_WAIT);
     info!("sending KILL to all peers: reason={reason}");
     let (first_round, first_round_over) = sender::first_round();
     let fan = sender::FanOut::start(
@@ -323,6 +312,23 @@ fn run_trigger(
             result.acked.len() + result.timed_out.len()
         );
         false
+    }
+}
+
+/// Wait while the first lookup of any peer hostname is still running,
+/// `limit` at most.
+fn wait_for_first_lookups(peers: &[config::PeerConfig], limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while peers
+        .iter()
+        .flat_map(|peer| &peer.addresses)
+        .any(|address| resolve::answers().first_lookup_pending(address))
+    {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10).min(left));
     }
 }
 
@@ -523,54 +529,69 @@ mod tests {
         assert!(!ok);
     }
 
-    #[test]
-    fn trigger_waits_for_a_hostname_that_answers_late() {
-        let dir = tempfile::tempdir().unwrap();
-        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        peer.set_read_timeout(Some(Duration::from_millis(200)))
-            .unwrap();
-        let peer_addr = peer.local_addr().unwrap();
-        let name = format!("late-{}", peer_addr.port());
-        let (cfg, private_key, our_pubkey) =
-            trigger_config_for_address(Some(&name), dir.path().join("missing.sock"), false);
-        let answer = name.clone();
-        let recorder = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            resolve::answers()
-                .update(&answer, Ok(vec![peer_addr]))
-                .unwrap();
-        });
-        let calls = AtomicUsize::new(0);
-        let peer_had_kill = AtomicBool::new(false);
-
-        let ok = run_trigger(
-            &cfg,
-            &private_key,
-            &our_pubkey,
-            "test",
-            false,
-            false,
-            &|| {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 2048];
-                let n = peer
-                    .recv(&mut buf)
-                    .expect("the peer did not have the KILL when the power-off ran");
-                let (packet, _, _) = protocol::deserialize(&buf[..n]).unwrap();
-                assert_eq!(packet.packet_type, protocol::PacketType::Kill);
-                assert_eq!(packet.reason, "test");
-                peer_had_kill.store(true, Ordering::SeqCst);
-            },
+    /// The first lookup of `name` gives `found` after `delay`.
+    fn slow_first_lookup(
+        name: &str,
+        delay: Duration,
+        found: std::io::Result<Vec<std::net::SocketAddr>>,
+    ) -> Vec<config::PeerConfig> {
+        let (cfg, _, _) = trigger_config_for_address(Some(name), PathBuf::new(), false);
+        let found = Mutex::new(Some(found));
+        resolve::start_with(
+            &cfg.peers,
+            Arc::new(move |_: &str| {
+                let found = found.lock().unwrap().take();
+                thread::sleep(delay);
+                found.unwrap_or_else(|| Err(std::io::Error::other("asked twice")))
+            }),
         );
-        recorder.join().unwrap();
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(peer_had_kill.load(Ordering::SeqCst));
-        assert!(!ok);
+        cfg.peers
     }
 
     #[test]
-    fn trigger_gives_up_on_a_hostname_that_has_no_answer() {
+    fn trigger_waits_for_a_hostname_that_answers_late() {
+        let peer_addr = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let name = format!("late-{}", peer_addr.port());
+        let start = Instant::now();
+        let peers = slow_first_lookup(&name, Duration::from_millis(100), Ok(vec![peer_addr]));
+
+        wait_for_first_lookups(&peers, TRIGGER_HOSTNAME_WAIT);
+        let elapsed = start.elapsed();
+
+        assert_eq!(resolve::answers().get(&name), [peer_addr]);
+        assert!(elapsed >= Duration::from_millis(100), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(900), "{elapsed:?}");
+    }
+
+    #[test]
+    fn hostname_wait_ends_at_its_limit_when_a_first_lookup_does_not_finish() {
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let name = format!("never-{port}");
+        let peers = slow_first_lookup(
+            &name,
+            Duration::from_secs(10),
+            Err(std::io::Error::other("timed out")),
+        );
+        let start = Instant::now();
+
+        wait_for_first_lookups(&peers, TRIGGER_HOSTNAME_WAIT);
+        let elapsed = start.elapsed();
+
+        assert!(resolve::answers().first_lookup_pending(&name));
+        assert!(elapsed >= TRIGGER_HOSTNAME_WAIT, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// The name has no port, so its lookup fails at once.
+    #[test]
+    fn trigger_does_not_wait_for_a_hostname_whose_lookup_failed() {
         let dir = tempfile::tempdir().unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.set_read_timeout(Some(Duration::from_millis(100)))
@@ -597,8 +618,7 @@ mod tests {
 
         let elapsed = power_off_after.lock().unwrap().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
-        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
         assert!(!ok);
         let mut buf = [0u8; 2048];
         assert!(peer.recv(&mut buf).is_err(), "the peer got a KILL");
