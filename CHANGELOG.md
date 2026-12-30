@@ -14,6 +14,31 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- Learning mode switched on over the control socket ends after an hour at
+  most, the cap disarm has. That includes the Learn switch of plugkill-gui.
+  `learn` takes an optional `timeout_secs` and `plugkill --learn` an
+  optional number of seconds, both 3600 when left out, and a longer time is
+  refused. When the time is up plugkill re-captures its baselines, as when
+  a disarm runs out, switches back to enforce mode and logs a warning.
+  Running out of time never kills by itself. The cost is the same as after
+  a disarm: a device plugged in during learning mode and still connected
+  when the time is up is accepted from then on. `enforce` keeps the
+  baselines, as before. On Linux the time also runs out while the machine
+  is suspended. `status` reports the time left as `learn_remaining_secs`.
+  Learning mode started with `--learn-mode` has no limit, as before, and a
+  `learn` sent to it changes nothing.
+- NixOS module: `services.plugkill.requireAuth` is on by default. Every
+  install that does not set it asks for a password for disarm, learn,
+  reload and allowing a device after its next rebuild. With no polkit agent
+  in the session, from an ssh login that keeps its own session, or on a
+  kernel older than 6.5, a non-root caller is refused without a prompt;
+  root is never asked, so `sudo plugkill --disarm` keeps working. The
+  module asserts `security.polkit.enable` for it, so a system without
+  polkit stops building until it either sets
+  `security.polkit.enable = true` or sets
+  `services.plugkill.requireAuth = false`, and the assertion message names
+  both. The default in the config file, `require_auth = false`, has not
+  changed, so a config file written by hand keeps its meaning.
 - plugkill-gui follows the GTK theme, light or dark variant included, and
   picks up a theme change without a restart. The dashboard and the settings
   window take their colours from the theme, the status colours, the

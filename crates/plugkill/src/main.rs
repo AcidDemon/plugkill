@@ -92,7 +92,7 @@ struct Cli {
     #[arg(long)]
     no_display: bool,
 
-    /// Start in learning mode (log violations, don't kill)
+    /// Start in learning mode, with no time limit (log violations, don't kill)
     #[arg(long)]
     learn_mode: bool,
 
@@ -109,9 +109,9 @@ struct Cli {
     #[arg(long)]
     status: bool,
 
-    /// Switch daemon to learning mode
-    #[arg(long)]
-    learn: bool,
+    /// Switch daemon to learning mode, back to enforce after N seconds (default and max 3600)
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1)]
+    learn: Option<Option<u64>>,
 
     /// Switch daemon to enforce mode
     #[arg(long)]
@@ -286,8 +286,12 @@ fn main() {
         }
         return;
     }
-    if cli.learn {
-        let req = serde_json::json!({"command": "learn"});
+    if let Some(timeout_secs) = cli.learn {
+        if let Some(Err(e)) = timeout_secs.map(socket::check_learn_secs) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        let req = serde_json::json!({"command": "learn", "timeout_secs": timeout_secs});
         if let Err(e) = ipc::send_command(&cli.socket, &req, raw_json) {
             eprintln!("Error: {e}");
             std::process::exit(1);
@@ -731,18 +735,23 @@ fn main() {
     // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
         // One lock acquisition for everything this iteration reads off the
-        // shared state: the disarm-expiry re-arm, the re-baseline flag, the
-        // armed flag, and any kill a relay peer queued. handle_arm sets armed,
-        // disarm_until and rebaseline_pending together, so reading them in
-        // separate acquisitions can see an arm as armed with its re-baseline
-        // still pending and run one detection pass against the pre-disarm
-        // baseline. The guard drops here: capture_baselines below re-locks
-        // daemon_state for the power, network and lid baselines.
+        // shared state: the disarm-expiry re-arm, the learn-mode expiry, the
+        // re-baseline flag, the armed flag, and any kill a relay peer queued.
+        // handle_arm sets armed, disarm_until and rebaseline_pending together,
+        // so reading them in separate acquisitions can see an arm as armed
+        // with its re-baseline still pending and run one detection pass
+        // against the pre-disarm baseline. The learn-mode expiry sets enforce
+        // mode and the re-baseline flag together for the same reason. The
+        // guard drops here: capture_baselines below re-locks daemon_state for
+        // the power, network and lid baselines.
         let now = BootInstant::now();
         let (needs_rebaseline, is_armed, remote_kill) = {
             let mut st = daemon_state.lock().unwrap();
             if st.rearm_if_expired(now) {
                 info!("disarm timeout expired, re-arming");
+            }
+            if st.enforce_if_learn_expired(now) {
+                warn!("learning mode timeout expired: new baselines, then back to enforce mode");
             }
             // One warning per allowance as its deadline comes up, so the
             // journal says why the device is about to turn into a violation
@@ -2416,10 +2425,11 @@ impl BaselineFailures {
     }
 }
 
-/// The baseline step of a poll. A re-arm re-captures every watched bus; any
-/// other poll retries the watched buses that have no baseline, so a capture
-/// that failed on startup, re-arm or reload does not leave its bus unwatched
-/// until the next re-arm. Failures go through `failures`.
+/// The baseline step of a poll. A re-arm and the end of learn mode re-capture
+/// every watched bus; any other poll retries the watched buses that have no
+/// baseline, so a capture that failed on startup, re-arm or reload does not
+/// leave its bus unwatched until the next re-arm. Failures go through
+/// `failures`.
 fn poll_baselines(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
     config_arc: &Arc<RwLock<config::Config>>,
@@ -2431,7 +2441,7 @@ fn poll_baselines(
 ) {
     let cfg = config_arc.read().unwrap();
     if rearm {
-        info!("re-capturing baselines after re-arm");
+        info!("re-capturing baselines");
     } else if !socket::bus_states(&cfg, &baselines.read().unwrap()).contains(&BusState::NoBaseline)
     {
         return;
@@ -3009,6 +3019,39 @@ mod tests {
         assert_eq!(check("720h"), Ok(30 * 24 * 3600));
         let refusal = check("721h").unwrap_err();
         assert!(refusal.contains("30 days"), "{refusal}");
+    }
+
+    /// `--help` names the cap on `--learn` that the CLI and the daemon
+    /// enforce, and says `--learn-mode` has none.
+    #[test]
+    fn test_the_learn_help_names_the_limit() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let help = |long: &str| {
+            cmd.get_arguments()
+                .find(|arg| arg.get_long() == Some(long))
+                .and_then(|arg| arg.get_help())
+                .unwrap_or_else(|| panic!("--{long} has help text"))
+                .to_string()
+        };
+        assert!(help("learn").contains("max 3600"), "{}", help("learn"));
+        assert!(
+            help("learn-mode").contains("no time limit"),
+            "{}",
+            help("learn-mode")
+        );
+        assert_eq!(socket::check_learn_secs(3600), Ok(3600));
+        assert!(socket::check_learn_secs(3601).is_err());
+
+        let learn = |args: &[&str]| {
+            Cli::try_parse_from([&["plugkill"], args].concat())
+                .unwrap()
+                .learn
+        };
+        assert_eq!(learn(&[]), None);
+        assert_eq!(learn(&["--learn"]), Some(None));
+        assert_eq!(learn(&["--learn", "600"]), Some(Some(600)));
+        assert_eq!(learn(&["--learn", "--json"]), Some(None));
     }
 
     /// W9: a socket handler that panicked with the state lock held poisoned

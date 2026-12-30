@@ -68,12 +68,15 @@ sudo plugkill --status              # human-readable: armed, mode, uptime, devic
 sudo plugkill --status --json       # the same status as JSON
 sudo plugkill --disarm 300          # disarm for 5 minutes
 sudo plugkill --arm                 # re-arm now, re-capturing baselines
-sudo plugkill --learn               # switch to learning mode
+sudo plugkill --learn               # switch to learning mode for an hour
+sudo plugkill --learn 600           # switch to learning mode for 10 minutes
 sudo plugkill --enforce             # switch back
 sudo plugkill --reload              # reload the config without restarting
 ```
 
 There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment.
+
+Learning mode switched on over the socket has the same cap. `--learn` takes an optional number of seconds, at most 3600, and lasts 3600 without one; a longer time is refused. When the time is up, plugkill re-captures its baselines from whatever is connected at that moment, as when a disarm runs out, goes back to enforce mode and logs a warning. Running out of time never kills by itself. The cost is the same as after a disarm: a device plugged in during learning mode and still connected when the time is up is accepted from then on, and a device unplugged during it counts as new when it is plugged back in. `--enforce` ends learning mode sooner but keeps the baselines as they were, so a change from learning mode that is still there can kill on the next poll. Another `--learn` starts the time again. On Linux the time keeps running while the machine is suspended. `--status --json` shows what is left as `learn_remaining_secs`. Learning mode started with `--learn-mode` has no time limit and lasts until `--enforce`, and a `--learn` sent to it changes nothing.
 
 The protocol is line-delimited JSON, so scripting it directly works too:
 
@@ -193,7 +196,7 @@ On Wayland compositors that implement wlr-layer-shell (Hyprland, Sway, KWin) the
 
 ### Asking for a password first
 
-Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the two that let a device through, `--pair` and `--allow-last`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which also needs `security.polkit.enable`.
+Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the two that let a device through, `--pair` and `--allow-last`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which is on by default and needs `security.polkit.enable`, see NixOS below.
 
 Polkit has to know the actions before it can be asked about them, so a source install needs the action file as well. The Nix package installs it already:
 
@@ -207,7 +210,7 @@ It needs a polkit agent running in your session, the same one `pkexec` and GNOME
 
 The daemon names the caller to polkit by a pidfd, which it reads off the control socket with `SO_PEERPIDFD`. That needs Linux 6.5 or newer. On an older kernel there is no handle to name the caller with, and every gated command from a non-root caller is refused rather than falling back to a bare pid, which another process could be holding by the time polkit looks at it. Root is not affected, because root is never asked.
 
-It is off by default, and it is not a lock on the hardware: someone who knows your password still gets in, and nothing stops them from pulling the plug, which is what the kill switch is for.
+It is off by default in the config file and on by default in the NixOS module. It is not a lock on the hardware: someone who knows your password still gets in, and nothing stops them from pulling the plug, which is what the kill switch is for.
 
 ## Configuration
 
@@ -296,7 +299,7 @@ plugkill [OPTIONS]
 Daemon:
   -c, --config <PATH>       Config file [default: /etc/plugkill/config.toml]
       --dry-run             Log actions instead of executing them
-      --learn-mode          Start in learning mode
+      --learn-mode          Start in learning mode, with no time limit
       --no-usb              Disable USB monitoring
       --no-thunderbolt      Disable Thunderbolt monitoring
       --no-sdcard           Disable SD card monitoring
@@ -313,7 +316,7 @@ Client, against a running daemon:
       --json                Print client responses as JSON instead of text
       --disarm <SECONDS>    Disarm for N seconds (1-3600)
       --arm                 Re-arm and re-capture baselines
-      --learn               Switch to learning mode
+      --learn [SECONDS]     Learning mode for N seconds (default and max 3600)
       --enforce             Switch to enforce mode
       --reload              Reload the configuration
       --pair [SECONDS]      Admit the next new device (default 60, max 3600)
@@ -362,6 +365,7 @@ a portable archive cannot carry. Build it from source or run it from the flake.
       modules = [
         plugkill.nixosModules.default
         {
+          security.polkit.enable = true;
           services.plugkill = {
             enable = true;
             tray.enable = true;
@@ -390,6 +394,8 @@ a portable archive cannot carry. Build it from source or run it from the flake.
   };
 }
 ```
+
+`services.plugkill.requireAuth` is on by default, so disarm, learn, reload and allowing a device ask for a password, as described in Asking for a password first. That needs polkit, and the module refuses to build without `security.polkit.enable`, which is why the example sets it. The GNOME, Xfce and Cinnamon modules turn polkit on, and so does NetworkManager. On a machine without polkit, set either `security.polkit.enable = true` or `services.plugkill.requireAuth = false`. With `requireAuth = false` every member of `services.plugkill.socketGroup` can run those commands without a password.
 
 The module runs plugkill as a hardened systemd service: restricted capabilities, filesystem protections, no network beyond `AF_UNIX`, and a `RuntimeDirectory` for the control socket.
 
