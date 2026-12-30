@@ -22,7 +22,10 @@ change between minor versions, and any such change is listed here.
   a disarm runs out, switches back to enforce mode and logs a warning.
   Running out of time never kills by itself. The cost is the same as after
   a disarm: a device plugged in during learning mode and still connected
-  when the time is up is accepted from then on. `enforce` keeps the
+  when the time is up is accepted from then on. `learn` now lets a device
+  through just as `disarm` does, so a polkit rule of your own for
+  `net.acidnetworks.plugkill.learn` should be no looser than the one for
+  `net.acidnetworks.plugkill.disarm`. `enforce` keeps the
   baselines, as before. On Linux the time also runs out while the machine
   is suspended. `status` reports the time left as `learn_remaining_secs`.
   Learning mode started with `--learn-mode` has no limit, as before, and a
