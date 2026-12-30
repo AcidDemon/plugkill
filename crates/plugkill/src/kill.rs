@@ -1557,6 +1557,7 @@ mod tests {
         fs::write(path, vec![0u8; len]).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     fn has_no_zero_block(data: &[u8]) -> bool {
         data.chunks(4096).all(|block| block.iter().any(|&b| b != 0))
     }
