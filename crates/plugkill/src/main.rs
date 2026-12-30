@@ -717,14 +717,7 @@ fn main() {
     };
 
     let pci_baseline = if cfg.general.watch_pci {
-        let captured = match restored.pci.take() {
-            Some(snapshot) => Ok(snapshot),
-            None => {
-                let (ignore, exact) = pci_ignore(&cfg, &allowed);
-                pci::enumerate_pci(&ignore, &exact)
-            }
-        };
-        match captured {
+        match start_pci_baseline(restored.pci.take(), &cfg, &allowed, pci::enumerate_pci) {
             Ok(snapshot) => {
                 info!(
                     "PCI baseline: {} device(s) (policy: {})",
@@ -1110,6 +1103,24 @@ fn skip_allowed_at_start(
         display: g.watch_display && !from_saved.display,
     };
     skip_allowed(bl, allowed, fresh);
+}
+
+/// The PCI baseline of a start: the one the saved state gave back, or else a
+/// fresh `enumerate` that leaves out the config list and, exactly, the
+/// allowed functions, as each poll does.
+fn start_pci_baseline(
+    restored: Option<pci::PciSnapshot>,
+    cfg: &config::Config,
+    allowed: &HashSet<DeviceRef>,
+    enumerate: impl FnOnce(&[String], &HashSet<String>) -> Result<pci::PciSnapshot, Error>,
+) -> Result<pci::PciSnapshot, Error> {
+    match restored {
+        Some(snapshot) => Ok(snapshot),
+        None => {
+            let (ignore, exact) = pci_ignore(cfg, allowed);
+            enumerate(&ignore, &exact)
+        }
+    }
 }
 
 /// The mode a start runs in. The saved mode wins over `--learn-mode`: a crash
@@ -6253,6 +6264,52 @@ mod tests {
         let revoked = check_sdcard_with(|| Ok(current), &cfg, &bl, &HashSet::new())
             .expect("the card is a violation once its allowance is revoked");
         assert_eq!(revoked.id, Some(DeviceRef::SdCard(allowed_card)));
+    }
+
+    /// A start with a loaded PCI allowance and no saved PCI baseline hands the
+    /// enumerator that function as an exact selector. Taken without it, the
+    /// allowed function would sit in the baseline and stay accepted after a
+    /// revoke. With a saved baseline the bus is not read at all.
+    #[test]
+    fn test_a_start_hands_the_pci_enumerator_its_loaded_allowances_exactly() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_pci = true;
+        let (allowed_fn, neighbour) = ("0000:01:00.0".to_string(), "10000:01:00.0".to_string());
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        let allowance =
+            Allowance::new(DeviceRef::Pci(allowed_fn.clone()), Grant::Paired, now, None).unwrap();
+        st.allowances.add(allowance).unwrap();
+        let (saved, _persist) = save_and_load(&cfg, empty_baselines(), st);
+        let mut restored = daemon_state::restore_baselines(&saved, &cfg, DISPLAY_RESTORED);
+        assert!(restored.pci.is_none());
+        let allowed = start_allowances(Some(&saved), now);
+
+        let mut handed = None;
+        let baseline = start_pci_baseline(restored.pci.take(), &cfg, &allowed, |ignore, exact| {
+            handed = Some((ignore.to_vec(), exact.clone()));
+            let bus = [allowed_fn.clone(), neighbour.clone()];
+            Ok(pci::PciSnapshot::from_set(
+                bus.into_iter()
+                    .filter(|d| !exact.contains(d) && !ignore.iter().any(|ig| d.contains(ig)))
+                    .collect(),
+            ))
+        })
+        .unwrap();
+        let (ignore, exact) = handed.expect("no saved baseline, so the bus is read");
+        assert!(
+            exact.contains(&allowed_fn),
+            "the allowance goes in as exact"
+        );
+        assert!(!ignore.contains(&allowed_fn), "and not as a substring");
+        assert_eq!(baseline.devices(), &[neighbour.clone()].into());
+
+        let saved_bl = pci::PciSnapshot::from_set([allowed_fn, neighbour].into());
+        let kept = start_pci_baseline(Some(saved_bl.clone()), &cfg, &allowed, |_, _| {
+            panic!("a saved baseline is not taken again")
+        })
+        .unwrap();
+        assert_eq!(kept.devices(), saved_bl.devices());
     }
 
     /// A grace period goes on from its saved start: a lid closed 50s before
