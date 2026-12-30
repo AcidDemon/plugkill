@@ -916,9 +916,10 @@ files_to_remove = []
 # same limits apply.
 folders_to_remove = []
 # On a kill, also remove the plugkill binary, /var/log/plugkill and the
-# directory holding this config, if the config path is absolute, has no ".."
-# and that directory is named plugkill. The systemd journal and a syslog copy
-# of plugkill's output stay: see "What the journal keeps after a kill" in the
+# directory holding this config, if the path given with --config, or the
+# default path when it is omitted, is absolute, has no ".." and that
+# directory is named plugkill. The systemd journal and a syslog copy of
+# plugkill's output stay: see "What the journal keeps after a kill" in the
 # README.
 melt_self = false
 # Sync filesystems before shutdown
