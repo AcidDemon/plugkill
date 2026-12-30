@@ -1,4 +1,4 @@
-//! The config editor (B1 to B7, C1 to C3).
+//! The config editor.
 //!
 //! Every control writes into one in-memory `Config` and nothing else. The
 //! output pane emits that value as TOML and as a Nix attrset, having first
@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// A spin button's ceiling. Wider than the daemon accepts on purpose: the
-/// loader clamps silently, and the output pane says what it clamped (B6).
+/// loader clamps silently, and the output pane says what it clamped.
 const MAX_SLEEP_MS: f64 = 60_000.0;
 const MAX_GRACE_SECS: f64 = 3_600.0;
 
@@ -50,8 +50,8 @@ impl Source {
     fn markup(&self, palette: &highlight::Palette) -> String {
         match self {
             Source::Doc(lang, text) => highlight::markup(*lang, text, palette),
-            // A changed line keeps its B5 mark while it is coloured: the star
-            // is bold and the colour sits inside it (K3a).
+            // A changed line keeps its mark while it is coloured: the star
+            // is bold and the colour sits inside it.
             Source::Diff(lines) => lines
                 .iter()
                 .map(|line| {
@@ -69,7 +69,7 @@ impl Source {
 
 /// A code pane: the coloured text, the line numbers beside it, and the raw
 /// string the copy button hands over. The numbers live in a label of their
-/// own, so selecting or copying the code never picks them up (K3).
+/// own, so selecting or copying the code never picks them up.
 struct Pane {
     code: gtk::Label,
     gutter: gtk::Label,
@@ -434,7 +434,7 @@ fn policy_row<P: Copy + PartialEq + 'static>(
 }
 
 /// One whitelist or ignore list: the rows it holds, with a remove on each,
-/// and an entry with an add (B2).
+/// and an entry with an add.
 fn table(well: &gtk::Box, ctx: &Ctx, attached: &Attachments, kind: ListKind, placeholder: &str) {
     let rows = gtk::Box::new(gtk::Orientation::Vertical, 4);
     well.append(&rows);
@@ -491,7 +491,7 @@ fn table(well: &gtk::Box, ctx: &Ctx, attached: &Attachments, kind: ListKind, pla
             line.add_css_class("tile");
             let shown = label(&[]);
             // The name beside the id, so what was clicked on the devices
-            // panel is recognisable here (K1). No indent: these rows are in
+            // panel is recognisable here. No indent: these rows are in
             // config order, which says nothing about what hangs off what.
             let known = attached
                 .borrow()
@@ -600,16 +600,16 @@ impl EditorPanel {
     }
 
     /// Put one entry in the whitelist of its bus, for the devices and
-    /// violations panels (D2, E3). The name is not passed in and is never
+    /// violations panels. The name is not passed in and is never
     /// stored: the row reads it out of the devices reply, so a device that is
-    /// no longer attached says so rather than showing a name from last time
-    /// (K1). The refusal is returned rather than shown: the caller is on
+    /// no longer attached says so rather than showing a name from last time.
+    /// The refusal is returned rather than shown: the caller is on
     /// another stack page, and a notice written here would land where nobody
     /// can see it.
     ///
     /// `present` is how many devices of this identity the daemon lists. Two of
     /// one model are one entry standing for both, so a row for the second is
-    /// not a duplicate to refuse but a count to raise (K2b).
+    /// not a duplicate to refuse but a count to raise.
     pub fn add_whitelist_entry(&self, selector: &str, present: u32) -> Result<(), String> {
         let (kind, entry) = model::selector_entry(selector)?;
         let mut refused = None;
@@ -625,7 +625,7 @@ impl EditorPanel {
     }
 
     /// The same, for a hub expansion that found `count` devices of one model
-    /// behind the port (K2b). An entry already listed is raised to cover them
+    /// behind the port. An entry already listed is raised to cover them
     /// rather than refused, so a partial expansion never reports a failure.
     pub fn add_whitelist_entries(&self, selector: &str, count: u32) -> Result<(), String> {
         let (kind, entry) = model::selector_entry(selector)?;
@@ -642,7 +642,7 @@ impl EditorPanel {
     }
 
     /// `general.require_auth` out of the config the editor loaded, for the
-    /// diagnostics panel (G1). None when the file could not be read: the
+    /// diagnostics panel. None when the file could not be read: the
     /// defaults behind it are not the daemon's answer.
     pub fn require_auth(&self) -> Option<bool> {
         self.ctx
@@ -652,7 +652,7 @@ impl EditorPanel {
     }
 
     /// The whitelists as `<bus>:<identity>` selectors, so the devices panel
-    /// can mark what is already covered (D3). The edited config, not the
+    /// can mark what is already covered. The edited config, not the
     /// loaded one: an entry just added here covers the device at once.
     pub fn whitelist_selectors(&self) -> Vec<String> {
         model::selectors(&self.ctx.config.borrow())
@@ -692,7 +692,7 @@ impl Panel for EditorPanel {
             pane.recolour(palette);
         }
         // The names and the nesting the tables show come from the devices
-        // reply (K1, K2). Redrawn only when it says something new: a redraw
+        // reply. Redrawn only when it says something new: a redraw
         // every second would take a half-made click with it.
         if let Some(devices) = data.devices {
             let fresh = devices::attached(devices);
@@ -730,7 +730,7 @@ impl Panel for EditorPanel {
     }
 }
 
-/// The nine sections, in `model::SECTIONS` order (B1). The placeholder on each
+/// The nine sections, in `model::SECTIONS` order. The placeholder on each
 /// field is the daemon's own default.
 fn build_sections(root: &gtk::Box, ctx: &Ctx, attached: &Attachments) {
     let d = Config::default();
@@ -952,7 +952,7 @@ fn build_sections(root: &gtk::Box, ctx: &Ctx, attached: &Attachments) {
     table(&display, ctx, attached, ListKind::Display, "eDP-1");
 }
 
-/// `[commands]` and `[destruction]`, shown and not editable (B7).
+/// `[commands]` and `[destruction]`, shown and not editable.
 fn build_readonly(root: &gtk::Box, out: &Rc<Out>) {
     let well = section(root, "Commands and destruction (read only)");
     let why = label(&["state-detail"]);
@@ -966,7 +966,7 @@ fn build_readonly(root: &gtk::Box, out: &Rc<Out>) {
 }
 
 /// The output pane: what would be emitted, beside what was loaded, with the
-/// reload the spec asks for next to it (B4, B5, C3).
+/// reload the spec asks for next to it.
 fn build_output(root: &gtk::Box, out: &Rc<Out>, commands: &async_channel::Sender<Command>) {
     let heading = label(&["section"]);
     heading.set_label("OUTPUT");

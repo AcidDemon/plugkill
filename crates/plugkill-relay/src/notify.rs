@@ -3,7 +3,7 @@ use crate::sender::{FanOut, FanOutResult};
 use log::{error, info, warn};
 use plugkill_core::relay_notify::{self, Answer, KILL_EVENT, Notice};
 use std::fs::{self, DirBuilder, Permissions};
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -15,19 +15,38 @@ use std::time::{Duration, Instant};
 const WIRE_REASON: &str = "local_violation";
 
 /// How long after this relay sent a KILL, its own or a peer's it passed on,
-/// it acts on no other KILL. A kill notice is answered `AlreadySent` and a
-/// peer's KILL is only ACKed. The daemon starts the kill within a poll or two
-/// of the relay asking for it.
+/// it sends no other KILL. A kill notice is answered `AlreadySent`. A peer's
+/// KILL is ACKed and passed on to nobody. If the daemon's notice opened the
+/// window, the first such KILL also asks for the local kill once, in case
+/// the daemon died in its kill sequence. The daemon starts the kill within a
+/// poll or two of the relay asking for it.
 const RELAYED_COVERS: Duration = Duration::from_secs(60);
 
 /// How long one client may take to send its notice.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
 
-/// When this relay last sent a KILL, its own or a peer's it passed on, and
-/// how long that covers.
+/// When this relay last sent a KILL, its own or a peer's it passed on, how
+/// long that covers, and whether the listener has asked for the local kill
+/// in that window. The notify thread and the listener share it.
 pub struct LastRelayed {
-    started: Mutex<Option<Instant>>,
+    current: Mutex<Window>,
     window: Duration,
+}
+
+struct Window {
+    started: Option<Instant>,
+    local_kill_asked: bool,
+}
+
+/// What the listener does with a peer's KILL that has a new nonce.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PeerKill {
+    /// No window was running, and this KILL opened one.
+    KillAndPassOn,
+    /// The daemon's notice opened the running window and the listener has
+    /// not asked for the local kill in it yet.
+    KillOnly,
+    AckOnly,
 }
 
 impl Default for LastRelayed {
@@ -39,7 +58,10 @@ impl Default for LastRelayed {
 impl LastRelayed {
     pub(crate) fn with_window(window: Duration) -> Self {
         LastRelayed {
-            started: Mutex::new(None),
+            current: Mutex::new(Window {
+                started: None,
+                local_kill_asked: false,
+            }),
             window,
         }
     }
@@ -47,20 +69,42 @@ impl LastRelayed {
     /// Start a window and return true, unless one is running. Then return
     /// false and leave its start alone.
     pub fn claim(&self) -> bool {
-        let mut started = self.started.lock().unwrap();
-        if started.is_some_and(|t| t.elapsed() < self.window) {
+        let mut current = self.current.lock().unwrap();
+        if self.runs(&current) {
             return false;
         }
-        *started = Some(Instant::now());
+        *current = Window {
+            started: Some(Instant::now()),
+            local_kill_asked: false,
+        };
         true
+    }
+
+    /// [`claim`](Self::claim) for the listener, which asks for the local kill
+    /// whenever this returns other than `AckOnly`.
+    pub fn claim_for_peer(&self) -> PeerKill {
+        let mut current = self.current.lock().unwrap();
+        if !self.runs(&current) {
+            *current = Window {
+                started: Some(Instant::now()),
+                local_kill_asked: true,
+            };
+            return PeerKill::KillAndPassOn;
+        }
+        if current.local_kill_asked {
+            return PeerKill::AckOnly;
+        }
+        current.local_kill_asked = true;
+        PeerKill::KillOnly
+    }
+
+    fn runs(&self, current: &Window) -> bool {
+        current.started.is_some_and(|t| t.elapsed() < self.window)
     }
 
     #[cfg(test)]
     pub(crate) fn covers_now(&self) -> bool {
-        self.started
-            .lock()
-            .unwrap()
-            .is_some_and(|t| t.elapsed() < self.window)
+        self.runs(&self.current.lock().unwrap())
     }
 }
 
@@ -85,12 +129,9 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     }
     let meta =
         fs::symlink_metadata(dir).map_err(|e| format!("cannot stat {}: {e}", dir.display()))?;
-    if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(format!(
-            "{} must be a directory with mode 0700",
-            dir.display()
-        ));
-    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let relay_uid = unsafe { libc::geteuid() };
+    check_private_dir(dir, meta.is_dir(), meta.mode(), meta.uid(), relay_uid)?;
 
     // A socket left behind by an earlier run would make bind fail. One that
     // still takes connections belongs to a running relay and stays.
@@ -124,6 +165,24 @@ pub fn bind(path: &Path) -> Result<UnixListener, String> {
     fs::set_permissions(path, Permissions::from_mode(0o600))
         .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
     Ok(listener)
+}
+
+/// Refuse a directory that another user could enter, or that another user
+/// owns: its owner can remove the relay's socket and bind one of their own.
+fn check_private_dir(
+    dir: &Path,
+    is_dir: bool,
+    mode: u32,
+    owner: u32,
+    relay_uid: u32,
+) -> Result<(), String> {
+    if !is_dir || mode & 0o077 != 0 || owner != relay_uid {
+        return Err(format!(
+            "{} must be a directory with mode 0700 that belongs to uid {relay_uid}, the user the relay runs as",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Answer kill notices from the daemon, one at a time. Never returns.
@@ -378,15 +437,40 @@ mod tests {
         let last_relayed = LastRelayed::with_window(Duration::from_secs(1));
 
         assert!(last_relayed.claim());
-        let started = *last_relayed.started.lock().unwrap();
+        let started = last_relayed.current.lock().unwrap().started;
         thread::sleep(Duration::from_millis(10));
         assert!(!last_relayed.claim());
-        assert_eq!(*last_relayed.started.lock().unwrap(), started);
+        assert_eq!(last_relayed.current.lock().unwrap().started, started);
 
         // At least 1.11 s after the first claim, so its window has closed.
         thread::sleep(Duration::from_millis(1100));
         assert!(last_relayed.claim());
-        assert!(*last_relayed.started.lock().unwrap() > started);
+        assert!(last_relayed.current.lock().unwrap().started > started);
+    }
+
+    #[test]
+    fn peer_kill_asks_once_in_a_window_the_notice_opened() {
+        let last_relayed = LastRelayed::with_window(Duration::from_secs(1));
+
+        assert!(last_relayed.claim());
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::KillOnly);
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::AckOnly);
+
+        // At least 1.1 s after the claim, so its window has closed.
+        thread::sleep(Duration::from_millis(1100));
+        assert!(last_relayed.claim());
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::KillOnly);
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::AckOnly);
+    }
+
+    #[test]
+    fn peer_kill_does_not_ask_again_in_a_window_the_listener_opened() {
+        let last_relayed = LastRelayed::default();
+
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::KillAndPassOn);
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::AckOnly);
+        assert!(!last_relayed.claim());
+        assert_eq!(last_relayed.claim_for_peer(), PeerKill::AckOnly);
     }
 
     #[test]
@@ -427,6 +511,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
         dir
+    }
+
+    #[test]
+    fn directory_of_another_user_is_refused() {
+        let dir = Path::new("/run/plugkill-relay");
+
+        let err = check_private_dir(dir, true, 0o40700, 1000, 0).unwrap_err();
+
+        assert!(err.contains("/run/plugkill-relay"), "{err}");
+        assert!(err.contains("belongs to uid 0"), "{err}");
+        assert!(check_private_dir(dir, true, 0o40700, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn bind_accepts_a_private_directory_the_relays_user_made() {
+        let dir = private_dir();
+
+        assert!(bind(&dir.path().join("notify.sock")).is_ok());
     }
 
     #[test]

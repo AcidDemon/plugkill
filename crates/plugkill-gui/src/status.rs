@@ -1,14 +1,14 @@
 //! The daemon's status response as the GUI reads it, and the single state the
 //! tray and the dashboard both show.
 
-use plugkill_core::ipc;
+use plugkill_core::ipc::{self, BusState, StatusFacts};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// A poll loop this far behind is treated as stuck: longer than the largest
-/// allowed `sleep_ms` (10 s) plus a slow detection pass.
-pub const STALL_MS: u64 = 30_000;
+/// The state `plugkill --status` prints as well, under the tray's name for it.
+pub use plugkill_core::ipc::Protection as TrayState;
+pub use plugkill_core::ipc::STALL_MS;
 
 /// A grace period the daemon is waiting out.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -63,15 +63,46 @@ pub struct Status {
 
 impl Status {
     /// Every bus in `ipc::BUSES` order: its status key, its display name, and
-    /// whether the daemon watches it.
+    /// whether the daemon watches it. Watched means its `bus_states` value is
+    /// `watching`; a daemon that sends no `bus_states` has only the config
+    /// flag to go by.
     pub fn buses(&self) -> Vec<(&'static str, &'static str, bool)> {
         ipc::BUSES
             .iter()
             .map(|&(key, name)| {
-                let watched = self.rest.get(key).and_then(|v| v.as_bool()) == Some(true);
+                let watched = match self.bus_state(key) {
+                    Some(state) => state == BusState::Watching,
+                    None => self.rest.get(key).and_then(|v| v.as_bool()) == Some(true),
+                };
                 (key, name, watched)
             })
             .collect()
+    }
+
+    /// What the daemon says the bus at `key`, an `ipc::BUSES` key, is doing.
+    pub fn bus_state(&self, key: &str) -> Option<BusState> {
+        BusState::of(self.rest.get("bus_states"), key)
+    }
+}
+
+impl<'a> From<&'a Status> for StatusFacts<'a> {
+    fn from(s: &'a Status) -> Self {
+        Self {
+            armed: s.armed,
+            disarm_remaining_secs: s.disarm_remaining_secs,
+            last_poll_ms_ago: s.last_poll_ms_ago,
+            mode: &s.mode,
+            dry_run: s.dry_run,
+            pending: s
+                .pending_violation
+                .as_ref()
+                .map(|p| (p.bus.as_str(), p.reason.as_str(), p.secs_left)),
+            pairing_window_secs_left: s
+                .rest
+                .get("pairing_window_secs_left")
+                .and_then(|v| v.as_u64()),
+            bus_states: s.rest.get("bus_states"),
+        }
     }
 }
 
@@ -160,108 +191,6 @@ pub type Violations = Vec<Violation>;
 /// The `buses` object of a `devices` response, keyed by short bus name
 /// (`usb`, `lid`, ...). A missing key reads as not watched.
 pub type Devices = HashMap<String, BusDevices>;
-
-/// What the tray icon, the menu and the dashboard show. Exactly one applies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrayState {
-    /// No answer on the socket, or (`stalled`) the poll loop has stopped.
-    Down {
-        stalled: bool,
-    },
-    Disarmed {
-        secs_left: u64,
-    },
-    /// Enforce mode, not a dry run, and a grace period is running: the machine
-    /// goes down when it ends.
-    KillPending {
-        bus: String,
-        reason: String,
-        secs_left: u64,
-    },
-    DryRun,
-    Learning,
-    Armed,
-}
-
-impl TrayState {
-    /// Precedence follows the design: down, disarmed, stalled, kill pending,
-    /// dry run, learning, armed. Disarmed comes before stalled because the
-    /// daemon stops updating `last_poll` while disarmed.
-    pub fn from_status(status: Option<&Status>) -> TrayState {
-        let Some(s) = status else {
-            return TrayState::Down { stalled: false };
-        };
-        if !s.armed {
-            return TrayState::Disarmed {
-                secs_left: s.disarm_remaining_secs.unwrap_or(0),
-            };
-        }
-        if s.last_poll_ms_ago.is_some_and(|ms| ms > STALL_MS) {
-            return TrayState::Down { stalled: true };
-        }
-        if s.mode == "enforce"
-            && !s.dry_run
-            && let Some(p) = &s.pending_violation
-        {
-            return TrayState::KillPending {
-                bus: p.bus.clone(),
-                reason: p.reason.clone(),
-                secs_left: p.secs_left,
-            };
-        }
-        if s.dry_run {
-            return TrayState::DryRun;
-        }
-        if s.mode == "learn" {
-            return TrayState::Learning;
-        }
-        TrayState::Armed
-    }
-
-    /// A short title and one line of detail, shared by the menu header, the
-    /// tooltip and the dashboard header.
-    pub fn title_and_detail(&self, status: Option<&Status>) -> (String, String) {
-        match self {
-            TrayState::Down { stalled: false } => (
-                "Daemon not running".into(),
-                "no answer on the control socket".into(),
-            ),
-            TrayState::Down { stalled: true } => (
-                "Daemon not polling".into(),
-                "the socket answers but the poll loop has stopped".into(),
-            ),
-            TrayState::Disarmed { secs_left } => (
-                "Disarmed".into(),
-                format!("re-arms in {}", ipc::format_duration(*secs_left)),
-            ),
-            TrayState::KillPending {
-                reason, secs_left, ..
-            } => (format!("Kill in {secs_left} s"), reason.clone()),
-            TrayState::DryRun => (
-                "Dry run".into(),
-                "violations are logged, nothing is killed".into(),
-            ),
-            TrayState::Learning => {
-                let detail = match status.map_or(0, |s| s.violations_logged) {
-                    0 => "not killing anything".to_string(),
-                    1 => "1 violation logged".to_string(),
-                    n => format!("{n} violations logged"),
-                };
-                ("Learning".into(), detail)
-            }
-            TrayState::Armed => ("Armed".into(), "enforce mode".into()),
-        }
-    }
-
-    /// States a person should look at: nothing is protecting the machine, or
-    /// it is about to go down.
-    pub fn needs_attention(&self) -> bool {
-        matches!(
-            self,
-            TrayState::Down { .. } | TrayState::Disarmed { .. } | TrayState::KillPending { .. }
-        )
-    }
-}
 
 /// How long the daemon has been up, for the places that only need the scale:
 /// seconds while it is younger than a minute, then minutes, hours and days.
@@ -480,111 +409,114 @@ mod tests {
         assert!(status(serde_json::json!({})).config_path.is_empty());
     }
 
+    /// The tray's state for one reply per state, read through the tray's own
+    /// parsing, and the same state `--status` derives from the same JSON.
     #[test]
-    fn test_from_status_without_an_answer_is_down() {
+    fn test_tray_state_for_one_reply_per_state() {
+        let pending = serde_json::json!({"bus": "lid", "reason": "lid closed", "secs_left": 4});
+        let cases = [
+            (
+                serde_json::json!({"armed": false, "disarm_remaining_secs": 252, "last_poll_ms_ago": 90000}),
+                TrayState::Disarmed { secs_left: 252 },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 45000}),
+                TrayState::Down { stalled: true },
+            ),
+            // A dead poll thread leaves the grace record standing, so both
+            // arrive together: the frozen countdown must not win.
+            (
+                serde_json::json!({"last_poll_ms_ago": 90000, "pending_violation": pending}),
+                TrayState::Down { stalled: true },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "pending_violation": pending}),
+                TrayState::KillPending {
+                    bus: "lid".into(),
+                    reason: "lid closed".into(),
+                    secs_left: 4,
+                },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "dry_run": true, "pending_violation": pending}),
+                TrayState::DryRun,
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "mode": "learn", "pending_violation": pending}),
+                TrayState::Learning,
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "pairing_window_secs_left": 42}),
+                TrayState::Pairing { secs_left: 42 },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "mode": "learn", "pairing_window_secs_left": 42}),
+                TrayState::Learning,
+            ),
+            (
+                serde_json::json!({
+                    "last_poll_ms_ago": 180, "pairing_window_secs_left": 42,
+                    "bus_states": {"pci": "monitor_only"}
+                }),
+                TrayState::Pairing { secs_left: 42 },
+            ),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "bus_states": {"pci": "monitor_only"}}),
+                TrayState::Degraded {
+                    buses: vec![("PCI", BusState::MonitorOnly)],
+                },
+            ),
+            (
+                serde_json::json!({"bus_states": {"usb": "no_baseline"}}),
+                TrayState::Degraded {
+                    buses: vec![("USB", BusState::NoBaseline)],
+                },
+            ),
+            (serde_json::json!({}), TrayState::Starting),
+            (
+                serde_json::json!({"last_poll_ms_ago": 180, "bus_states": {"usb": "watching"}}),
+                TrayState::Armed,
+            ),
+        ];
+        for (extra, expected) in cases {
+            let s = status(extra.clone());
+            let mut json = serde_json::json!({"armed": true, "mode": "enforce"});
+            json.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(TrayState::from_status(Some(&s)), expected, "{extra}");
+            assert_eq!(StatusFacts::from(&s), StatusFacts::from(&json), "{extra}");
+        }
         assert_eq!(
-            TrayState::from_status(None),
+            TrayState::from_status(None::<&Status>),
             TrayState::Down { stalled: false }
         );
     }
 
+    /// The flags say what the config asks for, `bus_states` what the daemon
+    /// does. A bus `bus_states` leaves out falls back to its flag.
     #[test]
-    fn test_from_status_disarmed_wins_over_a_stale_poll() {
+    fn test_buses_read_bus_states_before_the_flags() {
         let s = status(serde_json::json!({
-            "armed": false, "disarm_remaining_secs": 252, "last_poll_ms_ago": 90000
+            "usb_watching": true, "pci_watching": true, "display_watching": true,
+            "bus_states": {"usb": "watching", "pci": "monitor_only", "lid": "off"}
         }));
-        assert_eq!(
-            TrayState::from_status(Some(&s)),
-            TrayState::Disarmed { secs_left: 252 }
-        );
+        let watched: Vec<&str> = s.buses().iter().filter(|b| b.2).map(|b| b.1).collect();
+        assert_eq!(watched, ["USB", "Display"]);
+        assert_eq!(s.bus_state("pci_watching"), Some(BusState::MonitorOnly));
+        assert_eq!(s.bus_state("display_watching"), None);
     }
 
+    /// An older daemon sends no `bus_states`: the flags decide, as before,
+    /// and a bus they switch on never reads as degraded.
     #[test]
-    fn test_from_status_stale_poll_is_down_stalled() {
-        let s = status(serde_json::json!({"last_poll_ms_ago": 45000}));
-        assert_eq!(
-            TrayState::from_status(Some(&s)),
-            TrayState::Down { stalled: true }
-        );
-        // A dead poll thread leaves the grace record standing, so both arrive
-        // together: the frozen countdown must not win over "not polling".
+    fn test_a_reply_without_bus_states_reads_as_before() {
         let s = status(serde_json::json!({
-            "last_poll_ms_ago": 90000,
-            "pending_violation": {"bus": "power", "reason": "AC power removed", "secs_left": 7}
+            "last_poll_ms_ago": 180, "usb_watching": true, "pci_watching": true
         }));
-        assert_eq!(
-            TrayState::from_status(Some(&s)),
-            TrayState::Down { stalled: true }
-        );
-    }
-
-    #[test]
-    fn test_from_status_enforce_with_a_grace_is_kill_pending() {
-        let s = status(serde_json::json!({
-            "pending_violation": {"bus": "power", "reason": "AC power removed", "secs_left": 23}
-        }));
-        assert_eq!(
-            TrayState::from_status(Some(&s)),
-            TrayState::KillPending {
-                bus: "power".into(),
-                reason: "AC power removed".into(),
-                secs_left: 23
-            }
-        );
-    }
-
-    #[test]
-    fn test_from_status_a_grace_in_learn_mode_or_dry_run_is_not_a_kill() {
-        let pending = serde_json::json!({"bus": "lid", "reason": "lid closed", "secs_left": 4});
-        let learn = status(serde_json::json!({"mode": "learn", "pending_violation": pending}));
-        let dry = status(serde_json::json!({"dry_run": true, "pending_violation": pending}));
-        assert_eq!(TrayState::from_status(Some(&learn)), TrayState::Learning);
-        assert_eq!(TrayState::from_status(Some(&dry)), TrayState::DryRun);
-    }
-
-    #[test]
-    fn test_from_status_plain_enforce_is_armed() {
-        let s = status(serde_json::json!({"last_poll_ms_ago": 180}));
+        let watched: Vec<&str> = s.buses().iter().filter(|b| b.2).map(|b| b.1).collect();
+        assert_eq!(watched, ["USB", "PCI"]);
+        assert_eq!(s.bus_state("pci_watching"), None);
         assert_eq!(TrayState::from_status(Some(&s)), TrayState::Armed);
-    }
-
-    #[test]
-    fn test_title_and_detail_wording() {
-        let learning = status(serde_json::json!({"mode": "learn", "violations_logged": 3}));
-        assert_eq!(
-            TrayState::Learning.title_and_detail(Some(&learning)),
-            ("Learning".to_string(), "3 violations logged".to_string())
-        );
-        assert_eq!(
-            TrayState::Disarmed { secs_left: 252 }.title_and_detail(None),
-            ("Disarmed".to_string(), "re-arms in 4m 12s".to_string())
-        );
-        let pending = TrayState::KillPending {
-            bus: "power".into(),
-            reason: "AC power removed".into(),
-            secs_left: 23,
-        };
-        assert_eq!(
-            pending.title_and_detail(None),
-            ("Kill in 23 s".to_string(), "AC power removed".to_string())
-        );
-    }
-
-    #[test]
-    fn test_needs_attention_only_when_unprotected_or_about_to_kill() {
-        assert!(TrayState::Down { stalled: false }.needs_attention());
-        assert!(TrayState::Down { stalled: true }.needs_attention());
-        assert!(TrayState::Disarmed { secs_left: 1 }.needs_attention());
-        assert!(
-            TrayState::KillPending {
-                bus: "power".into(),
-                reason: "AC power removed".into(),
-                secs_left: 5
-            }
-            .needs_attention()
-        );
-        assert!(!TrayState::Armed.needs_attention());
-        assert!(!TrayState::Learning.needs_attention());
-        assert!(!TrayState::DryRun.needs_attention());
     }
 }

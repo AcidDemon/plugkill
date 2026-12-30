@@ -27,7 +27,7 @@ impl std::fmt::Display for DaemonMode {
 }
 
 /// Device name lookup maps for human-readable violation messages.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceNames {
     /// USB vendor:product → product name
     pub usb: HashMap<(String, String), String>,

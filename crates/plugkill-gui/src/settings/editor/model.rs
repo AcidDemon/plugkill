@@ -1,6 +1,6 @@
 //! The editor's pure part: what it opens on, what it would emit, and the
 //! difference between the two. No GTK, no writing, and the only file it
-//! touches is the config it reads (C2).
+//! touches is the config it reads.
 
 use plugkill_core::allowances::DeviceRef;
 use plugkill_core::config::{
@@ -8,7 +8,7 @@ use plugkill_core::config::{
 };
 use std::collections::HashMap;
 
-/// The editor's sections, top to bottom (B1). Each one carries the switches
+/// The editor's sections, top to bottom. Each one carries the switches
 /// and fields of its config section; the per-bus watch flags live with their
 /// bus rather than all together in General, which is where the config keeps
 /// them.
@@ -26,7 +26,7 @@ pub const SECTIONS: [&str; 9] = [
 
 /// The config the window opened on, and the line that says where it came
 /// from. A config that cannot be read opens on the defaults and says so,
-/// rather than showing an empty config as the truth (C2).
+/// rather than showing an empty config as the truth.
 pub struct Loaded {
     pub config: Config,
     pub origin: String,
@@ -36,7 +36,7 @@ pub struct Loaded {
     pub read: bool,
 }
 
-/// Read the file the daemon reported in `status` (C1). Never writes, and
+/// Read the file the daemon reported in `status`. Never writes, and
 /// never fails: anything that goes wrong becomes the origin line.
 pub fn load(path: &str) -> Loaded {
     let defaults = |origin: String| Loaded {
@@ -139,7 +139,7 @@ fn normalise(kind: ListKind, text: &str) -> Result<String, String> {
 }
 
 /// Add one entry that stands for `n` devices of the same model, for a hub
-/// expansion (K2b). An entry the config already holds is not a failure here,
+/// expansion. An entry the config already holds is not a failure here,
 /// it is raised to cover `n` instances: the daemon allows that many by the
 /// summed `count`, so without the raise the second device still kills.
 /// `list_add` keeps refusing a duplicate, because a person typing one twice
@@ -167,7 +167,7 @@ pub fn list_add_instances(
 }
 
 /// Cover one more device of a model, for a row a panel offered because the
-/// whitelist does not reach that device yet (K2b). A USB entry the config
+/// whitelist does not reach that device yet. A USB entry the config
 /// already holds is raised by one instance rather than refused: the daemon
 /// allows devices of a model by the entry's summed `count`, so the second
 /// receiver only stops being a violation once the entry says two. `present`
@@ -199,7 +199,7 @@ pub fn list_cover_one(
 
 /// Add one entry, typed or handed over by another panel. Only the shapes the
 /// config cannot store are refused here; everything else is left to the
-/// daemon's own loader, which B6 runs before any output is shown.
+/// daemon's own loader, which runs before any output is shown.
 pub fn list_add(config: &mut Config, kind: ListKind, text: &str) -> Result<String, String> {
     let entry = normalise(kind, text)?;
     if list_entries(config, kind).iter().any(|(e, _)| *e == entry) {
@@ -274,7 +274,7 @@ pub fn selector_entry(selector: &str) -> Result<(ListKind, String), String> {
 }
 
 /// The `<bus>:<identity>` selector one row of a table stands for, the inverse
-/// of `selector_entry`, so a row can be looked up in the devices reply (K1).
+/// of `selector_entry`, so a row can be looked up in the devices reply.
 /// None for the two lists that name no device: a network interface and a
 /// display connector are not identities any listing carries.
 ///
@@ -291,8 +291,7 @@ pub fn entry_selector(kind: ListKind, entry: &str) -> Option<String> {
     Some(format!("{bus}:{entry}"))
 }
 
-/// One line of the side by side view, marked when the other side has no such
-/// line (B5).
+/// One line of the side by side view, marked when the other side has no such line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub text: String,
@@ -334,7 +333,7 @@ fn diff(left: &str, right: &str) -> (Vec<Line>, Vec<Line>) {
 }
 
 /// What the output pane shows. On `error` nothing else is filled: a config the
-/// daemon would reject is never offered as output (B6).
+/// daemon would reject is never offered as output.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Output {
     pub toml: String,
@@ -417,7 +416,7 @@ pub const UNREAD_READONLY: &str =
     "Kill commands and shredding: unknown, the config file could not be read.";
 
 /// The whitelists and ignore lists as `<bus>:<identity>` selectors, for the
-/// devices panel to mark what is already covered (D3). The ids are emitted
+/// devices panel to mark what is already covered. The ids are emitted
 /// exactly as the config holds them: the daemon matches them verbatim too
 /// (plugkill/src/main.rs build_usb_whitelist), so normalising here would
 /// report a dead entry as covering a device.
@@ -450,7 +449,7 @@ pub fn selectors(config: &Config) -> Vec<String> {
     out
 }
 
-/// `[commands]` and `[destruction]` as text, for the read-only section (B7).
+/// `[commands]` and `[destruction]` as text, for the read-only section.
 /// They come from the loaded config, because nothing on screen can change
 /// them.
 pub fn readonly_text(config: &Config) -> String {
@@ -489,6 +488,10 @@ pub fn readonly_text(config: &Config) -> String {
             .as_ref()
             .map_or(String::new(), |s| format!(" ({s})")),
     ));
+    out.push_str(&match d.deadline_secs {
+        0 => "\nKill deadline: off".to_string(),
+        s => format!("\nKill deadline: powers off {s} s after a kill starts"),
+    });
     out
 }
 
@@ -671,7 +674,7 @@ mod tests {
     #[test]
     fn test_a_table_row_names_the_selector_it_came_from() {
         // The devices reply is keyed by selector, so a row has to reach it by
-        // the same string it arrived as (K1).
+        // the same string it arrived as.
         for selector in [
             "usb:1d6b:0002",
             "thunderbolt:0001-1234",
@@ -823,5 +826,23 @@ mod tests {
         let text = readonly_text(&c);
         assert!(text.contains("/sbin/poweroff -f"), "{text}");
         assert!(text.contains("Files shredded: /root/secret"));
+    }
+
+    #[test]
+    fn test_the_read_only_section_ends_with_the_kill_deadline() {
+        let mut c = Config::default();
+        assert_eq!(
+            readonly_text(&c).lines().last(),
+            Some("Kill deadline: powers off 30 s after a kill starts")
+        );
+
+        c.destruction.deadline_secs = 0;
+        assert_eq!(readonly_text(&c).lines().last(), Some("Kill deadline: off"));
+
+        c.destruction.deadline_secs = 45;
+        assert_eq!(
+            readonly_text(&c).lines().last(),
+            Some("Kill deadline: powers off 45 s after a kill starts")
+        );
     }
 }

@@ -71,7 +71,7 @@ impl ksni::Tray for PlugkillTray {
     }
 
     fn title(&self) -> String {
-        let (title, _) = self.state.title_and_detail(self.status.as_ref());
+        let (title, _) = self.state.title_and_detail();
         format!("plugkill: {title}")
     }
 
@@ -92,7 +92,7 @@ impl ksni::Tray for PlugkillTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let (title, detail) = self.state.title_and_detail(self.status.as_ref());
+        let (title, detail) = self.state.title_and_detail();
         let mut lines = vec![detail];
         if let Some(s) = &self.status {
             let buses = s.buses();
@@ -355,6 +355,11 @@ mod tests {
             },
             TrayState::DryRun,
             TrayState::Learning,
+            TrayState::Pairing { secs_left: 42 },
+            TrayState::Degraded {
+                buses: vec![("PCI", plugkill_core::ipc::BusState::MonitorOnly)],
+            },
+            TrayState::Starting,
             TrayState::Armed,
         ];
         let mut keys = Vec::new();
@@ -369,6 +374,55 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), MENU_ICONS.len(), "unused icons: {keys:?}");
+    }
+
+    /// Learn mode and a bus that only logs are states a person should see,
+    /// with the reason in the tooltip. Only armed sits quietly.
+    #[test]
+    fn test_learning_and_a_monitor_only_bus_ask_for_attention() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut tray = PlugkillTray::new(String::new(), tx);
+        let mut show = |data: serde_json::Value| {
+            let s: Status = serde_json::from_value(data).unwrap();
+            tray.state = TrayState::from_status(Some(&s));
+            tray.status = Some(s);
+            (
+                ksni::Tray::status(&tray),
+                ksni::Tray::icon_name(&tray),
+                ksni::Tray::tool_tip(&tray),
+            )
+        };
+
+        let (status, icon, tip) = show(serde_json::json!({
+            "armed": true, "mode": "learn", "last_poll_ms_ago": 180, "usb_watching": true
+        }));
+        assert!(matches!(status, ksni::Status::NeedsAttention));
+        assert_eq!(icon, "plugkill-learning-symbolic");
+        assert_eq!(tip.title, "plugkill: Learning");
+        assert_eq!(
+            tip.description,
+            "violations are logged, nothing is killed\nWatching 1 of 8: USB\nUp 0s"
+        );
+
+        let (status, icon, tip) = show(serde_json::json!({
+            "armed": true, "mode": "enforce", "last_poll_ms_ago": 180,
+            "usb_watching": true, "pci_watching": true,
+            "bus_states": {"usb": "watching", "pci": "monitor_only"}
+        }));
+        assert!(matches!(status, ksni::Status::NeedsAttention));
+        assert_eq!(icon, "plugkill-learning-symbolic");
+        assert_eq!(tip.title, "plugkill: Degraded");
+        assert_eq!(
+            tip.description,
+            "changes on PCI are only logged\nWatching 1 of 8: USB\nUp 0s"
+        );
+
+        let (status, icon, _) = show(serde_json::json!({
+            "armed": true, "mode": "enforce", "last_poll_ms_ago": 180,
+            "usb_watching": true, "bus_states": {"usb": "watching"}
+        }));
+        assert!(matches!(status, ksni::Status::Active));
+        assert_eq!(icon, "plugkill-armed-symbolic");
     }
 
     #[test]
