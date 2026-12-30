@@ -160,7 +160,7 @@ Right click, closed and with the bus list open. The green dot marks a watched bu
 |---|---|
 | ![The tray menu](assets/screenshots/tray-menu.png) | ![The Watching submenu, listing every bus with its reading](assets/screenshots/tray-menu-watching.png) |
 
-The dashboard shots come from headless sway under GTK's built-in dark theme (`GTK_THEME=Adwaita:dark`) and the menu shots from Hyprland with waybar, all against the test daemon in `crates/plugkill-gui/examples/fake_daemon.rs`, which is why every bus has the same reading in each. The menu is drawn by the panel, so it takes the desktop's own theme, down to the transparency, and it opens the submenu on whichever side has room.
+The dashboard shots come from headless sway under GTK's built-in dark theme (`GTK_THEME=Adwaita:dark`) and the menu shots from Hyprland with waybar, all against the test daemon in `crates/plugkill-gui/examples/fake_daemon.rs`, which is why the device counts are the same in each. The menu is drawn by the panel, so it takes the desktop's own theme, down to the transparency, and it opens the submenu on whichever side has room.
 
 The dashboard and the settings window follow the GTK theme, its light or dark variant included, and pick up a theme change without a restart. On Wayland GTK reads the theme name from gsettings, set with `gsettings set org.gnome.desktop.interface gtk-theme <name>`, and on X11 from XSettings, which a settings daemon such as xsettingsd serves. `~/.config/gtk-4.0/settings.ini` is read only at start, and on Wayland the gsettings value wins over it when the `org.gnome.desktop.interface` schema is installed. `GTK_THEME=<name>` sets the theme for one process and pins it there, so a later gsettings or XSettings change does not reach that process.
 
