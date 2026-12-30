@@ -127,7 +127,7 @@ A reload applies:
 - The `watch_*` switches. A bus you turn off stops being checked and drops its baseline, and a bus you turn on gets a fresh baseline captured during the reload. If that capture fails, the daemon warns and leaves the bus unmonitored instead of exiting
 - The `[power]`, `[network]`, `[lid]`, `[pci]` and `[display]` sections, from the next poll onward
 - The `[destruction]` and `[commands]` sections, read when a kill fires
-- Lid monitoring switched on by a reload takes the logind sleep inhibitor, as the startup does, if the daemon does not hold one yet
+- Lid monitoring switched on by a reload takes the logind sleep inhibitor, as the startup does, if the daemon does not hold one yet. With lid monitoring on, every reload compares logind's `InhibitDelayMaxSec` with `deadline_secs` again
 
 A reload does not:
 
@@ -399,6 +399,8 @@ The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` fi
 
 Each destruction path goes into `ReadWritePaths` with a `-` prefix, so a missing file does not stop the unit from starting. The parent directories stay read-only, so under this unit a shredded file is overwritten but its directory entry may remain, and a shredded folder is emptied but not removed. The unit runs with `PrivateTmp`, so a destruction path under `/tmp` or `/var/tmp` would name the daemon's own empty copy; the module refuses such a path at evaluation.
 
+With `general.watch_lid` on, the module sets logind's `InhibitDelayMaxSec` to `destruction.deadline_secs` plus 5 seconds, so that a kill that starts as the machine goes to sleep runs to the end first (see [How it works](#how-it-works)). With `deadline_secs = 0` that is 5 seconds, logind's default; set `services.logind.settings.Login.InhibitDelayMaxSec` yourself in that case. NixOS 26.05 and 26.11 do not reload logind when `logind.conf` changes, and neither does nixos-unstable in December 2026, so the new limit takes effect at the next boot.
+
 Under the module, `melt_self` removes only the contents of the log directory: plugkill refuses to remove the config directory because the module passes a `/nix/store` config path, and it cannot remove its own binary because that is a read-only store path too.
 
 ### systemd on other distributions
@@ -463,6 +465,15 @@ WantedBy=multi-user.target
 sudo systemctl daemon-reload
 sudo systemctl enable --now plugkill.service
 ```
+
+With `watch_lid` on, give logind's `InhibitDelayMaxSec` at least `deadline_secs`, so that a kill that starts as the machine goes to sleep runs to the end before the machine sleeps (see [How it works](#how-it-works)). For the default deadline of 30 seconds, create `/etc/systemd/logind.conf.d/plugkill.conf`:
+
+```ini
+[Login]
+InhibitDelayMaxSec=35
+```
+
+logind reads it at the next boot. plugkill logs a warning at start while the limit is still shorter than `deadline_secs`.
 
 ### FreeBSD
 
@@ -529,9 +540,11 @@ Once a bus has a baseline, plugkill treats USB, Thunderbolt or SD card enumerati
 
 Power monitoring tracks AC and battery transitions, with a grace period and optional session lock detection through logind. Network monitoring watches operstate on physical NICs for link-down. With `network.interfaces` empty, that includes every physical link that comes up after the baseline is taken, such as a dock's Ethernet port, USB tethering or Wi-Fi switched on later. With policy `kill`, such a link going down is a violation like any other, so undocking or switching Wi-Fi off starts the grace period, or kills at once when `grace_secs` is 0. To watch only some links, list them, as in `interfaces = ["eth0"]`; plugkill then reads no other link. Lid monitoring takes a sleep inhibitor so it has a window to act before the machine suspends.
 
-On Linux the daemon also listens for logind's suspend signal. A power, network or lid grace period that is counting down when the machine goes to sleep ends there and fires, because nothing can be checked while the machine sleeps. A suspend that no check saw before the machine slept still ends a pending grace period, at the first check after the resume. A lid that is first seen closed on the check after the signal fires too, because that lid close is what puts the machine to sleep. A power or network grace period that starts after the signal counts down as usual, because network managers take links down before a suspend. So with `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly ends in a kill at the resume: the network manager takes the link down before the machine sleeps, the grace period runs out during the sleep, and the check at the resume comes before the link is back. After a resume the daemon checks at once instead of waiting for the next poll. Once a kill has started, plugkill asks logind to block suspend, hibernate and logind's handling of the lid switch and the sleep keys, without waiting for the answer. The inhibitor is held until the machine is off. A dry run asks for none.
+On Linux the daemon also listens for logind's suspend signal. A power, network or lid grace period that is counting down when the machine goes to sleep ends there and fires, because nothing can be checked while the machine sleeps. A suspend that no check saw before the machine slept still ends a pending grace period at the first check after the resume: a lid grace fires even when the lid reads open again, and a power or network grace fires if the AC is still out or the link still down at that check. A lid that is first seen closed on the check after the signal fires too, because that lid close is what puts the machine to sleep. A power or network grace period that starts after the signal counts down as usual, because network managers take links down before a suspend. So with `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly ends in a kill at the resume: the network manager takes the link down before the machine sleeps, the grace period runs out during the sleep, and the check at the resume comes before the link is back. After a resume the daemon checks at once instead of waiting for the next poll. Once a kill has started, plugkill asks logind to block suspend, hibernate and logind's handling of the lid switch and the sleep keys, without waiting for the answer. The inhibitor is held until the machine is off. A dry run asks for none.
 
-With `watch_lid` on, plugkill holds its delay inhibitor the whole time, so every suspend of the machine waits the full `InhibitDelayMaxSec` before it sleeps. That is also all the time a kill gets that starts on the check before a suspend: logind waits for a delay inhibitor at most `InhibitDelayMaxSec`, 5 seconds by default, and then the machine sleeps. What is left of the kill sequence runs after the resume, and until then the keys stay in memory. If you need the whole sequence to run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`.
+With `watch_lid` on, plugkill holds a logind delay inhibitor, and logind waits for it before the machine sleeps. When the check on the going-to-sleep signal finds nothing to act on, plugkill gives the inhibitor back and the machine sleeps at once, so a suspend waits only for that one check. plugkill takes a new inhibitor after the resume. If logind does not grant it, plugkill logs that and tries again after the next resume, and until then a suspend does not wait for plugkill. When the check starts a kill, plugkill keeps the inhibitor, and logind holds the suspend until the machine is off or `InhibitDelayMaxSec` has passed. That is the time such a kill has before the machine sleeps. With `general.relay_socket` set, at most 300 ms of it go to the notice for the relay. What is left of the kill sequence when the machine sleeps runs after the resume, and until then the keys stay in memory. logind's default `InhibitDelayMaxSec` is 5 seconds. The NixOS module sets it to `deadline_secs` plus 5 seconds, 35 by default, which is time for the whole sequence: the deadline powers the machine off within `deadline_secs`. It sets `services.logind.settings.Login.InhibitDelayMaxSec` with `lib.mkDefault`, so a value of your own takes its place. On other distributions set `InhibitDelayMaxSec` in `logind.conf`, as described under [systemd on other distributions](#systemd-on-other-distributions). The higher limit costs nothing on a suspend where no kill starts, because the inhibitor is given back after the check. With `watch_lid` on, plugkill logs a warning at start and on reload when logind's `InhibitDelayMaxSec` is shorter than `deadline_secs`.
+
+Without `watch_lid`, plugkill holds no delay inhibitor and logind does not wait for it: a grace period that ends because the machine goes to sleep fires at the first check after the resume. If that check still runs before the machine sleeps, the kill it starts stops where the suspend catches it and goes on after the resume.
 
 ## Relay
 

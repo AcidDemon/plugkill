@@ -638,6 +638,7 @@ fn main() {
 
     // Acquire sleep inhibitor if lid monitoring is enabled
     let mut sleep_inhibitor = if cfg.general.watch_lid {
+        warn_short_inhibit_delay(&cfg);
         take_sleep_inhibitor()
     } else {
         None
@@ -841,6 +842,9 @@ fn main() {
                         let cfg = config_arc.read().unwrap();
                         warn_monitor_only(&cfg);
                         check_swap_tools(&cfg);
+                        if cfg.general.watch_lid {
+                            warn_short_inhibit_delay(&cfg);
+                        }
                         let mut bl = baselines.write().unwrap();
                         let failed = capture_baselines(&cfg, &mut bl, &daemon_state, true, now);
                         baseline_failures.report(&failed, now);
@@ -859,8 +863,17 @@ fn main() {
         // The checkers hold read locks internally; the violation is processed
         // below with none of them held.
         let going_to_sleep = wake.take_going_to_sleep();
+        let resumed = wake.take_resumed();
+        let watch_lid = config_arc.read().unwrap().general.watch_lid;
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
+                release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
+                retake_after_resume(
+                    &mut sleep_inhibitor,
+                    resumed,
+                    watch_lid,
+                    take_sleep_inhibitor,
+                );
                 ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
                 signals.unblocked(|| wake.wait(sleep_duration));
                 continue;
@@ -903,6 +916,7 @@ fn main() {
         let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
 
         // Process violation outside of read locks
+        let mut kill = None;
         if let Some(violation) = violation {
             let description = violation.description.clone();
             let bus = violation.bus;
@@ -913,25 +927,7 @@ fn main() {
                 &description,
                 &config_arc.read().unwrap(),
             ) {
-                // A real kill can run for minutes (shredding, swap wipe,
-                // commands with their own timeout) and pings nothing
-                // meanwhile. The watchdog must not abort it halfway.
-                if !config_arc.read().unwrap().general.dry_run
-                    && let Err(e) = sd_notify(notify_socket.as_deref(), WATCHDOG_HOLD_FOR_KILL)
-                {
-                    warn!("cannot extend the systemd watchdog for the kill: {e}");
-                }
-                kill::execute_kill_sequence(
-                    &config_arc.read().unwrap(),
-                    &cli.config,
-                    &description,
-                    &kill::SystemPowerOff,
-                    &block_sleep_for_kill,
-                    deadline.as_ref(),
-                );
-                if config_arc.read().unwrap().general.dry_run {
-                    warn!("[DRY RUN] continuing patrol");
-                }
+                kill = Some(description);
             } else if from_remote_kill {
                 // handle_kill checked the mode at the socket and answered
                 // ok:true, so the relay will not fall back to a poweroff. A
@@ -943,6 +939,39 @@ fn main() {
                 );
             }
         }
+
+        let dry_run = config_arc.read().unwrap().general.dry_run;
+        release_unless_killing(
+            &mut sleep_inhibitor,
+            going_to_sleep,
+            kill.is_some() && !dry_run,
+        );
+        if let Some(description) = kill {
+            // A real kill can run for minutes (shredding, swap wipe,
+            // commands with their own timeout) and pings nothing
+            // meanwhile. The watchdog must not abort it halfway.
+            if !dry_run && let Err(e) = sd_notify(notify_socket.as_deref(), WATCHDOG_HOLD_FOR_KILL)
+            {
+                warn!("cannot extend the systemd watchdog for the kill: {e}");
+            }
+            kill::execute_kill_sequence(
+                &config_arc.read().unwrap(),
+                &cli.config,
+                &description,
+                &kill::SystemPowerOff,
+                &block_sleep_for_kill,
+                deadline.as_ref(),
+            );
+            if dry_run {
+                warn!("[DRY RUN] continuing patrol");
+            }
+        }
+        retake_after_resume(
+            &mut sleep_inhibitor,
+            resumed,
+            watch_lid,
+            take_sleep_inhibitor,
+        );
 
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
         ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
@@ -1076,6 +1105,7 @@ struct PollWake {
 struct WakeState {
     woken: bool,
     going_to_sleep: bool,
+    resumed: bool,
     /// Lets a test send its event only once the waiter is parked.
     #[cfg(test)]
     waiting: bool,
@@ -1089,6 +1119,7 @@ impl PollWake {
         let mut st = self.lock();
         st.woken = true;
         st.going_to_sleep |= going_to_sleep;
+        st.resumed |= !going_to_sleep;
         self.woken.notify_all();
     }
 
@@ -1117,6 +1148,11 @@ impl PollWake {
     /// as usual.
     fn take_going_to_sleep(&self) -> bool {
         std::mem::take(&mut self.lock().going_to_sleep)
+    }
+
+    /// Whether the machine has resumed since the last call.
+    fn take_resumed(&self) -> bool {
+        std::mem::take(&mut self.lock().resumed)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, WakeState> {
@@ -1153,6 +1189,67 @@ fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
             None
         }
     }
+}
+
+/// After a check that took the going-to-sleep flag. logind holds the suspend
+/// until the delay inhibitor is given back, or until `InhibitDelayMaxSec`
+/// has passed. A kill that starts keeps it, so the sequence gets that time.
+/// Any other check gives it back, so the machine sleeps at once.
+fn release_unless_killing<T>(inhibitor: &mut Option<T>, going_to_sleep: bool, kill: bool) {
+    if going_to_sleep && !kill && inhibitor.take().is_some() {
+        info!("nothing to act on before the suspend, sleep inhibitor given back");
+    }
+}
+
+/// After the first check since a resume, take the delay inhibitor again. When
+/// that fails the daemon goes on without it, and the next resume tries again.
+fn retake_after_resume<T>(
+    inhibitor: &mut Option<T>,
+    resumed: bool,
+    watch_lid: bool,
+    take: impl FnOnce() -> Option<T>,
+) {
+    if resumed && watch_lid && inhibitor.is_none() {
+        *inhibitor = take();
+    }
+}
+
+/// Warn when logind lets a suspend wait for plugkill less long than a kill
+/// may take. The read is bounded by `LOGIND_TIMEOUT`.
+fn warn_short_inhibit_delay(cfg: &config::Config) {
+    #[cfg(target_os = "linux")]
+    match lid::inhibit_delay_max_usec() {
+        Some(Ok(usec)) => {
+            if let Some(w) = inhibit_delay_warning(usec, cfg.destruction.deadline_secs) {
+                warn!("{w}");
+            }
+        }
+        Some(Err(e)) => {
+            warn!(
+                "cannot read InhibitDelayMaxUSec from logind, not comparing it with the kill deadline: {e}"
+            );
+        }
+        // The bounded read has logged it.
+        None => {}
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cfg;
+}
+
+/// The warning for a logind delay limit of `limit_usec` microseconds, shorter
+/// than a kill deadline of `deadline_secs`. None when the limit is long
+/// enough, or the deadline is off.
+#[cfg(any(target_os = "linux", test))]
+fn inhibit_delay_warning(limit_usec: u64, deadline_secs: u64) -> Option<String> {
+    if deadline_secs == 0 || limit_usec >= deadline_secs.saturating_mul(1_000_000) {
+        return None;
+    }
+    Some(format!(
+        "logind's InhibitDelayMaxSec is {:.1}s, shorter than the kill deadline of {deadline_secs}s: \
+         a kill that starts as the machine goes to sleep may be frozen halfway. \
+         Raise InhibitDelayMaxSec in logind.conf to at least {deadline_secs}",
+        limit_usec as f64 / 1e6
+    ))
 }
 
 /// Hand a violation to an open pairing window. Returns the violation unless
@@ -3826,6 +3923,140 @@ mod tests {
             "no check took the flag before the resume"
         );
         assert!(!wake.take_going_to_sleep());
+    }
+
+    /// Stands in for the inhibitor's descriptor and records being dropped,
+    /// which is how logind learns it was given back.
+    struct WatchedInhibitor(Arc<AtomicBool>);
+
+    impl Drop for WatchedInhibitor {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn watched_inhibitor() -> (Option<WatchedInhibitor>, Arc<AtomicBool>) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        (Some(WatchedInhibitor(Arc::clone(&dropped))), dropped)
+    }
+
+    #[test]
+    fn test_a_sleep_check_that_found_nothing_gives_the_inhibitor_back() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, true, false);
+        assert!(inhibitor.is_none());
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_sleep_check_that_starts_a_kill_keeps_the_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, true, true);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_check_without_a_suspend_keeps_the_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        release_unless_killing(&mut inhibitor, false, false);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_a_resume_takes_the_inhibitor_again() {
+        let wake = PollWake::default();
+        assert!(!wake.take_resumed());
+        wake.on_prepare_for_sleep(true);
+        assert!(!wake.take_resumed(), "going to sleep is not a resume");
+        wake.on_prepare_for_sleep(false);
+        assert!(wake.take_resumed());
+        assert!(!wake.take_resumed(), "one take per resume");
+
+        let (held, _) = watched_inhibitor();
+        let mut inhibitor = None;
+        retake_after_resume(&mut inhibitor, true, true, || held);
+        assert!(inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_a_failed_retake_is_tried_again_at_the_next_resume() {
+        let mut inhibitor: Option<WatchedInhibitor> = None;
+        let mut calls = 0;
+        retake_after_resume(&mut inhibitor, true, true, || {
+            calls += 1;
+            None
+        });
+        assert!(inhibitor.is_none());
+
+        retake_after_resume(&mut inhibitor, false, true, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 1, "only a resume takes it again");
+
+        let (held, _) = watched_inhibitor();
+        retake_after_resume(&mut inhibitor, true, true, || {
+            calls += 1;
+            held
+        });
+        assert_eq!(calls, 2);
+        assert!(inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_a_resume_does_not_take_a_second_inhibitor() {
+        let (mut inhibitor, dropped) = watched_inhibitor();
+        retake_after_resume(&mut inhibitor, true, true, || {
+            panic!("an inhibitor is already held")
+        });
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_without_watch_lid_a_resume_takes_nothing() {
+        let mut inhibitor: Option<WatchedInhibitor> = None;
+        retake_after_resume(&mut inhibitor, true, false, || panic!("watch_lid is off"));
+        assert!(inhibitor.is_none());
+        // With watch_lid off none is held, so a sleep check has none to give back.
+        release_unless_killing(&mut inhibitor, true, false);
+        assert!(inhibitor.is_none());
+    }
+
+    /// A suspend and a resume both come before a check, while the daemon
+    /// holds no inhibitor. The loop gives back before it takes again, so the
+    /// inhibitor taken at the resume stays held.
+    #[test]
+    fn test_a_resume_seen_with_its_suspend_keeps_the_new_inhibitor() {
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        wake.on_prepare_for_sleep(false);
+        let (going_to_sleep, resumed) = (wake.take_going_to_sleep(), wake.take_resumed());
+
+        let (held, dropped) = watched_inhibitor();
+        let mut inhibitor = None;
+        release_unless_killing(&mut inhibitor, going_to_sleep, false);
+        retake_after_resume(&mut inhibitor, resumed, true, || held);
+        assert!(inhibitor.is_some());
+        assert!(!dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn test_inhibit_delay_warning_only_below_the_deadline() {
+        let warning = inhibit_delay_warning(5_000_000, 30).expect("5 s is below 30 s");
+        assert!(warning.contains("5.0s"), "{warning}");
+        assert!(warning.contains("30s"), "{warning}");
+        assert!(inhibit_delay_warning(29_999_999, 30).is_some());
+        assert_eq!(inhibit_delay_warning(30_000_000, 30), None);
+        assert_eq!(inhibit_delay_warning(35_000_000, 30), None);
+        assert_eq!(
+            inhibit_delay_warning(0, 0),
+            None,
+            "no deadline, nothing to fit"
+        );
+        assert_eq!(inhibit_delay_warning(u64::MAX, u64::MAX), None);
     }
 
     /// The lid closes and its grace starts. The machine sleeps and resumes

@@ -41,6 +41,10 @@ let
   destructionPathsInTmp = lib.filter (
     p: lib.any (dir: p == dir || lib.hasPrefix "${dir}/" p) [ "/tmp" "/var/tmp" ]
   ) destructionPaths;
+
+  watchLid = cfg.settings.general.watch_lid or false;
+  # The daemon's own default when the setting is absent.
+  deadlineSecs = destruction.deadline_secs or 30;
 in
 {
   options.services.plugkill = {
@@ -189,6 +193,13 @@ in
         message = "services.plugkill.settings.destruction has paths under /tmp or /var/tmp: ${lib.concatStringsSep ", " destructionPathsInTmp}. The unit runs with PrivateTmp, so plugkill would shred its own private copy and leave the real file. Move them elsewhere.";
       }
     ];
+
+    # logind waits for plugkill's delay inhibitor at most this long before a
+    # suspend. A kill that starts as the machine goes to sleep needs the whole
+    # deadline; plugkill gives the inhibitor back at once when it finds nothing.
+    services.logind.settings.Login.InhibitDelayMaxSec = lib.mkIf watchLid (
+      lib.mkDefault (deadlineSecs + 5)
+    );
 
     # Create the plugkill group so GUI/CLI users can access the control socket
     users.groups.${cfg.socketGroup} = {};
