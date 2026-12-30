@@ -8,7 +8,6 @@
    from the classic names here. */
 @define-color window_bg_color @theme_bg_color;
 @define-color window_fg_color @theme_fg_color;
-@define-color view_bg_color @theme_base_color;
 @define-color accent_color @theme_selected_bg_color;
 @define-color accent_bg_color @theme_selected_bg_color;
 @define-color accent_fg_color @theme_selected_fg_color;
