@@ -2425,10 +2425,13 @@ mod tests {
         let error = client
             .write_all(&vec![b'x'; 1 << 20])
             .expect_err("the daemon stops reading, so a MiB cannot go through");
+        // FreeBSD answers ENOTCONN to a write that lands while the peer's close is under way.
         assert!(
             matches!(
                 error.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
             ),
             "closed by the daemon, not stalled: {error}"
         );
