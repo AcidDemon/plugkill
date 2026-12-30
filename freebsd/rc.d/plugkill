@@ -48,8 +48,16 @@ plugkill_precmd() {
     rc_flags=""
     install -d -m 0700 -o root -g wheel "${state_dir}" ||
         warn "cannot make ${state_dir}, plugkill runs without a saved state"
-    rm -f "${state_dir}/state.json" "${state_dir}/starts" ||
-        warn "cannot remove the saved state in ${state_dir}"
+    # A state that cannot be removed must not be loaded: point the daemon at
+    # a directory that fails its check, so it loads and saves nothing.
+    # A second --state-dir would stop the daemon from starting at all.
+    if ! rm -f "${state_dir}/state.json" "${state_dir}/starts"; then
+        warn "cannot remove the saved state in ${state_dir}, plugkill runs without a saved state"
+        case " ${command_args} " in
+        *" --state-dir "* | *" --state-dir="*) ;;
+        *) command_args="${command_args} --state-dir ${state_dir}/not-removed" ;;
+        esac
+    fi
     return 0
 }
 start_precmd=plugkill_precmd

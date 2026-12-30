@@ -544,6 +544,42 @@ fn test_the_state_directory_is_the_same_in_the_readme_and_the_module() {
     assert!(rc.contains("/var/run/plugkill-state"));
 }
 
+/// The FreeBSD start removes the saved state. When it cannot, it points the
+/// daemon at a state directory that fails the check, unless `plugkill_flags`
+/// names one already: a second `--state-dir` stops the daemon from starting.
+/// Runs the script's own `plugkill_precmd` with `rm` and `install` stubbed.
+#[test]
+fn test_the_freebsd_start_loads_no_state_it_could_not_remove() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rc = fs::read_to_string(root.join("freebsd/rc.d/plugkill")).unwrap();
+    let state_dir = rc.lines().find(|l| l.starts_with("state_dir=")).unwrap();
+    let start = rc.find("plugkill_precmd() {").unwrap();
+    let precmd = &rc[start..start + rc[start..].find("\n}\n").unwrap() + 2];
+    let precmd_with = |rm_rc: u8, flags: &str| {
+        let script = format!(
+            "warn() {{ :; }}\ninstall() {{ return 0; }}\nrm() {{ return {rm_rc}; }}\n\
+             {state_dir}\ncommand_args=plugkill\nrc_flags='{flags}'\n{precmd}\n\
+             plugkill_precmd\nprintf '%s' \"$command_args\""
+        );
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    assert_eq!(precmd_with(0, "--dry-run"), "plugkill --dry-run");
+    assert_eq!(
+        precmd_with(1, "--dry-run"),
+        "plugkill --dry-run --state-dir /var/run/plugkill-state/not-removed"
+    );
+    for own in ["--state-dir /srv/pk", "--state-dir=/srv/pk"] {
+        assert_eq!(precmd_with(1, own), format!("plugkill {own}"));
+    }
+}
+
 #[test]
 fn test_readme_general_block_matches_default_config() {
     let output = Command::cargo_bin("plugkill")
