@@ -663,7 +663,7 @@ fn main() {
     };
 
     let pci_baseline = if cfg.general.watch_pci {
-        match pci::enumerate_pci(&cfg.pci.ignore) {
+        match pci::enumerate_pci(&cfg.pci.ignore, &HashSet::new()) {
             Ok(snapshot) => {
                 info!(
                     "PCI baseline: {} device(s) (policy: {})",
@@ -1431,20 +1431,24 @@ fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: BootInstant) -> Hash
         .collect()
 }
 
-/// The config ignore list plus every allowed PCI selector. PCI filters at
-/// enumeration rather than against a whitelist snapshot, so that is where its
-/// allowances go: the same point the config exception is already applied.
-/// Spec A4.
-fn pci_ignore(cfg: &config::Config, allowed: &HashSet<DeviceRef>) -> Vec<String> {
-    cfg.pci
-        .ignore
+/// The config ignore list and the allowed PCI selectors, kept apart. PCI
+/// filters at enumeration rather than against a whitelist snapshot, so that is
+/// where its allowances go: the same point the config exception is already
+/// applied. Config entries keep their substring match; allowances must match
+/// one selector exactly. Spec A4.
+fn pci_ignore(
+    cfg: &config::Config,
+    allowed: &HashSet<DeviceRef>,
+) -> (Vec<String>, HashSet<String>) {
+    let ignore = cfg.pci.ignore.clone();
+    let exact = allowed
         .iter()
-        .cloned()
-        .chain(allowed.iter().filter_map(|id| match id {
+        .filter_map(|id| match id {
             DeviceRef::Pci(selector) => Some(selector.clone()),
             _ => None,
-        }))
-        .collect()
+        })
+        .collect();
+    (ignore, exact)
 }
 
 /// Blank every connector holding an allowed monitor. Applied to both sides of
@@ -1579,8 +1583,8 @@ fn check_pci_violation(
     let bl = baselines.read().unwrap();
     let baseline = bl.pci.as_ref()?;
 
-    let ignore = pci_ignore(&cfg, &allowed_ids(daemon_state, now));
-    let current = match pci::enumerate_pci(&ignore) {
+    let (ignore, exact) = pci_ignore(&cfg, &allowed_ids(daemon_state, now));
+    let current = match pci::enumerate_pci(&ignore, &exact) {
         Ok(c) => c,
         Err(e) => {
             warn!("PCI enumeration failed: {e}");
@@ -2466,7 +2470,8 @@ fn capture_baselines_with(
         st.lid_grace = None;
     }
     if cfg.general.watch_pci && !(only_missing && bl.pci.is_some()) {
-        match pci::enumerate_pci(&pci_ignore(cfg, &allowed)) {
+        let (ignore, exact) = pci_ignore(cfg, &allowed);
+        match pci::enumerate_pci(&ignore, &exact) {
             Ok(snapshot) => {
                 info!("PCI baseline: {} device(s)", snapshot.len());
                 bl.pci = Some(snapshot);
@@ -3417,16 +3422,18 @@ mod tests {
     }
 
     /// A PCI allowance is applied where the config exception already is, at
-    /// enumeration. Spec A4.
+    /// enumeration, but matched exactly rather than as a substring. Spec A4.
     #[test]
-    fn test_a_pci_allowance_joins_the_enumeration_ignore_list() {
+    fn test_a_pci_allowance_joins_the_enumeration_exact_list() {
         let mut cfg = config::Config::default();
         cfg.pci.ignore = vec!["0000:00:1f".to_string()];
 
-        let ignore = pci_ignore(&cfg, &allowed([DeviceRef::Pci("0000:01:00.0".to_string())]));
+        let (ignore, exact) =
+            pci_ignore(&cfg, &allowed([DeviceRef::Pci("0000:01:00.0".to_string())]));
 
         assert!(ignore.contains(&"0000:00:1f".to_string()));
-        assert!(ignore.contains(&"0000:01:00.0".to_string()));
+        assert!(!ignore.contains(&"0000:01:00.0".to_string()));
+        assert!(exact.contains("0000:01:00.0"));
     }
 
     fn empty_baselines() -> Baselines {

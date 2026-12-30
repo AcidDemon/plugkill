@@ -479,6 +479,14 @@ mod tests {
     }
 
     #[test]
+    fn test_pci_selector_accepts_a_long_vmd_domain() {
+        assert_eq!(
+            r("pci:10000:01:00.0"),
+            DeviceRef::Pci("10000:01:00.0".into())
+        );
+    }
+
+    #[test]
     fn test_display_without_serial_parses_and_prints_short() {
         let d = r("display:TMA:2064");
         assert_eq!(d, DeviceRef::Display(edid("TMA", 0x2064, None)));
