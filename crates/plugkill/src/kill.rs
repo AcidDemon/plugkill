@@ -16,7 +16,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -102,7 +102,11 @@ pub(crate) fn execute_kill_sequence(
         {
             armed = deadline.arm(Duration::from_secs(deadline_secs));
         }
+    }
+    let shred_for = (deadline_secs > 0).then(|| Duration::from_secs(deadline_secs) / 2);
+    let stop = shred_for.and_then(|d| BootInstant::now().checked_add(d));
 
+    if !dry_run {
         // Helper threads were started with every signal blocked, so once this
         // thread blocks them too, no signal but SIGKILL can end the sequence.
         if let Err(e) = block_all_signals() {
@@ -128,21 +132,31 @@ pub(crate) fn execute_kill_sequence(
         }
     }
 
+    match (dry_run, stop.and(shred_for)) {
+        (true, Some(d)) => info!("[DRY RUN] would stop the shredding {d:?} after the start"),
+        (true, None) => info!("[DRY RUN] the shredding would have no stop time"),
+        (false, Some(d)) => info!("the shredding stops {d:?} after the start"),
+        (false, None) => info!("the shredding has no stop time"),
+    }
+
     log_kill_event(config, reason);
 
-    let mut lease_budget = LeaseBudget::new();
-
-    for path in &config.destruction.files_to_remove {
-        if let Err(e) = shred_file(path, dry_run, &mut lease_budget) {
-            error!("failed to shred file {}: {e}", path.display());
-        }
-    }
-
-    for path in &config.destruction.folders_to_remove {
-        if let Err(e) = shred_directory(path, dry_run, &mut lease_budget) {
-            error!("failed to shred directory {}: {e}", path.display());
-        }
-    }
+    let targets: Vec<Target> = config
+        .destruction
+        .files_to_remove
+        .iter()
+        .cloned()
+        .map(Target::File)
+        .chain(
+            config
+                .destruction
+                .folders_to_remove
+                .iter()
+                .cloned()
+                .map(Target::Folder),
+        )
+        .collect();
+    shred_targets_until(&targets, dry_run, stop);
 
     for (i, cmd) in config.commands.kill_commands.iter().enumerate() {
         if let Err(e) = execute_command(cmd, dry_run, Limit::kill_after(COMMAND_TIMEOUT)) {
@@ -345,6 +359,157 @@ fn chrono_free_timestamp() -> String {
     "[unknown time]".to_string()
 }
 
+/// A file or folder that the config lists for shredding.
+#[derive(Clone, Debug)]
+enum Target {
+    File(PathBuf),
+    Folder(PathBuf),
+}
+
+impl Target {
+    fn path(&self) -> &Path {
+        match self {
+            Target::File(path) | Target::Folder(path) => path,
+        }
+    }
+
+    fn shred(&self, dry_run: bool, budget: &mut ShredBudget) -> Result<(), Error> {
+        match self {
+            Target::File(path) => shred_file(path, dry_run, budget)
+                .map_err(|e| Error::Kill(format!("failed to shred file {}: {e}", path.display()))),
+            Target::Folder(path) => shred_directory(path, dry_run, budget).map_err(|e| {
+                Error::Kill(format!("failed to shred directory {}: {e}", path.display()))
+            }),
+        }
+    }
+}
+
+/// The value of a progress counter once one thread has taken over reporting
+/// the targets that are left.
+const REPORTED: usize = usize::MAX;
+
+/// Shred `targets` and wait for that until `stop`, then report what was not
+/// finished. Without `stop` it waits as long as the shredding takes.
+///
+/// The shredding runs on a worker thread, so a call that never returns, such
+/// as an fsync on a hung filesystem, cannot hold back the steps after it. A
+/// worker still running at `stop` is left behind. A dry run starts no thread.
+fn shred_targets_until(targets: &[Target], dry_run: bool, stop: Option<BootInstant>) {
+    let progress = Arc::new(AtomicUsize::new(0));
+    if dry_run {
+        shred_targets(targets, true, &mut ShredBudget::new(stop), &progress);
+        return;
+    }
+
+    let owned = targets.to_vec();
+    let worker_progress = Arc::clone(&progress);
+    let work = move || {
+        let mut budget = ShredBudget::new(stop);
+        if let Some(from) = shred_targets(&owned, false, &mut budget, &worker_progress) {
+            report_unfinished(&owned[from..]);
+        }
+    };
+    match shred_on_worker(targets, &progress, stop, work) {
+        Ok(left) => report_unfinished(left),
+        Err(e) => {
+            error!("cannot start a thread for the shredding, shredding on this thread: {e}");
+            let mut budget = ShredBudget::new(stop);
+            if let Some(from) = shred_targets(targets, false, &mut budget, &progress) {
+                report_unfinished(&targets[from..]);
+            }
+        }
+    }
+}
+
+/// Start `work`, which shreds `targets` and counts them in `progress`, on a
+/// new thread, and wait for it until `stop`. It inherits the signal mask of
+/// the caller. Returns the targets the worker has neither finished nor
+/// reported, for the caller to report. An error means the thread did not
+/// start and `work` did not run.
+fn shred_on_worker<'t>(
+    targets: &'t [Target],
+    progress: &AtomicUsize,
+    stop: Option<BootInstant>,
+    work: impl FnOnce() + Send + 'static,
+) -> io::Result<&'t [Target]> {
+    let (done, answered) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("plugkill-shred".into())
+        .spawn(move || {
+            work();
+            let _ = done.send(());
+        })?;
+    if !wait_until(&answered, stop) {
+        warn!("the shredding has not ended at its stop time, going on without waiting for it");
+    }
+    match progress.swap(REPORTED, Ordering::SeqCst) {
+        REPORTED => Ok(&[]),
+        from => Ok(&targets[from.min(targets.len())..]),
+    }
+}
+
+/// Wait for a message on `answered` until `stop`, or without a limit when
+/// there is none. True if one came.
+fn wait_until(answered: &mpsc::Receiver<()>, stop: Option<BootInstant>) -> bool {
+    let Some(stop) = stop else {
+        return answered.recv().is_ok();
+    };
+    loop {
+        let left = stop.saturating_duration_since(BootInstant::now());
+        if left.is_zero() {
+            return answered.try_recv().is_ok();
+        }
+        // The timeout counts on the monotonic clock, which stops during a
+        // suspend, so the boot clock is read again at least this often.
+        match answered.recv_timeout(left.min(DEADLINE_CHECK_INTERVAL)) {
+            Ok(()) => return true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Shred `targets` in order until `budget` reaches its stop time. `progress`
+/// holds the index of the target being shredded. Whichever thread sets it to
+/// [`REPORTED`] first reports the targets that are left, so each is reported
+/// once. Returns the index from which this thread has to report them.
+fn shred_targets(
+    targets: &[Target],
+    dry_run: bool,
+    budget: &mut ShredBudget,
+    progress: &AtomicUsize,
+) -> Option<usize> {
+    for (i, target) in targets.iter().enumerate() {
+        if budget.reached_stop() {
+            return (progress.swap(REPORTED, Ordering::SeqCst) != REPORTED).then_some(i);
+        }
+        let result = target.shred(dry_run, budget);
+        if budget.stopped {
+            return (progress.swap(REPORTED, Ordering::SeqCst) != REPORTED).then_some(i);
+        }
+        if progress
+            .compare_exchange(i, i + 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        if let Err(e) = result {
+            error!("{e}");
+        }
+    }
+    None
+}
+
+/// Log one line for each target the shredding did not finish.
+fn report_unfinished(targets: &[Target]) {
+    for target in targets {
+        error!(
+            "the shredding reached its stop time before it finished {}, what is left of it stays on disk",
+            target.path().display()
+        );
+    }
+}
+
 /// Device and inode number: which file a stat call saw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FileId {
@@ -374,7 +539,7 @@ fn file_type(st: &FileStat) -> libc::mode_t {
 /// - Does not overwrite files with more than one hard link (nlink > 1)
 /// - Opens file once and reuses fd across passes to prevent TOCTOU
 /// - Not effective against COW/journaling filesystems; use full disk encryption
-fn shred_file(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<(), Error> {
+fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<(), Error> {
     // Defensive: only shred absolute paths without path traversal
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -434,7 +599,7 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<()
         ))
     })?;
     let mut file = budget.open(None, &name).map_err(|e| open_error(path, e))?;
-    overwrite_open_file(&mut file, path, FileId::of(&st))?;
+    overwrite_open_file(&mut file, path, FileId::of(&st), budget)?;
     drop(file);
 
     fs::remove_file(path)
@@ -449,8 +614,8 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<()
 ///
 /// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
 /// is being broken, where a blocking open would wait for the break.
-/// O_NOCTTY keeps a terminal that a swap put at `path` from becoming the
-/// controlling terminal of the daemon.
+/// O_NOCTTY keeps a terminal that replaced the file at `path` after the
+/// fstatat from becoming the controlling terminal of the daemon.
 fn open_for_shredding(dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
     let flags = OFlag::O_WRONLY
         | OFlag::O_NOFOLLOW
@@ -465,32 +630,47 @@ fn open_for_shredding(dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
 /// One open attempt, as [`open_for_shredding`] makes it.
 type OpenAttempt<'a> = Box<dyn FnMut(Option<RawFd>, &CStr) -> io::Result<File> + 'a>;
 
-/// The time one kill has left to wait for leases on the files it shreds.
-struct LeaseBudget<'a> {
+/// The time limits on the shredding of one kill: the time left to wait for
+/// leases on the files it shreds, and the stop time of all of it.
+struct ShredBudget<'a> {
+    /// Time left to wait for leases.
     left: Duration,
+    /// When the shredding stops. `None` lets it run as long as it takes.
+    stop: Option<BootInstant>,
+    /// Set once a check found `stop` passed. Every check after that fails
+    /// without reading the clock.
+    stopped: bool,
+    now: Box<dyn FnMut() -> BootInstant + 'a>,
     open: OpenAttempt<'a>,
     pause: Box<dyn FnMut(Duration) + 'a>,
 }
 
-impl LeaseBudget<'static> {
-    fn new() -> Self {
-        LeaseBudget {
+impl ShredBudget<'static> {
+    fn new(stop: Option<BootInstant>) -> Self {
+        ShredBudget {
             left: LEASE_BUDGET,
+            stop,
+            stopped: false,
+            now: Box::new(BootInstant::now),
             open: Box::new(open_for_shredding),
             pause: Box::new(std::thread::sleep),
         }
     }
 }
 
-impl LeaseBudget<'_> {
+impl ShredBudget<'_> {
     /// Open `path` for shredding. While the file is under a lease, retry
-    /// until the open succeeds or the budget is used up. Once it is used up,
-    /// every file gets one attempt.
+    /// until the open succeeds, the lease budget is used up or the stop time
+    /// is reached. Once the lease budget is used up, every file gets one
+    /// attempt.
     fn open(&mut self, dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
         loop {
             match (self.open)(dir, path) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.left.is_zero() => {
-                    let wait = LEASE_RETRY_INTERVAL.min(self.left);
+                    let Some(to_stop) = self.time_to_stop() else {
+                        return Err(e);
+                    };
+                    let wait = LEASE_RETRY_INTERVAL.min(self.left).min(to_stop);
                     (self.pause)(wait);
                     self.left -= wait;
                 }
@@ -498,9 +678,38 @@ impl LeaseBudget<'_> {
             }
         }
     }
+
+    /// True once the stop time has passed.
+    fn reached_stop(&mut self) -> bool {
+        self.time_to_stop().is_none()
+    }
+
+    /// The time left until the stop time, `Duration::MAX` without one, and
+    /// `None` once it has passed.
+    fn time_to_stop(&mut self) -> Option<Duration> {
+        let Some(stop) = self.stop else {
+            return Some(Duration::MAX);
+        };
+        if !self.stopped {
+            let left = stop.saturating_duration_since((self.now)());
+            if !left.is_zero() {
+                return Some(left);
+            }
+            self.stopped = true;
+        }
+        None
+    }
 }
 
-/// The error for a file that [`LeaseBudget::open`] could not open.
+/// The error for a configured path whose shredding reached the stop time.
+fn stopped_error(path: &Path) -> Error {
+    Error::Kill(format!(
+        "the shredding reached its stop time, what is left of {} stays on disk",
+        path.display()
+    ))
+}
+
+/// The error for a file that [`ShredBudget::open`] could not open.
 fn open_error(path: &Path, e: io::Error) -> Error {
     if e.kind() == io::ErrorKind::WouldBlock {
         Error::Kill(format!(
@@ -524,7 +733,15 @@ fn open_error(path: &Path, e: io::Error) -> Error {
 /// example a hard link to a file outside the folder. If `file` is not
 /// `expected`, or not a regular file, nothing is written. A regular file with
 /// more than one hard link is not written either.
-fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result<(), Error> {
+///
+/// Stops with an error, the file cut short, once `budget` reaches its stop
+/// time.
+fn overwrite_open_file(
+    file: &mut File,
+    path: &Path,
+    expected: FileId,
+    budget: &mut ShredBudget,
+) -> Result<(), Error> {
     let st = fstat(file.as_raw_fd()).map_err(|e| {
         Error::Kill(format!(
             "cannot stat file {}: {}",
@@ -576,6 +793,12 @@ fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result
 
         let mut remaining = file_size;
         while remaining > 0 {
+            if budget.reached_stop() {
+                return Err(Error::Kill(format!(
+                    "overwriting {} was cut short at the stop time of the shredding",
+                    path.display()
+                )));
+            }
             let chunk_size = remaining.min(SHRED_BUF_SIZE);
             urandom
                 .read_exact(&mut buf[..chunk_size])
@@ -596,7 +819,7 @@ fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result
 ///
 /// If `path` itself is a symlink to a directory, the target is resolved once
 /// and walked. Below that, symlinks are removed and never followed.
-fn shred_directory(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<(), Error> {
+fn shred_directory(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
             "refusing to shred non-absolute path: {}",
@@ -657,18 +880,26 @@ fn open_folder(path: &Path) -> Result<Level, Error> {
 /// Below `path` every step goes through the descriptor of the parent
 /// directory and the entry name, so an entry that is replaced by a symlink
 /// while the walk runs cannot lead it out of the folder.
-fn shred_tree(path: &Path, budget: &mut LeaseBudget) -> Result<(), Error> {
+fn shred_tree(path: &Path, budget: &mut ShredBudget) -> Result<(), Error> {
     let mut levels = vec![open_folder(path)?];
     walk(&mut levels, budget);
+    if budget.stopped {
+        return Err(stopped_error(path));
+    }
     fs::remove_dir(path)
         .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
 }
 
 /// Shred everything below the bottom level of `levels`. A directory below it
 /// is pushed as a new level and removed when its entries are done. The bottom
-/// level is closed but not removed.
-fn walk(levels: &mut Vec<Level>, budget: &mut LeaseBudget) {
+/// level is closed but not removed. Once `budget` reaches its stop time, every
+/// level is closed and none is removed.
+fn walk(levels: &mut Vec<Level>, budget: &mut ShredBudget) {
     while let Some(level) = levels.last_mut() {
+        if budget.reached_stop() {
+            levels.clear();
+            return;
+        }
         let entry = match level.entries.next() {
             Some(Ok(entry)) => entry,
             Some(Err(e)) => {
@@ -716,7 +947,7 @@ fn leave_level(levels: &mut Vec<Level>) {
 
 /// Shred the entry `name` of the top level, or push it as a new level if it
 /// is a directory.
-fn shred_entry(levels: &mut Vec<Level>, name: CString, budget: &mut LeaseBudget) {
+fn shred_entry(levels: &mut Vec<Level>, name: CString, budget: &mut ShredBudget) {
     let Some(parent) = levels.last() else {
         return;
     };
@@ -744,7 +975,10 @@ fn shred_entry(levels: &mut Vec<Level>, name: CString, budget: &mut LeaseBudget)
         libc::S_IFREG => shred_file_at(dir, &name, &path, FileId::of(&st), budget),
         _ => remove_unopened(dir, &name, &path, &st),
     };
-    if let Err(e) = result {
+    // A file cut short at the stop time is reported with its configured path.
+    if let Err(e) = result
+        && !budget.stopped
+    {
         error!("failed to shred file {}: {e}", path.display());
     }
 }
@@ -801,7 +1035,7 @@ fn shred_file_at(
     name: &CStr,
     path: &Path,
     expected: FileId,
-    budget: &mut LeaseBudget,
+    budget: &mut ShredBudget,
 ) -> Result<(), Error> {
     debug!("shredding file: {}", path.display());
 
@@ -818,7 +1052,7 @@ fn shred_file_at(
             };
         }
     };
-    overwrite_open_file(&mut file, path, expected)?;
+    overwrite_open_file(&mut file, path, expected, budget)?;
     drop(file);
 
     unlinkat(Some(dir), name, UnlinkatFlags::NoRemoveDir).map_err(|e| {
@@ -1484,7 +1718,7 @@ mod tests {
         let err = shred_file(
             Path::new("relative/path.txt"),
             false,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         );
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("non-absolute"));
@@ -1495,7 +1729,7 @@ mod tests {
         let err = shred_file(
             Path::new("/tmp/../etc/shadow"),
             false,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         );
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains(".."));
@@ -1507,7 +1741,7 @@ mod tests {
         let result = shred_file(
             Path::new("/tmp/nonexistent_test_file"),
             true,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         );
         assert!(result.is_ok());
     }
@@ -1519,7 +1753,7 @@ mod tests {
         fs::write(&path, "sensitive data here!!!").unwrap();
 
         assert!(path.exists());
-        let result = shred_file(&path, false, &mut LeaseBudget::new());
+        let result = shred_file(&path, false, &mut ShredBudget::new(None));
         assert!(result.is_ok());
         assert!(!path.exists());
     }
@@ -1530,7 +1764,7 @@ mod tests {
         let path = dir.path().join("empty.txt");
         fs::write(&path, "").unwrap();
 
-        let result = shred_file(&path, false, &mut LeaseBudget::new());
+        let result = shred_file(&path, false, &mut ShredBudget::new(None));
         assert!(result.is_ok());
         assert!(!path.exists());
     }
@@ -1540,7 +1774,7 @@ mod tests {
         let result = shred_directory(
             Path::new("/tmp/nonexistent_dir"),
             true,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         );
         assert!(result.is_ok());
     }
@@ -1554,7 +1788,7 @@ mod tests {
         fs::write(sub.join("file2.txt"), "secret2").unwrap();
 
         let target = dir.path().to_path_buf();
-        let result = shred_directory(&target, false, &mut LeaseBudget::new());
+        let result = shred_directory(&target, false, &mut ShredBudget::new(None));
         assert!(result.is_ok());
         assert!(!target.exists());
     }
@@ -1567,7 +1801,7 @@ mod tests {
         let path = path.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(shred_directory(&path, false, &mut LeaseBudget::new()));
+            let _ = tx.send(shred_directory(&path, false, &mut ShredBudget::new(None)));
         });
         rx.recv_timeout(Duration::from_secs(1))
     }
@@ -1586,7 +1820,7 @@ mod tests {
         let link = target.join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        shred_directory(&target, false, &mut LeaseBudget::new()).unwrap();
+        shred_directory(&target, false, &mut ShredBudget::new(None)).unwrap();
 
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
@@ -1638,7 +1872,7 @@ mod tests {
         let configured = dir.path().join("configured");
         std::os::unix::fs::symlink(&real, &configured).unwrap();
 
-        shred_directory(&configured, false, &mut LeaseBudget::new()).unwrap();
+        shred_directory(&configured, false, &mut ShredBudget::new(None)).unwrap();
 
         assert!(fs::symlink_metadata(&real).is_err());
         assert!(fs::symlink_metadata(&configured).is_ok());
@@ -1684,7 +1918,7 @@ mod tests {
         // the link before the walk entered it.
         let mut levels = vec![open_folder(&folder).unwrap()];
         enter_subdirectory(&mut levels, c"sub".to_owned(), link.clone());
-        walk(&mut levels, &mut LeaseBudget::new());
+        walk(&mut levels, &mut ShredBudget::new(None));
 
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
@@ -1713,7 +1947,7 @@ mod tests {
             c"entry",
             &link,
             expected,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         )
         .unwrap();
 
@@ -1747,7 +1981,7 @@ mod tests {
             c"entry",
             &entry,
             expected,
-            &mut LeaseBudget::new(),
+            &mut ShredBudget::new(None),
         )
         .unwrap();
 
@@ -1775,7 +2009,7 @@ mod tests {
                 c"fifo",
                 &shred_path,
                 expected,
-                &mut LeaseBudget::new(),
+                &mut ShredBudget::new(None),
             ));
         });
 
@@ -1795,11 +2029,11 @@ mod tests {
 
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         let other_id = FileId::of(&lstat(&other).unwrap());
-        overwrite_open_file(&mut file, &path, other_id).unwrap();
+        overwrite_open_file(&mut file, &path, other_id, &mut ShredBudget::new(None)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "content before");
 
         let own_id = FileId::of(&lstat(&path).unwrap());
-        overwrite_open_file(&mut file, &path, own_id).unwrap();
+        overwrite_open_file(&mut file, &path, own_id, &mut ShredBudget::new(None)).unwrap();
         assert_ne!(fs::read(&path).unwrap(), b"content before");
     }
 
@@ -1813,7 +2047,7 @@ mod tests {
 
         let mut file = OpenOptions::new().write(true).open(&path).unwrap();
         let own_id = FileId::of(&lstat(&path).unwrap());
-        overwrite_open_file(&mut file, &path, own_id).unwrap();
+        overwrite_open_file(&mut file, &path, own_id, &mut ShredBudget::new(None)).unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"content before");
         assert_eq!(fs::read(&other).unwrap(), b"content before");
@@ -1830,7 +2064,7 @@ mod tests {
 
         let mut file = OpenOptions::new().write(true).open(&other).unwrap();
         let own_id = FileId::of(&lstat(&other).unwrap());
-        overwrite_open_file(&mut file, &other, own_id).unwrap();
+        overwrite_open_file(&mut file, &other, own_id, &mut ShredBudget::new(None)).unwrap();
 
         assert_ne!(fs::read(&other).unwrap(), b"content before");
     }
@@ -1851,7 +2085,7 @@ mod tests {
         }
 
         // The folders above the one at the limit are not empty.
-        assert!(shred_directory(&levels[0], false, &mut LeaseBudget::new()).is_err());
+        assert!(shred_directory(&levels[0], false, &mut ShredBudget::new(None)).is_err());
 
         for level in &levels[..=MAX_SHRED_DEPTH] {
             assert!(fs::symlink_metadata(level.join("f")).is_err());
@@ -1884,7 +2118,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let shred_path = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(shred_file(&shred_path, false, &mut LeaseBudget::new()));
+            let _ = tx.send(shred_file(&shred_path, false, &mut ShredBudget::new(None)));
         });
 
         std::thread::sleep(Duration::from_millis(300));
@@ -1909,9 +2143,12 @@ mod tests {
     fn budget_with<'a>(
         open: impl FnMut(Option<RawFd>, &CStr) -> io::Result<File> + 'a,
         paused: &'a Cell<Duration>,
-    ) -> LeaseBudget<'a> {
-        LeaseBudget {
+    ) -> ShredBudget<'a> {
+        ShredBudget {
             left: LEASE_BUDGET,
+            stop: None,
+            stopped: false,
+            now: Box::new(BootInstant::now),
             open: Box::new(open),
             pause: Box::new(move |wait| paused.set(paused.get() + wait)),
         }
@@ -2068,6 +2305,294 @@ mod tests {
         assert_eq!(budget.left, LEASE_BUDGET);
         assert!(file.exists());
         assert!(folder.join("entry.txt").exists());
+    }
+
+    fn later(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    /// A budget that stops at `stop` and reads the time from `now`.
+    fn budget_stopping_at<'a>(
+        stop: BootInstant,
+        now: impl FnMut() -> BootInstant + 'a,
+    ) -> ShredBudget<'a> {
+        ShredBudget {
+            stop: Some(stop),
+            now: Box::new(now),
+            ..ShredBudget::new(None)
+        }
+    }
+
+    #[test]
+    fn test_the_walk_removes_nothing_once_the_stop_time_has_passed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("secrets");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("a.txt"), "secret1").unwrap();
+        fs::write(folder.join("sub").join("b.txt"), "secret2").unwrap();
+
+        let t0 = BootInstant::now();
+        let mut budget = ShredBudget {
+            open: Box::new(|_, _| panic!("the walk opened a file after the stop time")),
+            ..budget_stopping_at(t0, move || later(t0, 1))
+        };
+        let mut levels = vec![open_folder(&folder).unwrap()];
+        walk(&mut levels, &mut budget);
+
+        assert!(levels.is_empty());
+        assert!(budget.stopped);
+        assert_eq!(fs::read_to_string(folder.join("a.txt")).unwrap(), "secret1");
+        assert_eq!(
+            fs::read_to_string(folder.join("sub").join("b.txt")).unwrap(),
+            "secret2"
+        );
+    }
+
+    #[test]
+    fn test_the_lease_wait_pauses_no_longer_than_to_the_stop_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased.txt");
+        fs::write(&path, "secret").unwrap();
+
+        // The clock moves on by the pauses only.
+        let t0 = BootInstant::now();
+        let paused = Cell::new(Duration::ZERO);
+        let mut budget = ShredBudget {
+            stop: t0.checked_add(Duration::from_millis(250)),
+            now: Box::new(|| t0.checked_add(paused.get()).unwrap()),
+            ..budget_with(|_, _| Err(io::ErrorKind::WouldBlock.into()), &paused)
+        };
+
+        let name = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let err = budget.open(None, &name).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(budget.stopped);
+        assert_eq!(paused.get(), Duration::from_millis(250));
+        assert_eq!(budget.left, LEASE_BUDGET - Duration::from_millis(250));
+    }
+
+    #[test]
+    fn test_a_folder_cut_at_the_stop_time_keeps_the_rest_and_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..10 {
+            fs::write(folder.join(format!("{i}.txt")), "secret").unwrap();
+        }
+
+        // The clock passes the stop time once three files are gone.
+        let t0 = BootInstant::now();
+        let counted = folder.clone();
+        let mut budget = budget_stopping_at(later(t0, 1), move || {
+            if fs::read_dir(&counted).unwrap().count() <= 7 {
+                later(t0, 2)
+            } else {
+                t0
+            }
+        });
+        let targets = [Target::Folder(folder.clone())];
+        let progress = AtomicUsize::new(0);
+
+        // One configured path to report from index 0: one error line.
+        assert_eq!(
+            shred_targets(&targets, false, &mut budget, &progress),
+            Some(0)
+        );
+        assert_eq!(progress.load(Ordering::SeqCst), REPORTED);
+        let left: Vec<_> = fs::read_dir(&folder).unwrap().map(Result::unwrap).collect();
+        assert_eq!(left.len(), 7);
+        for entry in left {
+            assert_eq!(fs::read_to_string(entry.path()).unwrap(), "secret");
+        }
+    }
+
+    #[test]
+    fn test_the_overwrite_stops_at_the_stop_time_and_reports_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        zero_file(&path, 64 * 1024);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let id = FileId::of(&lstat(&path).unwrap());
+
+        // The clock passes the stop time after the second chunk.
+        let t0 = BootInstant::now();
+        let reads = Cell::new(0u32);
+        let mut budget = budget_stopping_at(later(t0, 1), || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= 2 { t0 } else { later(t0, 2) }
+        });
+
+        let err = overwrite_open_file(&mut file, &path, id, &mut budget).unwrap_err();
+
+        assert!(err.to_string().contains("cut short"), "{err}");
+        assert_eq!(reads.get(), 3);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 64 * 1024);
+        assert!(has_no_zero_block(&data[..2 * SHRED_BUF_SIZE]));
+        assert!(data[2 * SHRED_BUF_SIZE..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_a_configured_file_after_the_stop_time_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.txt");
+        let second = dir.path().join("second.txt");
+        fs::write(&first, "secret1").unwrap();
+        fs::write(&second, "secret2").unwrap();
+
+        // The clock passes the stop time once the first file is gone.
+        let t0 = BootInstant::now();
+        let watched = first.clone();
+        let opened = RefCell::new(Vec::new());
+        let mut budget = ShredBudget {
+            open: Box::new(|dir, path: &CStr| {
+                opened.borrow_mut().push(path.to_owned());
+                open_for_shredding(dir, path)
+            }),
+            ..budget_stopping_at(later(t0, 1), move || {
+                if watched.exists() { t0 } else { later(t0, 2) }
+            })
+        };
+        let targets = [Target::File(first.clone()), Target::File(second.clone())];
+
+        assert_eq!(
+            shred_targets(&targets, false, &mut budget, &AtomicUsize::new(0)),
+            Some(1)
+        );
+        drop(budget);
+        assert!(!first.exists());
+        assert_eq!(fs::read_to_string(&second).unwrap(), "secret2");
+        assert_eq!(
+            opened.into_inner(),
+            [CString::new(first.as_os_str().as_bytes()).unwrap()]
+        );
+    }
+
+    #[test]
+    fn test_the_wait_for_a_worker_that_does_not_answer_ends_at_the_stop_time() {
+        let targets = [
+            Target::File("/a".into()),
+            Target::Folder("/b".into()),
+            Target::Folder("/c".into()),
+        ];
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (_hold, blocked) = mpsc::channel::<()>();
+        let (tx, rx) = mpsc::channel();
+        let waiting_progress = Arc::clone(&progress);
+
+        // Waits on a thread of its own, so a wait that does not end fails
+        // the test instead of hanging it.
+        std::thread::spawn(move || {
+            let worker_progress = Arc::clone(&waiting_progress);
+            let start = Instant::now();
+            let stop = BootInstant::now()
+                .checked_add(Duration::from_millis(100))
+                .unwrap();
+            let left = shred_on_worker(&targets, &waiting_progress, Some(stop), move || {
+                worker_progress.store(1, Ordering::SeqCst);
+                let _ = blocked.recv();
+            })
+            .unwrap();
+            let waited = start.elapsed();
+            let left: Vec<PathBuf> = left.iter().map(|t| t.path().to_path_buf()).collect();
+            // The step after the shredding.
+            let next = execute_command(
+                &["true".to_string()],
+                false,
+                Limit::kill_after(COMMAND_TIMEOUT),
+            );
+            let _ = tx.send((waited, left, next.is_ok()));
+        });
+
+        let (waited, left, next_ran) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the wait did not end at the stop time");
+        assert!(waited >= Duration::from_millis(90), "{waited:?}");
+        assert_eq!(left, [Path::new("/b"), Path::new("/c")]);
+        assert!(next_ran);
+        assert_eq!(progress.load(Ordering::SeqCst), REPORTED);
+    }
+
+    #[test]
+    fn test_the_wait_for_a_worker_ends_when_it_answers() {
+        let targets = [Target::File("/a".into())];
+        let progress = Arc::new(AtomicUsize::new(0));
+        let worker_progress = Arc::clone(&progress);
+        let start = Instant::now();
+        let stop = later(BootInstant::now(), 60);
+
+        let left = shred_on_worker(&targets, &progress, Some(stop), move || {
+            worker_progress.store(1, Ordering::SeqCst);
+        })
+        .unwrap();
+
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(left.is_empty());
+    }
+
+    #[test]
+    fn test_the_worker_has_the_signal_mask_of_the_thread_that_started_it() {
+        use nix::sys::signal::Signal;
+        let before = SigSet::thread_get_mask().unwrap();
+        let (mine, worker) = {
+            let _blocked = SignalsBlocked::new();
+            let (tx, rx) = mpsc::channel();
+            shred_on_worker(&[], &AtomicUsize::new(0), None, move || {
+                tx.send(SigSet::thread_get_mask().unwrap()).unwrap();
+            })
+            .unwrap();
+            (SigSet::thread_get_mask().unwrap(), rx.recv().unwrap())
+        };
+        assert!(mine.contains(Signal::SIGTERM));
+        assert_eq!(worker, mine);
+        assert_eq!(SigSet::thread_get_mask().unwrap(), before);
+    }
+
+    #[test]
+    fn test_a_dry_run_opens_nothing_and_logs_the_stop_time() {
+        const NAME: &str = "kill::tests::test_a_dry_run_opens_nothing_and_logs_the_stop_time";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = true;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.deadline_secs = 10;
+            config.destruction.files_to_remove = vec![dir.join("file.txt")];
+            config.destruction.folders_to_remove = vec![dir.join("folder")];
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &NoPowerOff,
+                &|| (),
+                None,
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file.txt"), "secret1").unwrap();
+        fs::create_dir(dir.path().join("folder")).unwrap();
+        fs::write(dir.path().join("folder").join("entry.txt"), "secret2").unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("[DRY RUN] would stop the shredding 5s after the start"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("file.txt")).unwrap(),
+            "secret1"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("folder").join("entry.txt")).unwrap(),
+            "secret2"
+        );
     }
 
     #[test]
@@ -2606,7 +3131,11 @@ mod tests {
 
     #[test]
     fn test_shred_directory_rejects_relative() {
-        let err = shred_directory(Path::new("relative/dir"), false, &mut LeaseBudget::new());
+        let err = shred_directory(
+            Path::new("relative/dir"),
+            false,
+            &mut ShredBudget::new(None),
+        );
         assert!(err.is_err());
     }
 
