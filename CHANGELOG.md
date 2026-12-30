@@ -5,6 +5,17 @@ and the project follows [semantic versioning](https://semver.org/spec/v2.0.0.htm
 While the major version is 0 the control protocol and the config schema may
 change between minor versions, and any such change is listed here.
 
+## [Unreleased]
+
+### Changed
+
+- plugkill-gui follows the GTK theme, light or dark variant included, and
+  picks up a theme change without a restart. The dashboard and the settings
+  window take their colours from the theme, the status colours, the
+  countdown ring and the editor's syntax colours included, and the theme
+  draws their buttons and switches. The fixed dark and light palettes are
+  gone.
+
 ## [0.2.0] - 2026-09-30
 
 ### Added
@@ -124,5 +135,6 @@ First release.
 - rc.d scripts for FreeBSD, a systemd unit in the README, and a polkit action
   file for `require_auth`.
 
+[Unreleased]: https://github.com/AcidDemon/plugkill/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/AcidDemon/plugkill/releases/tag/v0.2.0
 [0.1.0]: https://github.com/AcidDemon/plugkill/releases/tag/v0.1.0
