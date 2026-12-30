@@ -18,8 +18,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 /// Maximum time to wait for a kill command to finish.
@@ -64,13 +64,22 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// on the monotonic clock, which stops during a suspend.
 const DEADLINE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Set once a real (not dry-run) kill sequence has started. The panic hook
-/// reads it to choose between powering off and aborting.
-static KILL_STARTED: AtomicBool = AtomicBool::new(false);
+/// The thread running a real (not dry-run) kill sequence, set once it has
+/// started. One value for both facts, so the panic hook never sees a started
+/// kill without knowing its thread.
+static KILL_THREAD: OnceLock<ThreadId> = OnceLock::new();
+
+/// Name of the thread [`Deadline::start`] starts.
+const DEADLINE_THREAD: &str = "plugkill-deadline";
 
 /// Whether a real kill sequence has started. `status` reports it.
 pub(crate) fn kill_started() -> bool {
-    KILL_STARTED.load(Ordering::SeqCst)
+    KILL_THREAD.get().is_some()
+}
+
+/// Record that a real kill sequence has started on the calling thread.
+fn mark_kill_started() {
+    let _ = KILL_THREAD.set(std::thread::current().id());
 }
 
 /// Execute the full kill sequence. Outside dry_run this function does not
@@ -97,7 +106,7 @@ pub(crate) fn execute_kill_sequence(
     let mut armed = false;
 
     if !dry_run {
-        KILL_STARTED.store(true, Ordering::SeqCst);
+        mark_kill_started();
         if deadline_secs > 0
             && let Some(deadline) = deadline
         {
@@ -199,7 +208,7 @@ impl Deadline {
         let due = Arc::new(OnceLock::new());
         let watched = Arc::clone(&due);
         let handle = std::thread::Builder::new()
-            .name("plugkill-deadline".into())
+            .name(DEADLINE_THREAD.into())
             .spawn(move || wait_for_deadline(&watched, power))?;
         Ok(Self {
             due,
@@ -1306,17 +1315,67 @@ fn poweroff_command() -> Result<(), String> {
     }
 }
 
-/// Install the daemon's panic hook. A panic once a kill has started powers
-/// off through `power`. Any other panic logs and aborts, so the service
-/// manager restarts the daemon.
+/// What the panic hook does with a panic.
+#[derive(Debug, PartialEq, Eq)]
+enum OnPanic {
+    /// No kill has started: abort, and the service manager restarts the daemon.
+    Abort,
+    /// Power off from the panicking thread.
+    PowerOff,
+    /// Return from the hook. The thread unwinds and ends, gives its locks back
+    /// poisoned, and the kill thread goes on to its own power-off.
+    Unwind,
+}
+
+/// Decide what to do with a panic on the thread `id`, named `name`, when the
+/// kill runs on `kill_thread` (`None` before a kill has started). `nested` is
+/// set when this thread panicked before: a panic during an unwind cannot
+/// unwind, and Rust aborts the process once the hook returns.
+fn on_panic(
+    kill_thread: Option<ThreadId>,
+    id: ThreadId,
+    name: Option<&str>,
+    nested: bool,
+) -> OnPanic {
+    match kill_thread {
+        None => OnPanic::Abort,
+        Some(kill) if kill == id => OnPanic::PowerOff,
+        // Nobody else enforces the deadline.
+        Some(_) if name == Some(DEADLINE_THREAD) => OnPanic::PowerOff,
+        Some(_) if nested => OnPanic::PowerOff,
+        Some(_) => OnPanic::Unwind,
+    }
+}
+
+thread_local! {
+    /// Whether the panic hook has run on this thread before.
+    static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install the daemon's panic hook. Before a kill has started a panic logs and
+/// aborts. Once it has, see [`on_panic`]: a panic on the kill thread or the
+/// deadline thread powers off through `power`, and one on any other thread
+/// logs and leaves the kill to go on.
 pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
     std::panic::set_hook(Box::new(move |info| {
-        if KILL_STARTED.load(Ordering::SeqCst) {
-            error!("panic during the kill sequence, powering off: {info}");
-            power_off(power);
+        let kill = KILL_THREAD.get().copied();
+        let thread = std::thread::current();
+        let nested = PANICKED.try_with(|p| p.replace(true)).unwrap_or(true);
+        match on_panic(kill, thread.id(), thread.name(), nested) {
+            OnPanic::PowerOff => {
+                error!("panic during the kill sequence, powering off: {info}");
+                power_off(power);
+            }
+            OnPanic::Unwind => {
+                error!(
+                    "panic on another thread during the kill sequence, the kill goes on: {info}"
+                );
+            }
+            OnPanic::Abort => {
+                error!("panic, aborting: {info}");
+                std::process::abort();
+            }
         }
-        error!("panic, aborting: {info}");
-        std::process::abort();
     }));
 }
 
@@ -1419,6 +1478,7 @@ impl ChildExt for std::process::Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn test_shred_file_rejects_relative_path() {
@@ -2584,7 +2644,7 @@ mod tests {
             let mask = SigSet::thread_get_mask().unwrap();
             println!(
                 "kill started: {}, SIGHUP blocked: {}, SIGTERM blocked: {}",
-                KILL_STARTED.load(Ordering::SeqCst),
+                kill_started(),
                 mask.contains(Signal::SIGHUP),
                 mask.contains(Signal::SIGTERM),
             );
@@ -2639,7 +2699,7 @@ mod tests {
         let mask = SigSet::thread_get_mask().unwrap();
         println!(
             "sleep block asked: kill started: {}, SIGTERM blocked: {}, key present: {}",
-            KILL_STARTED.load(Ordering::SeqCst),
+            kill_started(),
             mask.contains(Signal::SIGTERM),
             key.exists(),
         );
@@ -2934,12 +2994,59 @@ mod tests {
         panic!("fake destruction step failed");
     }
 
+    /// "Powers off" by exiting with [`POWERED_OFF`], and says whether the
+    /// kill thread called it.
+    struct KillThreadPowerOff;
+
+    impl PowerOff for KillThreadPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            println!(
+                "fake power-off {method:?} on the kill thread: {}",
+                KILL_THREAD.get() == Some(&std::thread::current().id())
+            );
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// Panics on the thread that calls it.
+    struct PanickingPowerOff;
+
+    impl PowerOff for PanickingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            panic!("fake {method:?} panicked");
+        }
+    }
+
     #[test]
-    fn test_a_panic_once_the_kill_started_powers_off() {
-        const NAME: &str = "kill::tests::test_a_panic_once_the_kill_started_powers_off";
+    fn test_on_panic_decides_by_thread() {
+        let kill = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id())
+            .join()
+            .unwrap();
+        let deadline = Some(DEADLINE_THREAD);
+        let socket = Some("plugkill-socket");
+
+        assert_eq!(on_panic(None, kill, None, false), OnPanic::Abort);
+        assert_eq!(on_panic(None, other, deadline, false), OnPanic::Abort);
+        assert_eq!(on_panic(None, other, socket, true), OnPanic::Abort);
+
+        assert_eq!(on_panic(Some(kill), kill, None, false), OnPanic::PowerOff);
+        assert_eq!(on_panic(Some(kill), kill, socket, false), OnPanic::PowerOff);
+        assert_eq!(
+            on_panic(Some(kill), other, deadline, false),
+            OnPanic::PowerOff
+        );
+        assert_eq!(on_panic(Some(kill), other, socket, false), OnPanic::Unwind);
+        assert_eq!(on_panic(Some(kill), other, None, false), OnPanic::Unwind);
+        assert_eq!(on_panic(Some(kill), other, socket, true), OnPanic::PowerOff);
+    }
+
+    #[test]
+    fn test_a_panic_on_the_kill_thread_powers_off() {
+        const NAME: &str = "kill::tests::test_a_panic_on_the_kill_thread_powers_off";
         if is_child(NAME) {
-            install_panic_hook(&ExitingPowerOff);
-            KILL_STARTED.store(true, Ordering::SeqCst);
+            install_panic_hook(&KillThreadPowerOff);
+            mark_kill_started();
             fake_destruction_step();
             unreachable!();
         }
@@ -2948,7 +3055,121 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
         assert!(
-            stdout.contains("fake power-off: RebootPowerOff"),
+            stdout.contains("fake power-off RebootPowerOff on the kill thread: true"),
+            "{stdout}"
+        );
+    }
+
+    /// A thread that panics while the kill runs ends, and the kill goes on
+    /// to shred the key and power off from its own thread.
+    #[test]
+    fn test_a_panic_on_another_thread_leaves_the_kill_running() {
+        const NAME: &str = "kill::tests::test_a_panic_on_another_thread_leaves_the_kill_running";
+        if is_child(NAME) {
+            install_panic_hook(&KillThreadPowerOff);
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.do_sync = false;
+            config.destruction.files_to_remove = vec![dir.join("key")];
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &KillThreadPowerOff,
+                &|| {
+                    let other = std::thread::Builder::new()
+                        .name("plugkill-socket".into())
+                        .spawn(fake_destruction_step)
+                        .unwrap();
+                    println!("the other thread panicked: {}", other.join().is_err());
+                },
+                None,
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        fs::write(&key, b"secret").unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("the other thread panicked: true"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("on the kill thread: false"), "{stdout}");
+        assert!(
+            stdout.contains("fake power-off RebootPowerOff on the kill thread: true"),
+            "{stdout}"
+        );
+        assert!(!key.exists(), "the key was not shredded");
+    }
+
+    /// The deadline thread panics in its power-off, and the hook powers off
+    /// while the kill thread is still busy.
+    #[test]
+    fn test_a_panic_on_the_deadline_thread_powers_off() {
+        const NAME: &str = "kill::tests::test_a_panic_on_the_deadline_thread_powers_off";
+        if is_child(NAME) {
+            install_panic_hook(&KillThreadPowerOff);
+            let deadline = Deadline::start(&PanickingPowerOff).unwrap();
+            mark_kill_started();
+            assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("fake power-off RebootPowerOff on the kill thread: false"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("still running"), "{stdout}");
+    }
+
+    /// Panics when dropped.
+    struct PanicOnDrop;
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("fake drop failed");
+        }
+    }
+
+    /// A second panic on another thread, in a drop during its unwind, would
+    /// abort the process once the hook returns. The hook powers off instead.
+    #[test]
+    fn test_a_panic_during_an_unwind_on_another_thread_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_during_an_unwind_on_another_thread_powers_off";
+        if is_child(NAME) {
+            install_panic_hook(&KillThreadPowerOff);
+            mark_kill_started();
+            let other = std::thread::spawn(|| {
+                let _guard = PanicOnDrop;
+                fake_destruction_step();
+            });
+            let _ = other.join();
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("fake power-off RebootPowerOff on the kill thread: false"),
             "{stdout}"
         );
     }

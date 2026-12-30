@@ -401,7 +401,7 @@ The module runs plugkill as a hardened systemd service: restricted capabilities,
 
 It always passes `--socket-group`, set from `services.plugkill.socketGroup` (default `plugkill`). plugkill then chowns the socket to that group and sets it mode 0660, so the group is the intended way to reach the socket without root. The module ships `/run/plugkill` at mode 0755, so group members can traverse it and connect. The socket's own 0660 mode and group ownership are what restrict access.
 
-The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon 120 s to stop.
+The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon `deadline_secs` plus 30 s to stop, and at least 120 s. A kill blocks SIGTERM, so a shutdown during one waits that long before it ends the daemon with SIGKILL.
 
 Each destruction path goes into `ReadWritePaths` with a `-` prefix, so a missing file does not stop the unit from starting. The parent directories stay read-only, so under this unit a shredded file is overwritten but its directory entry may remain, and a shredded folder is emptied but not removed. The unit runs with `PrivateTmp`, so a destruction path under `/tmp` or `/var/tmp` would name the daemon's own empty copy; the module refuses such a path at evaluation.
 
@@ -464,6 +464,10 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 ```
+
+A kill blocks SIGTERM, so a `systemctl poweroff` or a press of the power key during one waits `TimeoutStopSec` and then ends the daemon with SIGKILL, wherever the kill has got to. 120 s covers the default `deadline_secs` of 30: if you raise `deadline_secs`, raise `TimeoutStopSec` to at least 30 s more than it. With `deadline_secs = 0` nothing else limits the kill, and a shutdown cuts off a kill that runs longer than 120 s.
+
+The power-off tries `reboot(2)` first, which works with the `CAP_SYS_BOOT` the daemon has as root, and that is the step that powers off. The `Sysrq` step after it does not work under this unit or the NixOS one: `ProtectKernelTunables=true` makes `/proc/sysrq-trigger` read-only, so its write fails.
 
 ```bash
 sudo systemctl daemon-reload
