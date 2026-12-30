@@ -167,6 +167,15 @@ struct Cli {
 }
 
 fn main() {
+    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
+    // SAFETY: remove_var races with every other thread that reads or writes
+    // the environment, so it is sound only while the process has one thread.
+    // That is why it comes first in main(): nothing has started a thread yet.
+    // The control socket, the deadline thread and the D-Bus calls all start
+    // theirs later. Removing it keeps kill commands, swapoff, dd and poweroff
+    // from inheriting it.
+    unsafe { std::env::remove_var("NOTIFY_SOCKET") };
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
         .format_timestamp_secs()
         .init();
@@ -717,7 +726,6 @@ fn main() {
         initial_mode,
     );
 
-    let notify_socket = std::env::var_os("NOTIFY_SOCKET");
     let mut notify_warned = false;
 
     let wake = Arc::new(PollWake::default());
@@ -925,11 +933,13 @@ fn main() {
                 // A real kill can run for minutes (shredding, swap wipe,
                 // commands with their own timeout) and pings nothing
                 // meanwhile. The watchdog must not abort it halfway.
-                if !config_arc.read().unwrap().general.dry_run
-                    && let Err(e) = sd_notify(notify_socket.as_deref(), WATCHDOG_HOLD_FOR_KILL)
-                {
-                    warn!("cannot extend the systemd watchdog for the kill: {e}");
-                }
+                let retry_socket = notify_socket.clone();
+                hold_watchdog_for_kill(
+                    config_arc.read().unwrap().general.dry_run,
+                    |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
+                    move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+                    || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+                );
                 kill::execute_kill_sequence(
                     &config_arc.read().unwrap(),
                     &cli.config,
@@ -991,6 +1001,66 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
 /// Moves the watchdog deadline a day out, long enough for any kill sequence.
 const WATCHDOG_HOLD_FOR_KILL: &[u8] = b"WATCHDOG_USEC=86400000000";
 
+/// How long a notify message may wait for room in PID 1's queue. Any local
+/// user can fill that queue.
+const NOTIFY_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The wait between two rounds of the hold thread.
+const WATCHDOG_HOLD_RETRY_PAUSE: Duration = Duration::from_secs(1);
+
+/// Send the watchdog hold before a real kill without the kill thread ever
+/// waiting for PID 1.
+///
+/// `send_now` gets one attempt on the calling thread and must not wait. If
+/// it fails, a thread keeps trying through `send_waiting`: each round the
+/// hold, and if that is refused `WATCHDOG=1` and then `pause`, until a hold
+/// is accepted. Until then the pings keep the watchdog from running out.
+/// The thread logs, never the caller: the kill deadline is armed only after
+/// this returns, and a log write can block. A dry run sends nothing. Returns
+/// the thread, if one was started; the daemon does not join it, the process
+/// ends with the kill.
+fn hold_watchdog_for_kill<S, P>(
+    dry_run: bool,
+    send_now: impl FnOnce(&[u8]) -> std::io::Result<()>,
+    mut send_waiting: S,
+    mut pause: P,
+) -> Option<std::thread::JoinHandle<()>>
+where
+    S: FnMut(&[u8]) -> std::io::Result<()> + Send + 'static,
+    P: FnMut() + Send + 'static,
+{
+    if dry_run {
+        return None;
+    }
+    let first = match send_now(WATCHDOG_HOLD_FOR_KILL) {
+        Ok(()) => return None,
+        Err(e) => e.to_string(),
+    };
+    let reason = first.clone();
+    let spawned = std::thread::Builder::new()
+        .name("plugkill-watchdog-hold".into())
+        .spawn(move || {
+            warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+            loop {
+                if send_waiting(WATCHDOG_HOLD_FOR_KILL).is_ok() {
+                    info!("the systemd watchdog is extended for the kill");
+                    return;
+                }
+                let _ = send_waiting(b"WATCHDOG=1");
+                pause();
+            }
+        });
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(e) => {
+            warn!(
+                "cannot extend the systemd watchdog for the kill: {first}; no thread to retry: {e}"
+            );
+            None
+        }
+    }
+}
+
 /// A core dump would put the config (shred list, kill commands) and device
 /// lists on disk where melt_self does not reach. The unit sets `LimitCORE=0`;
 /// this also covers FreeBSD and unit files written before that line.
@@ -1009,7 +1079,7 @@ fn disable_core_dumps() -> std::io::Result<()> {
 /// Tell the systemd watchdog a poll completed. Only the first failure is
 /// logged: one that persists ends in a watchdog restart, which logs itself.
 fn ping_watchdog(socket: Option<&OsStr>, warned: &mut bool) {
-    if let Err(e) = sd_notify(socket, b"WATCHDOG=1")
+    if let Err(e) = sd_notify(socket, b"WATCHDOG=1", NOTIFY_SEND_TIMEOUT)
         && !*warned
     {
         *warned = true;
@@ -1019,11 +1089,19 @@ fn ping_watchdog(socket: Option<&OsStr>, warned: &mut bool) {
 
 /// Send one sd_notify(3) message to `socket`, the service's `NOTIFY_SOCKET`.
 /// Without one, not run by systemd or not asked to notify, this does nothing.
-fn sd_notify(socket: Option<&OsStr>, message: &[u8]) -> std::io::Result<()> {
+/// A send that finds no room in the queue within `wait` fails; with a `wait`
+/// of zero it fails at once.
+fn sd_notify(socket: Option<&OsStr>, message: &[u8], wait: Duration) -> std::io::Result<()> {
     let Some(path) = socket.filter(|p| !p.is_empty()) else {
         return Ok(());
     };
     let sock = UnixDatagram::unbound()?;
+    if wait.is_zero() {
+        // set_write_timeout rejects a zero duration.
+        sock.set_nonblocking(true)?;
+    } else {
+        sock.set_write_timeout(Some(wait))?;
+    }
     match path.as_bytes().strip_prefix(b"@") {
         #[cfg(target_os = "linux")]
         Some(name) => {
@@ -5601,7 +5679,7 @@ mod tests {
         let mut warned = false;
 
         ping_watchdog(None, &mut warned);
-        assert!(sd_notify(Some(OsStr::new("")), b"WATCHDOG=1").is_ok());
+        assert!(sd_notify(Some(OsStr::new("")), b"WATCHDOG=1", NOTIFY_SEND_TIMEOUT).is_ok());
 
         let mut buf = [0u8; 64];
         assert!(
@@ -5632,11 +5710,137 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
 
-        sd_notify(Some(OsStr::new(&format!("@{name}"))), b"WATCHDOG=1").unwrap();
+        sd_notify(
+            Some(OsStr::new(&format!("@{name}"))),
+            b"WATCHDOG=1",
+            NOTIFY_SEND_TIMEOUT,
+        )
+        .unwrap();
 
         let mut buf = [0u8; 64];
         let n = listener.recv(&mut buf).expect("no watchdog ping arrived");
         assert_eq!(&buf[..n], b"WATCHDOG=1");
+    }
+
+    /// Anyone can fill PID 1's notify queue. A send then gives up within its
+    /// timeout, or at once with a timeout of zero, and does not wait for room.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sd_notify_gives_up_on_a_full_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _listener) = notify_listener(dir.path());
+        // One sender per message: a single sender stops at its own send
+        // buffer before the receiver's queue is full.
+        let mut full = false;
+        for _ in 0..100_000 {
+            let filler = UnixDatagram::unbound().unwrap();
+            filler.set_nonblocking(true).unwrap();
+            if filler.send_to(b"WATCHDOG=1", &path).is_err() {
+                full = true;
+                break;
+            }
+        }
+        assert!(full, "could not fill the notify socket's queue");
+
+        for wait in [Duration::ZERO, Duration::from_millis(100)] {
+            let path = path.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(sd_notify(Some(path.as_os_str()), b"WATCHDOG=1", wait));
+            });
+            let result = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("sd_notify with a wait of {wait:?} kept waiting"));
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "wait {wait:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_watchdog_hold_accepted_at_once_starts_no_thread() {
+        let mut sent_now = Vec::new();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+
+        let thread = hold_watchdog_for_kill(
+            false,
+            |message| {
+                sent_now.push(message.to_vec());
+                Ok(())
+            },
+            move |message| {
+                let _ = tx.send(message.to_vec());
+                Ok(())
+            },
+            || {},
+        );
+
+        assert!(thread.is_none(), "an accepted hold needs no retry thread");
+        assert_eq!(sent_now, [WATCHDOG_HOLD_FOR_KILL]);
+        assert_eq!(
+            rx.iter().count(),
+            0,
+            "nothing goes through the waiting send"
+        );
+    }
+
+    #[test]
+    fn test_watchdog_hold_refused_at_once_is_retried_on_a_thread() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+        let refused = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        let mut sent_now = 0;
+        let mut holds = 0;
+
+        let thread = hold_watchdog_for_kill(
+            false,
+            |_| {
+                sent_now += 1;
+                Err(refused())
+            },
+            move |message| {
+                if holds == 0 {
+                    release_rx.recv().unwrap();
+                }
+                sent_tx.send(message.to_vec()).unwrap();
+                if message != WATCHDOG_HOLD_FOR_KILL {
+                    return Ok(());
+                }
+                holds += 1;
+                if holds == 3 { Ok(()) } else { Err(refused()) }
+            },
+            move || pause_tx.send(()).unwrap(),
+        )
+        .expect("a refused hold must start the retry thread");
+
+        // Back here while the thread still waits for the release: the
+        // caller did not wait for it.
+        assert_eq!(sent_now, 1);
+        assert_eq!(thread.thread().name(), Some("plugkill-watchdog-hold"));
+        assert!(sent_rx.try_recv().is_err());
+
+        release_tx.send(()).unwrap();
+        thread.join().unwrap();
+
+        let ping = b"WATCHDOG=1".as_slice();
+        let hold = WATCHDOG_HOLD_FOR_KILL;
+        let sent: Vec<Vec<u8>> = sent_rx.iter().collect();
+        assert_eq!(sent, [hold, ping, hold, ping, hold]);
+        assert_eq!(pause_rx.iter().count(), 2);
+    }
+
+    #[test]
+    fn test_watchdog_hold_in_a_dry_run_sends_nothing() {
+        let thread = hold_watchdog_for_kill(
+            true,
+            |_| panic!("a dry run sent the hold"),
+            |_| panic!("a dry run sent through the waiting send"),
+            || panic!("a dry run waited"),
+        );
+        assert!(thread.is_none(), "a dry run starts no thread");
     }
 
     #[test]
