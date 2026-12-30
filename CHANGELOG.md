@@ -18,17 +18,15 @@ change between minor versions, and any such change is listed here.
   most, the cap disarm has. That includes the Learn switch of plugkill-gui.
   `learn` takes an optional `timeout_secs` and `plugkill --learn` an
   optional number of seconds, both 3600 when left out, and a longer time is
-  refused. When the time is up plugkill switches back to enforce mode and
-  logs a warning. The baselines do not change, so anything that still
-  differs from them then is a violation on the next poll, and kills: a
-  device plugged in or unplugged during learning mode, and on a bus
-  switched on with a policy other than `monitor`, AC power still unplugged,
-  a watched network link still down, the lid still closed, or a PCI or
-  display change. To change hardware, use disarm instead, which
-  re-captures the baselines when it ends. On Linux the time also runs out
-  while the machine is suspended. `status` reports the time left as
-  `learn_remaining_secs`. Learning mode started with `--learn-mode` has no
-  limit, as before, and a `learn` sent to it changes nothing.
+  refused. When the time is up plugkill re-captures its baselines, as when
+  a disarm runs out, switches back to enforce mode and logs a warning.
+  Running out of time never kills by itself. The cost is the same as after
+  a disarm: a device plugged in during learning mode and still connected
+  when the time is up is accepted from then on. `enforce` keeps the
+  baselines, as before. On Linux the time also runs out while the machine
+  is suspended. `status` reports the time left as `learn_remaining_secs`.
+  Learning mode started with `--learn-mode` has no limit, as before, and a
+  `learn` sent to it changes nothing.
 - NixOS module: `services.plugkill.requireAuth` is on by default. Every
   install that does not set it asks for a password for disarm, learn,
   reload and allowing a device after its next rebuild. With no polkit agent

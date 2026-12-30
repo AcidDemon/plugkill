@@ -93,8 +93,9 @@ pub struct DaemonState {
     pub violations_logged: u64,
     pub last_poll: Option<Instant>,
     pub reload_pending: bool,
-    /// Set on re-arm (socket `arm` command or disarm-timeout expiry). The main
-    /// loop takes it, re-captures every enabled bus baseline, and clears it.
+    /// Set on re-arm (socket `arm` command or disarm-timeout expiry) and when
+    /// learn mode runs out. The main loop takes it, re-captures every enabled
+    /// bus baseline, and clears it.
     pub rebaseline_pending: bool,
     /// Reason for a kill requested over the control socket. Set by
     /// `socket::handle_kill`, drained by the main loop, never run on the
@@ -229,22 +230,26 @@ impl DaemonState {
         true
     }
 
-    /// The switch to enforce mode, shared by the socket `enforce` and the
-    /// learn-mode timeout. The baselines stay, so a device that came in during
-    /// learn mode and is still there is a violation on the next poll.
+    /// The switch to enforce mode. The baselines stay: after a socket
+    /// `enforce`, a device that came in during learn mode and is still there
+    /// is a violation on the next poll. The learn-mode timeout calls this and
+    /// asks for new baselines as well.
     pub fn enforce(&mut self) {
         self.mode = DaemonMode::Enforce;
         self.learn_until = None;
     }
 
-    /// Back to enforce mode if learn mode has run out at `now`. True when it
-    /// did. The learn mode `--learn-mode` starts has no deadline, so it never
-    /// runs out.
+    /// Back to enforce mode if learn mode has run out at `now`, with new
+    /// baselines before the next check, as when a disarm runs out, so running
+    /// out never kills by itself. True when it ran out. A disarmed daemon
+    /// stays disarmed. The learn mode `--learn-mode` starts has no deadline,
+    /// so it never runs out.
     pub fn enforce_if_learn_expired(&mut self, now: BootInstant) -> bool {
         if self.learn_until.is_none_or(|deadline| now < deadline) {
             return false;
         }
         self.enforce();
+        self.rebaseline_pending = true;
         true
     }
 
@@ -544,15 +549,42 @@ mod tests {
 
         assert!(!st.enforce_if_learn_expired(after(now, 3599)));
         assert_eq!(st.mode, DaemonMode::Learn);
+        assert!(!st.rebaseline_pending);
 
         assert!(st.enforce_if_learn_expired(after(now, 3600)));
         assert_eq!(st.mode, DaemonMode::Enforce);
         assert!(st.learn_until.is_none());
         assert!(
-            !st.rebaseline_pending,
-            "what came in during learn mode must stay a violation"
+            std::mem::take(&mut st.rebaseline_pending),
+            "the end of learn mode must take new baselines before the next check"
         );
         assert!(!st.enforce_if_learn_expired(after(now, 3601)), "only once");
+        assert!(!st.rebaseline_pending, "new baselines only once");
+    }
+
+    /// Learn mode that runs out during a disarm leaves the disarm running,
+    /// and the re-arm at its end takes new baselines once more.
+    #[test]
+    fn test_learn_mode_that_runs_out_while_disarmed_leaves_the_disarm_alone() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+        st.learn_until = Some(after(now, 600));
+        st.armed = false;
+        st.disarm_until = Some(after(now, 1200));
+
+        assert!(!st.rearm_if_expired(after(now, 600)));
+        assert!(st.enforce_if_learn_expired(after(now, 600)));
+        assert_eq!(st.mode, DaemonMode::Enforce);
+        assert!(!st.armed, "the end of learn mode armed the daemon");
+        assert_eq!(st.disarm_until, Some(after(now, 1200)));
+        assert!(std::mem::take(&mut st.rebaseline_pending));
+
+        assert!(st.rearm_if_expired(after(now, 1200)));
+        assert!(st.armed);
+        assert!(
+            st.rebaseline_pending,
+            "the re-arm takes new baselines again"
+        );
     }
 
     /// The learn mode `--learn-mode` starts has no limit.

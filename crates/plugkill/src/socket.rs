@@ -1280,7 +1280,7 @@ fn handle_learn(
 
     let mut st = state.lock().unwrap();
     // A deadline here would end the learn mode root started with
-    // --learn-mode, and the daemon would start killing an hour later.
+    // --learn-mode, and the daemon would be enforcing an hour later.
     if st.mode == DaemonMode::Learn && st.learn_until.is_none() {
         info!(
             "already in learning mode with no time limit, nothing to do for {}",
@@ -1299,7 +1299,10 @@ fn handle_learn(
     );
 
     Response::ok(serde_json::json!({
-        "message": format!("switched to learning mode for {}", format_duration(secs)),
+        "message": format!(
+            "switched to learning mode for {}, then new baselines and enforce mode",
+            format_duration(secs)
+        ),
         "learn_until_secs": secs,
     }))
 }
@@ -3267,7 +3270,10 @@ mod tests {
 
         assert!(resp.ok, "{:?}", resp.error);
         let data = resp.data.expect("learn response carries data");
-        assert_eq!(data["message"], "switched to learning mode for 1h 0m 0s");
+        assert_eq!(
+            data["message"],
+            "switched to learning mode for 1h 0m 0s, then new baselines and enforce mode"
+        );
         assert_eq!(data["learn_until_secs"], 3600);
         let latest = secs_from(BootInstant::now(), 3600);
         let mut s = st.lock().unwrap();
@@ -3308,7 +3314,7 @@ mod tests {
         let resp = handle_learn(&st, Some(600), Some(1000));
         assert_eq!(
             resp.data.unwrap()["message"],
-            "switched to learning mode for 10m 0s"
+            "switched to learning mode for 10m 0s, then new baselines and enforce mode"
         );
 
         let mut s = st.lock().unwrap();
@@ -3351,25 +3357,83 @@ mod tests {
         assert!(st.lock().unwrap().enforce_if_learn_expired(resumed));
     }
 
-    /// Learn mode from `learn` ends after the hour, and the violation after
-    /// that is a kill again. Only the decision is taken, under dry run.
+    /// Learn mode from `learn` ends with new baselines, as a disarm that runs
+    /// out does: what changed during the hour does not kill at the first poll
+    /// after it, and a change after that does. The USB check of a poll, with
+    /// only the decision taken, under dry run.
     #[test]
-    fn test_a_violation_kills_again_once_learn_mode_runs_out() {
+    fn test_the_end_of_learn_mode_accepts_what_changed_and_a_new_device_kills() {
         let mut cfg = Config::default();
         cfg.general.dry_run = true;
+        cfg.general.watch_thunderbolt = false;
+        cfg.general.watch_sdcard = false;
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        let usb_id = |vendor: &str, product: &str| usb::UsbDeviceId {
+            vendor_id: vendor.to_string(),
+            product_id: product.to_string(),
+        };
+        let (hub, dock, stick, phone) = (
+            usb_id("1d6b", "0002"),
+            usb_id("17ef", "a396"),
+            usb_id("0781", "5583"),
+            usb_id("18d1", "4ee7"),
+        );
+        let plugged = |ids: &[&usb::UsbDeviceId]| {
+            usb::DeviceSnapshot::from_map(ids.iter().map(|&id| (id.clone(), 1)).collect())
+        };
+        let mut bl = empty_baselines();
+        bl.usb = Some(plugged(&[&hub, &dock]));
+        let baselines = Arc::new(RwLock::new(bl));
         let st = state();
+        // None when nothing differs from the USB baseline, else whether the
+        // violation kills.
+        let poll = |live: &usb::DeviceSnapshot| {
+            let bl = baselines.read().unwrap();
+            let change = live.detect_changes(
+                bl.usb.as_ref().expect("a USB baseline"),
+                &crate::build_usb_whitelist(&cfg, &std::collections::HashSet::new()),
+            )?;
+            let description = format!("USB VIOLATION: {change}");
+            Some(crate::handle_violation(&st, "usb", &description, &cfg))
+        };
+
         assert!(handle_learn(&st, None, Some(1000)).ok);
-        assert!(
-            !crate::handle_violation(&st, "usb", "USB VIOLATION: test", &cfg),
-            "learn mode only logs"
+        let undocked = plugged(&[&hub, &stick]);
+        assert_eq!(poll(&undocked), Some(false), "learn mode only logs");
+
+        // The first poll after the hour: the state drain, then the baseline
+        // step, as the poll loop runs them.
+        let ran_out = secs_from(BootInstant::now(), 3600);
+        let rebaseline = {
+            let mut s = st.lock().unwrap();
+            assert!(s.enforce_if_learn_expired(ran_out));
+            std::mem::take(&mut s.rebaseline_pending)
+        };
+        crate::poll_baselines(
+            || Ok((undocked.clone(), HashMap::new())),
+            &config,
+            &baselines,
+            &st,
+            rebaseline,
+            &mut crate::BaselineFailures::default(),
+            ran_out,
+        );
+        assert_eq!(st.lock().unwrap().mode, DaemonMode::Enforce);
+        assert_eq!(
+            poll(&undocked),
+            None,
+            "what changed during learn mode is in the new baselines"
         );
 
-        let ran_out = secs_from(BootInstant::now(), 3600);
-        assert!(st.lock().unwrap().enforce_if_learn_expired(ran_out));
-
-        assert!(
-            crate::handle_violation(&st, "usb", "USB VIOLATION: test", &cfg),
-            "a violation after the hour must kill"
+        assert_eq!(
+            poll(&plugged(&[&hub, &stick, &phone])),
+            Some(true),
+            "a device plugged in after the hour must kill"
+        );
+        assert_eq!(
+            poll(&plugged(&[&hub, &stick, &dock])),
+            Some(true),
+            "a device unplugged during learn mode is new when it comes back"
         );
     }
 
@@ -3402,6 +3466,21 @@ mod tests {
         assert!(s.learn_until.is_some());
         assert!(s.enforce_if_learn_expired(secs_from(BootInstant::now(), 3600)));
         assert_eq!(s.mode, DaemonMode::Enforce);
+    }
+
+    /// Unlike the end of the time limit, a socket `enforce` keeps the
+    /// baselines.
+    #[test]
+    fn test_enforce_over_the_socket_keeps_the_baselines() {
+        let st = state();
+        assert!(handle_learn(&st, None, Some(1000)).ok);
+
+        assert!(handle_enforce(&st, Some(1000)).ok);
+
+        let s = st.lock().unwrap();
+        assert_eq!(s.mode, DaemonMode::Enforce);
+        assert!(s.learn_until.is_none());
+        assert!(!s.rebaseline_pending, "a socket enforce took new baselines");
     }
 
     #[test]
