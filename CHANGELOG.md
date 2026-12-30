@@ -48,6 +48,11 @@ change between minor versions, and any such change is listed here.
   Settings ends with the kill deadline, as
   `Kill deadline: powers off 30 s after a kill starts`, or as
   `Kill deadline: off` when `deadline_secs` is 0.
+- `plugkill --status`, the tray menu and the dashboard show how long
+  learning mode has left when it has a time limit:
+  `Learning, nothing is killed, enforces again in 52m 3s`.
+  `plugkill --status` also prints `Learn ends: in 52m 3s`. Learning mode
+  started with `--learn-mode` has no time limit and shows none.
 
 ### Changed
 

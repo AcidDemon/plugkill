@@ -62,7 +62,7 @@ pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
         TrayState::Disarmed { .. } => ("disarmed", "pill-disarmed"),
         TrayState::KillPending { .. } => ("kill pending", "pill-pending"),
         TrayState::DryRun => ("dry run", "pill-learning"),
-        TrayState::Learning => ("learn", "pill-learning"),
+        TrayState::Learning { .. } => ("learn", "pill-learning"),
         TrayState::Pairing { .. } => ("pairing", "pill-learning"),
         TrayState::Degraded { .. } => ("degraded", "pill-learning"),
         TrayState::Starting => ("starting", "pill-learning"),
@@ -504,6 +504,16 @@ mod tests {
         assert_eq!(m.pill, ("learn", "pill-learning"));
         assert_eq!(m.mode_learn, Some(true));
         assert_eq!(m.footer, "Up 2h 7m\n3 violations");
+    }
+
+    #[test]
+    fn test_a_timed_learn_mode_counts_down_in_the_header_and_keeps_the_presets() {
+        let s = watching_all(serde_json::json!({"mode": "learn", "learn_remaining_secs": 3123}));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(m.title, "Learning");
+        assert_eq!(m.detail, "nothing is killed, enforces again in 52m 3s");
+        assert_eq!(m.pill, ("learn", "pill-learning"));
+        assert_eq!(m.body, Body::Presets);
     }
 
     /// A bus switched on with policy `monitor` is listed with its state, and

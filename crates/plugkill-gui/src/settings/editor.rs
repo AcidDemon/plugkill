@@ -920,7 +920,10 @@ fn build_sections(root: &gtk::Box, ctx: &Ctx, attached: &Attachments) {
         |c, v| c.pci.policy = v,
     );
     let pci_hint = label(&["state-detail"]);
-    pci_hint.set_label("Selectors never triggered on, matched as substrings.");
+    pci_hint.set_label(
+        "Selectors never triggered on. A full selector matches only that device, a shorter \
+         entry any selector that contains it.",
+    );
     pci.append(&pci_hint);
     table(&pci, ctx, attached, ListKind::Pci, "0000:01:00.0");
 

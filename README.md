@@ -77,7 +77,7 @@ sudo plugkill --reload              # reload the config without restarting
 
 There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment.
 
-Learning mode switched on over the socket has the same cap. `--learn` takes an optional number of seconds, at most 3600, and lasts 3600 without one; a longer time is refused. When the time is up, plugkill re-captures its baselines from whatever is connected at that moment, as when a disarm runs out, goes back to enforce mode and logs a warning. Running out of time never kills by itself. The cost is the same as after a disarm: a device plugged in during learning mode and still connected when the time is up is accepted from then on, and a device unplugged during it counts as new when it is plugged back in. `--enforce` ends learning mode sooner but keeps the baselines as they were, so a change from learning mode that is still there can kill on the next poll. Another `--learn` starts the time again. On Linux the time keeps running while the machine is suspended. `--status --json` shows what is left as `learn_remaining_secs`. Learning mode started with `--learn-mode` has no time limit and lasts until `--enforce`, and a `--learn` sent to it changes nothing.
+Learning mode switched on over the socket has the same cap. `--learn` takes an optional number of seconds, at most 3600, and lasts 3600 without one; a longer time is refused. When the time is up, plugkill re-captures its baselines from whatever is connected at that moment, as when a disarm runs out, goes back to enforce mode and logs a warning. Running out of time never kills by itself. The cost is the same as after a disarm: a device plugged in during learning mode and still connected when the time is up is accepted from then on, and a device unplugged during it counts as new when it is plugged back in. `--enforce` ends learning mode sooner but keeps the baselines as they were, so a change from learning mode that is still there can kill on the next poll. Another `--learn` starts the time again. On Linux the time keeps running while the machine is suspended. `--status`, the tray menu and the dashboard show what is left, and `--status --json` has it as `learn_remaining_secs`. Learning mode started with `--learn-mode` has no time limit and lasts until `--enforce`, and a `--learn` sent to it changes nothing.
 
 The protocol is line-delimited JSON, so scripting it directly works too:
 
@@ -260,7 +260,15 @@ grace_secs = 0
 
 [pci]
 policy = "monitor"               # kill, monitor
-ignore = []                      # selectors to ignore, e.g. "0000:01:00.0" ("pci0:1:0:0" on FreeBSD)
+# On Linux a selector is the name of the device's directory under
+# /sys/bus/pci/devices, in lowercase and with the domain, such as
+# "0000:01:00.0". On FreeBSD it is what pciconf -l prints between the @ and
+# the last colon, such as "pci0:1:0:0". A full selector matches only that
+# device. A shorter entry matches any selector that contains it, so
+# "0000:00:1f" also matches "10000:00:1f.0" and "pci0:1:1" also matches
+# "pci0:1:10:0". An address without the domain, such as "01:00.0", is a
+# shorter entry and matches that address in every domain.
+ignore = []                      # selectors to ignore
 
 [display]
 policy = "monitor"               # kill, monitor
