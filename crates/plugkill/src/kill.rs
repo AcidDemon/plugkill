@@ -284,8 +284,12 @@ fn sync_within(sync: impl FnOnce() + Send + 'static, limit: Duration) -> bool {
     }
     match returned.recv_timeout(limit) {
         Ok(()) => true,
-        Err(_) => {
+        Err(mpsc::RecvTimeoutError::Timeout) => {
             warn!("sync has not returned after {limit:?}, going on without waiting for it");
+            false
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn!("the sync thread ended before sync returned, going on without it");
             false
         }
     }
@@ -458,8 +462,14 @@ fn shred_on_worker<'t>(
             work();
             let _ = done.send(());
         })?;
-    if !wait_until(&answered, stop) {
-        warn!("the shredding has not ended at its stop time, going on without waiting for it");
+    match wait_until(&answered, stop) {
+        Ok(()) => {}
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn!("the shredding has not ended at its stop time, going on without waiting for it")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            warn!("the shredding thread ended early, going on without it")
+        }
     }
     match progress.swap(REPORTED, Ordering::SeqCst) {
         REPORTED => Ok(&[]),
@@ -468,22 +478,30 @@ fn shred_on_worker<'t>(
 }
 
 /// Wait for a message on `answered` until `stop`, or without a limit when
-/// there is none. True if one came.
-fn wait_until(answered: &mpsc::Receiver<()>, stop: Option<BootInstant>) -> bool {
+/// there is none. `Timeout` means `stop` has passed, `Disconnected` that the
+/// sender is gone without sending.
+fn wait_until(
+    answered: &mpsc::Receiver<()>,
+    stop: Option<BootInstant>,
+) -> Result<(), mpsc::RecvTimeoutError> {
     let Some(stop) = stop else {
-        return answered.recv().is_ok();
+        return answered
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
     };
     loop {
         let left = stop.saturating_duration_since(BootInstant::now());
         if left.is_zero() {
-            return answered.try_recv().is_ok();
+            return answered.try_recv().map_err(|e| match e {
+                mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+            });
         }
         // The timeout counts on the monotonic clock, which stops during a
         // suspend, so the boot clock is read again at least this often.
         match answered.recv_timeout(left.min(DEADLINE_CHECK_INTERVAL)) {
-            Ok(()) => return true,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            answer => return answer,
         }
     }
 }
@@ -1660,6 +1678,11 @@ enum OnPanic {
 /// kill runs on `kill_thread` (`None` before a kill has started). `nested` is
 /// set when this thread panicked before: a panic during an unwind cannot
 /// unwind, and Rust aborts the process once the hook returns.
+///
+/// The known exception is a thread that catches a panic and goes on, as the
+/// zbus executor thread and the threads of the `blocking` pool do with each
+/// task's panic. There a second panic during one kill powers off, although
+/// the first was caught.
 fn on_panic(
     kill_thread: Option<ThreadId>,
     id: ThreadId,
@@ -1677,7 +1700,8 @@ fn on_panic(
 }
 
 thread_local! {
-    /// Whether the panic hook has run on this thread before.
+    /// Whether the panic hook has run on this thread before. It can go once
+    /// `PanicHookInfo::can_unwind` is stable (rust-lang/rust#92988).
     static PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1690,18 +1714,17 @@ pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
         let kill = KILL_THREAD.get().copied();
         let thread = std::thread::current();
         let nested = PANICKED.try_with(|p| p.replace(true)).unwrap_or(true);
+        let name = thread.name().unwrap_or("<unnamed>");
         match on_panic(kill, thread.id(), thread.name(), nested) {
             OnPanic::PowerOff => {
-                error!("panic during the kill sequence, powering off: {info}");
+                error!("panic on thread {name} during the kill sequence, powering off: {info}");
                 power_off(power);
             }
             OnPanic::Unwind => {
-                error!(
-                    "panic on another thread during the kill sequence, the kill goes on: {info}"
-                );
+                error!("panic on thread {name} during the kill sequence, the kill goes on: {info}");
             }
             OnPanic::Abort => {
-                error!("panic, aborting: {info}");
+                error!("panic on thread {name}, aborting: {info}");
                 std::process::abort();
             }
         }
@@ -2851,6 +2874,52 @@ mod tests {
         assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
 
         assert!(sync_within(|| (), Duration::from_secs(5)));
+    }
+
+    /// Ends its thread by unwinding without calling the panic hook.
+    fn end_early() {
+        std::panic::resume_unwind(Box::new("fake helper failed"));
+    }
+
+    #[test]
+    fn test_sync_within_returns_at_once_when_its_helper_ends_early() {
+        let start = Instant::now();
+        assert!(!sync_within(end_early, Duration::from_secs(60)));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+    }
+
+    /// A helper that ends without an answer is logged as one that ended
+    /// early, and not as one still running at its limit.
+    #[test]
+    fn test_a_helper_that_ends_early_has_its_own_log_line() {
+        const NAME: &str = "kill::tests::test_a_helper_that_ends_early_has_its_own_log_line";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            assert!(!sync_within(end_early, Duration::from_secs(60)));
+            let stop = later(BootInstant::now(), 60);
+            shred_on_worker(&[], &AtomicUsize::new(0), Some(stop), end_early).unwrap();
+            return;
+        }
+
+        let out = run_child(NAME, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("the sync thread ended before sync returned"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("the shredding thread ended early"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("has not returned"), "{stderr}");
+        assert!(
+            !stderr.contains("has not ended at its stop time"),
+            "{stderr}"
+        );
     }
 
     /// A `swapoff` that ran into its time limit counts as failed: with the
@@ -4173,6 +4242,8 @@ mod tests {
 
     /// A second panic on another thread, in a drop during its unwind, would
     /// abort the process once the hook returns. The hook powers off instead.
+    /// It cannot tell this from a second panic on a thread that caught the
+    /// first and went on, and powers off for that one too, see [`on_panic`].
     #[test]
     fn test_a_panic_during_an_unwind_on_another_thread_powers_off() {
         const NAME: &str =
@@ -4196,6 +4267,62 @@ mod tests {
         assert!(
             stdout.contains("fake power-off RebootPowerOff on the kill thread: false"),
             "{stdout}"
+        );
+    }
+
+    /// A shred worker that panics during a kill with no stop time ends the
+    /// wait at once, the targets it has not finished come back to be
+    /// reported, and the kill goes on.
+    #[test]
+    fn test_a_panic_on_the_shred_worker_ends_the_wait_and_the_kill_goes_on() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_shred_worker_ends_the_wait_and_the_kill_goes_on";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            install_panic_hook(&KillThreadPowerOff);
+            mark_kill_started();
+            // A wait that does not end fails the test instead of hanging it.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(30));
+                println!("the wait has not ended");
+                std::process::exit(3);
+            });
+            let targets = [
+                Target::File("/a".into()),
+                Target::File("/b".into()),
+                Target::Folder("/c".into()),
+            ];
+            let progress = Arc::new(AtomicUsize::new(0));
+            let worker_progress = Arc::clone(&progress);
+            let left = shred_on_worker(&targets, &progress, None, move || {
+                worker_progress.store(1, Ordering::SeqCst);
+                fake_destruction_step();
+            })
+            .unwrap();
+            let left: Vec<_> = left.iter().map(|t| t.path().to_path_buf()).collect();
+            println!("left to report: {left:?}");
+            return;
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "child: {out:?}");
+        assert!(
+            stdout.contains(r#"left to report: ["/b", "/c"]"#),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "panic on thread plugkill-shred during the kill sequence, the kill goes on"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("the shredding thread ended early"),
+            "{stderr}"
         );
     }
 
