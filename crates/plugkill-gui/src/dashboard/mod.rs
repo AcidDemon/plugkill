@@ -139,11 +139,13 @@ impl Dashboard {
         notice.set_visible(false);
         root.append(&notice);
 
-        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        mode_row.add_css_class("linked");
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        mode_row.add_css_class("segm");
         mode_row.set_homogeneous(true);
         let enforce = gtk::ToggleButton::with_label("Enforce");
         let learn = gtk::ToggleButton::with_label("Learn");
+        enforce.add_css_class("seg");
+        learn.add_css_class("seg");
         enforce.set_hexpand(true);
         learn.set_hexpand(true);
         learn.set_group(Some(&enforce));
