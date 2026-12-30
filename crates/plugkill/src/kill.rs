@@ -72,6 +72,10 @@ static KILL_THREAD: OnceLock<ThreadId> = OnceLock::new();
 /// Name of the thread [`Deadline::start`] starts.
 const DEADLINE_THREAD: &str = "plugkill-deadline";
 
+/// Name of the thread `hold_watchdog_for_kill` starts when systemd refuses
+/// the watchdog hold at the first try.
+pub(crate) const WATCHDOG_HOLD_THREAD: &str = "plugkill-watchdog-hold";
+
 /// Whether a real kill sequence has started. `status` reports it.
 pub(crate) fn kill_started() -> bool {
     KILL_THREAD.get().is_some()
@@ -1679,6 +1683,11 @@ enum OnPanic {
 /// set when this thread panicked before: a panic during an unwind cannot
 /// unwind, and Rust aborts the process once the hook returns.
 ///
+/// The watchdog hold thread powers off as well: until systemd accepts the
+/// hold, its pings keep the watchdog from killing the daemon in the middle of
+/// the kill. The hook cannot tell whether the hold was accepted, so a panic
+/// after that, in the thread's last log line, powers off too.
+///
 /// The known exception is a thread that catches a panic and goes on, as the
 /// zbus executor thread and the threads of the `blocking` pool do with each
 /// task's panic. There a second panic during one kill powers off, although
@@ -1694,6 +1703,8 @@ fn on_panic(
         Some(kill) if kill == id => OnPanic::PowerOff,
         // Nobody else enforces the deadline.
         Some(_) if name == Some(DEADLINE_THREAD) => OnPanic::PowerOff,
+        // Nobody else keeps the watchdog from ending the kill.
+        Some(_) if name == Some(WATCHDOG_HOLD_THREAD) => OnPanic::PowerOff,
         Some(_) if nested => OnPanic::PowerOff,
         Some(_) => OnPanic::Unwind,
     }
@@ -1706,9 +1717,9 @@ thread_local! {
 }
 
 /// Install the daemon's panic hook. Before a kill has started a panic logs and
-/// aborts. Once it has, see [`on_panic`]: a panic on the kill thread or the
-/// deadline thread powers off through `power`, and one on any other thread
-/// logs and leaves the kill to go on.
+/// aborts. Once it has, see [`on_panic`]: a panic on the kill thread, the
+/// deadline thread or the watchdog hold thread powers off through `power`,
+/// and one on any other thread logs and leaves the kill to go on.
 pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
     std::panic::set_hook(Box::new(move |info| {
         let kill = KILL_THREAD.get().copied();
@@ -2718,6 +2729,28 @@ mod tests {
 
         assert!(start.elapsed() < Duration::from_secs(30));
         assert!(left.is_empty());
+    }
+
+    #[test]
+    fn test_wait_until_after_the_stop_time_tells_a_gone_sender_from_a_silent_one() {
+        let passed = Some(BootInstant::now());
+
+        let (tx, rx) = mpsc::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            wait_until(&rx, passed),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+
+        let (_tx, rx) = mpsc::channel::<()>();
+        assert_eq!(
+            wait_until(&rx, passed),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(()).unwrap();
+        assert_eq!(wait_until(&rx, passed), Ok(()));
     }
 
     #[test]
@@ -4118,10 +4151,12 @@ mod tests {
             .join()
             .unwrap();
         let deadline = Some(DEADLINE_THREAD);
+        let hold = Some(WATCHDOG_HOLD_THREAD);
         let socket = Some("plugkill-socket");
 
         assert_eq!(on_panic(None, kill, None, false), OnPanic::Abort);
         assert_eq!(on_panic(None, other, deadline, false), OnPanic::Abort);
+        assert_eq!(on_panic(None, other, hold, false), OnPanic::Abort);
         assert_eq!(on_panic(None, other, socket, true), OnPanic::Abort);
 
         assert_eq!(on_panic(Some(kill), kill, None, false), OnPanic::PowerOff);
@@ -4130,6 +4165,7 @@ mod tests {
             on_panic(Some(kill), other, deadline, false),
             OnPanic::PowerOff
         );
+        assert_eq!(on_panic(Some(kill), other, hold, false), OnPanic::PowerOff);
         assert_eq!(on_panic(Some(kill), other, socket, false), OnPanic::Unwind);
         assert_eq!(on_panic(Some(kill), other, None, false), OnPanic::Unwind);
         assert_eq!(on_panic(Some(kill), other, socket, true), OnPanic::PowerOff);
@@ -4216,6 +4252,38 @@ mod tests {
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
             assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("fake power-off RebootPowerOff on the kill thread: false"),
+            "{stdout}"
+        );
+        assert!(!stdout.contains("still running"), "{stdout}");
+    }
+
+    /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a
+    /// refused hold, panics in its send, and the hook powers off while the
+    /// kill thread is still busy. This also fails if the thread gets another
+    /// name than [`WATCHDOG_HOLD_THREAD`].
+    #[test]
+    fn test_a_panic_on_the_watchdog_hold_thread_powers_off() {
+        const NAME: &str = "kill::tests::test_a_panic_on_the_watchdog_hold_thread_powers_off";
+        if is_child(NAME) {
+            install_panic_hook(&KillThreadPowerOff);
+            mark_kill_started();
+            let _hold = crate::hold_watchdog_for_kill(
+                false,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                |_| panic!("fake watchdog send panicked"),
+                || {},
+            )
+            .expect("a refused hold must start the retry thread");
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);

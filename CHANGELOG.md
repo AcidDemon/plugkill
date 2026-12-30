@@ -84,7 +84,7 @@ change between minor versions, and any such change is listed here.
 
 - A panic on another thread during a kill no longer powers off at once. The
   thread ends and the kill goes on to its own power-off. A panic on the kill
-  thread or the deadline thread still powers off.
+  thread, the deadline thread or the watchdog hold thread still powers off.
 - Re-arming after a disarm restarts the poll age that `status` reports as
   `last_poll_ms_ago`. Before, a status taken between the re-arm and the next
   poll showed `armed` with the poll age left over from before the disarm, and
