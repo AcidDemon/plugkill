@@ -225,8 +225,11 @@ fn last_poll(f: &Facts) -> Check {
     let Some(status) = &f.status else {
         return unknown(LABEL, "the daemon has not answered");
     };
+    if !status.armed {
+        return unknown(LABEL, "no passes run while the daemon is disarmed");
+    }
     match status.last_poll_ms_ago {
-        // The daemon stops counting while it is disarmed, so it reports none.
+        // An armed daemon reports none only before its first pass.
         None => unknown(LABEL, "the daemon reports none"),
         Some(ms) if ms > STALL_MS => problem(
             LABEL,
@@ -566,6 +569,7 @@ mod tests {
             seat: Some("seat0".into()),
             session: Some("3".into()),
             status: Some(Status {
+                armed: true,
                 uptime_secs: 3_700,
                 last_poll_ms_ago: Some(420),
                 config_path: "/etc/plugkill.toml".into(),
@@ -732,13 +736,47 @@ mod tests {
     #[test]
     fn test_a_poll_older_than_the_stall_window_is_a_problem() {
         let mut f = facts();
-        f.status.as_mut().unwrap().last_poll_ms_ago = Some(STALL_MS + 1);
-        assert_eq!(find(&checks(&f), "Last poll").verdict, Verdict::Problem);
+        let status = f.status.as_mut().unwrap();
+        status.armed = true;
+        status.last_poll_ms_ago = Some(STALL_MS + 1);
+        let check = find(&checks(&f), "Last poll").clone();
+        assert_eq!(check.verdict, Verdict::Problem);
+        assert!(check.fix.as_deref().unwrap().contains("journalctl"));
+    }
 
-        // A disarmed daemon stops counting, and that is not a fault.
+    #[test]
+    fn test_an_armed_daemon_with_no_poll_age_is_unknown() {
         let mut f = facts();
-        f.status.as_mut().unwrap().last_poll_ms_ago = None;
-        assert_eq!(find(&checks(&f), "Last poll").verdict, Verdict::Unknown);
+        let status = f.status.as_mut().unwrap();
+        status.armed = true;
+        status.last_poll_ms_ago = None;
+        let check = find(&checks(&f), "Last poll").clone();
+        assert_eq!(check.verdict, Verdict::Unknown);
+        assert!(check.fix.is_none());
+    }
+
+    #[test]
+    fn test_a_disarmed_daemon_with_an_old_poll_is_unknown() {
+        let mut f = facts();
+        let status = f.status.as_mut().unwrap();
+        status.armed = false;
+        status.last_poll_ms_ago = Some(90_000);
+        let check = find(&checks(&f), "Last poll").clone();
+        assert_eq!(check.verdict, Verdict::Unknown);
+        assert!(check.fix.is_none());
+        assert!(check.detail.contains("disarmed"), "{}", check.detail);
+    }
+
+    #[test]
+    fn test_a_disarmed_daemon_with_a_fresh_poll_is_still_unknown() {
+        let mut f = facts();
+        let status = f.status.as_mut().unwrap();
+        status.armed = false;
+        status.last_poll_ms_ago = Some(420);
+        let check = find(&checks(&f), "Last poll").clone();
+        assert_eq!(check.verdict, Verdict::Unknown);
+        assert!(check.fix.is_none());
+        assert!(check.detail.contains("disarmed"), "{}", check.detail);
     }
 
     #[test]
