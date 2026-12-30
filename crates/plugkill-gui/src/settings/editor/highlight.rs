@@ -4,13 +4,11 @@
 //! markup in the labels the panes already use. No syntax crate: it would tie
 //! the package to a second GTK versioned dependency for this much code.
 //!
-//! One colour set serves both grounds the stylesheet handles. The dark well
-//! is #15191d and the light one #dfe4e9, so every colour here is a mid tone
-//! that keeps at least 3:1 against both; a colour picked for one ground alone
-//! would vanish on the other, because Pango markup is absolute and does not
-//! follow the .light class.
+//! The colours are the caller's `Palette`, which the editor reads from the
+//! stylesheet. Colours in markup are absolute, so a pane keeps the ones it
+//! was rendered in until it is rendered again.
 
-use gtk::glib;
+use gtk::{gdk, glib};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -29,16 +27,27 @@ enum Token {
     Plain,
 }
 
+/// The colour of each coloured token.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Palette {
+    pub comment: gdk::RGBA,
+    pub key: gdk::RGBA,
+    pub string: gdk::RGBA,
+    pub number: gdk::RGBA,
+    pub boolean: gdk::RGBA,
+    pub punctuation: gdk::RGBA,
+}
+
 impl Token {
     /// The colour, or none for text that keeps the label's own.
-    fn colour(self) -> Option<&'static str> {
+    fn colour(self, palette: &Palette) -> Option<gdk::RGBA> {
         match self {
-            Token::Comment => Some("#6d777f"),
-            Token::Key => Some("#2f7fbf"),
-            Token::Str => Some("#2e8a4e"),
-            Token::Number => Some("#a8780f"),
-            Token::Bool => Some("#8a5cd0"),
-            Token::Punct => Some("#7e878f"),
+            Token::Comment => Some(palette.comment),
+            Token::Key => Some(palette.key),
+            Token::Str => Some(palette.string),
+            Token::Number => Some(palette.number),
+            Token::Bool => Some(palette.boolean),
+            Token::Punct => Some(palette.punctuation),
             Token::Plain => None,
         }
     }
@@ -174,16 +183,32 @@ fn string_end(rest: &str) -> usize {
     rest.len()
 }
 
+/// Escaped text in one colour. `foreground` holds no alpha, so a translucent
+/// colour adds Pango's `alpha`, in 65535ths: themes have such colours
+/// (Dracula's accent is at half), and without it the text would come out
+/// stronger than the theme's colour. Pango refuses an alpha of 0.
+fn span(colour: gdk::RGBA, escaped: &str) -> String {
+    let byte = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let alpha = match (colour.alpha().clamp(0.0, 1.0) * 65535.0).round() as u16 {
+        u16::MAX => String::new(),
+        a => format!(" alpha=\"{}\"", a.max(1)),
+    };
+    format!(
+        "<span foreground=\"#{:02x}{:02x}{:02x}\"{alpha}>{escaped}</span>",
+        byte(colour.red()),
+        byte(colour.green()),
+        byte(colour.blue()),
+    )
+}
+
 /// One line as Pango markup. The text is escaped first, so a path holding an
 /// ampersand or an angle bracket neither corrupts the pane nor vanishes.
-fn line_markup(lang: Lang, line: &str) -> String {
+fn line_markup(lang: Lang, line: &str, palette: &Palette) -> String {
     let mut out = String::new();
     for (token, text) in tokens(lang, line) {
         let escaped = glib::markup_escape_text(text);
-        match token.colour() {
-            Some(colour) => {
-                out.push_str(&format!("<span foreground=\"{colour}\">{escaped}</span>"))
-            }
+        match token.colour(palette) {
+            Some(colour) => out.push_str(&span(colour, &escaped)),
             None => out.push_str(&escaped),
         }
     }
@@ -191,9 +216,9 @@ fn line_markup(lang: Lang, line: &str) -> String {
 }
 
 /// A whole document as Pango markup.
-pub fn markup(lang: Lang, text: &str) -> String {
+pub fn markup(lang: Lang, text: &str, palette: &Palette) -> String {
     text.lines()
-        .map(|line| line_markup(lang, line))
+        .map(|line| line_markup(lang, line, palette))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -201,8 +226,8 @@ pub fn markup(lang: Lang, text: &str) -> String {
 /// One diff line: the B5 mark, and the colours inside it, so a changed line
 /// stays marked while it is highlighted (K3a). The star is bold and the
 /// colour spans sit within the bold, which is the nesting Pango accepts.
-pub fn diff_line_markup(lang: Lang, line: &str, changed: bool) -> String {
-    let body = line_markup(lang, line);
+pub fn diff_line_markup(lang: Lang, line: &str, changed: bool, palette: &Palette) -> String {
+    let body = line_markup(lang, line, palette);
     if changed {
         format!("<b>* {body}</b>")
     } else {
@@ -233,6 +258,96 @@ mod tests {
         let joined: String = spans.iter().map(|(_, t)| *t).collect();
         assert_eq!(joined, line, "the spans must rebuild the line");
         spans
+    }
+
+    /// Six opaque colours whose components are whole steps of 0x33, so each
+    /// one is spelled exactly in the markup.
+    fn palette() -> Palette {
+        let rgb = |r, g, b| gdk::RGBA::new(r, g, b, 1.0);
+        Palette {
+            comment: rgb(0.4, 0.4, 0.4),
+            key: rgb(0.0, 0.4, 0.8),
+            string: rgb(0.0, 0.6, 0.2),
+            number: rgb(0.8, 0.4, 0.0),
+            boolean: rgb(0.6, 0.2, 0.8),
+            punctuation: rgb(0.6, 0.6, 0.6),
+        }
+    }
+
+    #[test]
+    fn test_markup_uses_the_palette_it_is_given() {
+        let document = "# note\n[usb]\nwatch = true\ngrace = 30\npath = \"/x\"";
+        let out = markup(Lang::Toml, document, &palette());
+        for (colour, text) in [
+            ("#666666", "# note"),
+            ("#999999", "["),
+            ("#0066cc", "usb"),
+            ("#9933cc", "true"),
+            ("#cc6600", "30"),
+            ("#009933", "&quot;/x&quot;"),
+        ] {
+            let span = format!("<span foreground=\"{colour}\">{text}</span>");
+            assert!(out.contains(&span), "{span} in {out}");
+        }
+
+        let other = Palette {
+            key: gdk::RGBA::new(1.0, 0.0, 0.0, 1.0),
+            ..palette()
+        };
+        let out = markup(Lang::Toml, document, &other);
+        assert!(
+            out.contains("<span foreground=\"#ff0000\">usb</span>"),
+            "{out}"
+        );
+        assert!(!out.contains("#0066cc"), "{out}");
+    }
+
+    #[test]
+    fn test_a_translucent_colour_keeps_its_alpha() {
+        let half = Palette {
+            key: gdk::RGBA::new(0.0, 0.4, 0.8, 0.5),
+            ..palette()
+        };
+        let out = line_markup(Lang::Toml, "watch = true", &half);
+        assert!(
+            out.contains("<span foreground=\"#0066cc\" alpha=\"32768\">watch</span>"),
+            "{out}"
+        );
+        assert!(
+            out.contains("<span foreground=\"#9933cc\">true</span>"),
+            "an opaque colour has no alpha to carry: {out}"
+        );
+    }
+
+    /// A theme colour at alpha 0 would make `alpha="0"`, which Pango refuses,
+    /// and the pane would show nothing at all.
+    #[test]
+    fn test_pango_takes_the_markup_and_reads_its_alpha() {
+        let p = Palette {
+            key: gdk::RGBA::new(0.0, 0.4, 0.8, 0.5),
+            comment: gdk::RGBA::new(0.4, 0.4, 0.4, 0.0),
+            ..palette()
+        };
+        let line = "watch = true # off";
+        let (attrs, text, _) =
+            gtk::pango::parse_markup(&line_markup(Lang::Toml, line, &p), '\0').expect("markup");
+        assert_eq!(text, line);
+        let alphas: Vec<i32> = attrs
+            .attributes()
+            .iter()
+            .filter(|a| a.type_() == gtk::pango::AttrType::ForegroundAlpha)
+            .filter_map(|a| a.downcast_ref::<gtk::pango::AttrInt>().map(|a| a.value()))
+            .collect();
+        assert_eq!(alphas, vec![32768, 1]);
+    }
+
+    #[test]
+    fn test_plain_text_gets_no_span() {
+        assert_eq!(markup(Lang::Nix, "pkgs", &palette()), "pkgs");
+        assert_eq!(markup(Lang::Toml, "a&b", &palette()), "a&amp;b");
+        let out = line_markup(Lang::Nix, "  x = pkgs;", &palette());
+        assert!(out.starts_with("  <span"), "{out}");
+        assert!(out.contains("</span> pkgs<span"), "{out}");
     }
 
     #[test]
@@ -342,7 +457,7 @@ mod tests {
 
     #[test]
     fn test_markup_escapes_an_ampersand_and_an_angle_bracket() {
-        let out = line_markup(Lang::Toml, r#"path = "/tmp/a&b<c>""#);
+        let out = line_markup(Lang::Toml, r#"path = "/tmp/a&b<c>""#, &palette());
         assert!(out.contains("&amp;"), "{out}");
         assert!(out.contains("&lt;c&gt;"), "{out}");
         assert!(!out.contains("a&b"), "{out}");
@@ -351,7 +466,7 @@ mod tests {
     #[test]
     fn test_markup_keeps_every_character_of_the_line() {
         let line = "shred = \"/home/a&b/<x>\"";
-        let out = line_markup(Lang::Toml, line);
+        let out = line_markup(Lang::Toml, line, &palette());
         let stripped = strip(&out);
         assert_eq!(stripped, line);
     }
@@ -377,7 +492,7 @@ mod tests {
 
     #[test]
     fn test_markup_of_a_document_has_one_line_per_line() {
-        let out = markup(Lang::Toml, "[usb]\nwatch = true\n");
+        let out = markup(Lang::Toml, "[usb]\nwatch = true\n", &palette());
         assert_eq!(out.lines().count(), 2);
     }
 
@@ -398,16 +513,16 @@ mod tests {
 
     #[test]
     fn test_a_changed_diff_line_keeps_its_mark_and_its_colours() {
-        let marked = diff_line_markup(Lang::Toml, "key = \"v\"", true);
+        let marked = diff_line_markup(Lang::Toml, "key = \"v\"", true, &palette());
         assert!(marked.starts_with("<b>* "), "{marked}");
         assert!(marked.ends_with("</b>"), "{marked}");
-        let key = line_markup(Lang::Toml, "key = \"v\"");
+        let key = line_markup(Lang::Toml, "key = \"v\"", &palette());
         assert!(key.contains("<span"), "the line is coloured at all");
         // The colour spans sit inside the bold, which is what Pango takes.
         assert!(marked.contains(&key), "{marked}");
         assert_eq!(strip(&marked), "* key = \"v\"");
 
-        let plain = diff_line_markup(Lang::Toml, "key = \"v\"", false);
+        let plain = diff_line_markup(Lang::Toml, "key = \"v\"", false, &palette());
         assert!(!plain.contains("<b>"), "{plain}");
         assert_eq!(strip(&plain), "  key = \"v\"");
     }
@@ -420,7 +535,7 @@ mod tests {
     #[test]
     fn test_the_numbers_live_only_in_the_gutter() {
         let document = "[usb]\nwatch = true";
-        let code = markup(Lang::Toml, document);
+        let code = markup(Lang::Toml, document, &palette());
         let numbers = gutter(document.lines().count());
         // The copy button is handed the document itself. The markup and the
         // numbers are made from it and never mixed into it, so the clipboard

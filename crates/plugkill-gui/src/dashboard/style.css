@@ -131,6 +131,11 @@ window.plugkill-dashboard .foot > button {
   font-weight: 700;
   font-size: 15px;
 }
+/* The ring is drawn in code, in this colour (draw_ring in dashboard/mod.rs).
+   The time over it is .ring-label, in the text colour. */
+.ring {
+  color: @warning_color;
+}
 .ring-label {
   font-size: 13px;
   font-weight: 600;
@@ -188,6 +193,31 @@ window.plugkill-dashboard .foot > button {
 .settings .mono {
   font-family: monospace;
   font-size: 11.5px;
+}
+/* The syntax colours. Colours in Pango markup are absolute, so the editor
+   reads these off hidden labels and colours the panes in them (Swatches in
+   settings/editor.rs). Themes do not pick their accent and status colours to
+   carry text, so each hue is mixed halfway toward the text colour: less leaves
+   Adwaita's green and Adwaita-dark's blue under 4.5:1 on the well. */
+.syn-key {
+  color: mix(@accent_color, @window_fg_color, 0.5);
+}
+.syn-string {
+  color: mix(@success_color, @window_fg_color, 0.5);
+}
+.syn-number {
+  color: mix(@warning_color, @window_fg_color, 0.5);
+}
+/* No theme names a colour for constants. Halfway between the accent and the
+   error colour is a purple under most themes, as the boolean was before. */
+.syn-boolean {
+  color: mix(mix(@accent_color, @error_color, 0.5), @window_fg_color, 0.5);
+}
+.syn-comment {
+  color: alpha(@window_fg_color, 0.6);
+}
+.syn-punctuation {
+  color: alpha(@window_fg_color, 0.7);
 }
 /* The tree stem, and the rows it connects. Rows touch, so the row highlight
    carries the hover rather than a gap between cards. */
