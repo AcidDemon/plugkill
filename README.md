@@ -262,7 +262,7 @@ folders_to_remove = []           # shredded recursively
 melt_self = false                # delete the binary, the dir holding this config, and /var/log/plugkill
 do_sync = true
 do_wipe_swap = false
-# swap_device = "/dev/sda2"      # required when do_wipe_swap = true
+# swap_device = "/dev/sda2"      # required when do_wipe_swap = true; a swap partition, or on Linux a swap file
 
 [commands]
 kill_commands = []               # [["/usr/bin/truecrypt", "--dismount"]]

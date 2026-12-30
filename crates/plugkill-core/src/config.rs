@@ -659,6 +659,10 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
         warn!("{field} is a symlink: {} ({effect})", target.display());
     }
 
+    if let Some(problem) = swap_device_warning(&config) {
+        warn!("{problem}");
+    }
+
     Ok(config)
 }
 
@@ -698,6 +702,49 @@ fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static 
         .filter(|(_, p, _)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
         .map(|(field, p, effect)| (field, p.as_path(), effect))
         .collect()
+}
+
+/// Decide whether the swap wipe overwrites a file of this type. The kill
+/// sequence and the warning at load time both ask here, so they agree.
+///
+/// Linux swaps on a block device or a regular file. FreeBSD swaps on a
+/// character device; a swap file there is attached through an `md` device,
+/// and `swapon` takes that device, not the file. Everything else is refused
+/// with a description of what it is. On FreeBSD every device node is a
+/// character device, so an accepted type is not yet a disk: the kill sequence
+/// also refuses a target whose size is 0, as `/dev/zero` has.
+pub fn swap_target(file_type: std::fs::FileType) -> Result<(), &'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    let linux = cfg!(target_os = "linux");
+    let freebsd = cfg!(target_os = "freebsd");
+    match file_type {
+        t if linux && (t.is_file() || t.is_block_device()) => Ok(()),
+        t if freebsd && t.is_char_device() => Ok(()),
+        t if t.is_file() => Err("a regular file"),
+        t if t.is_dir() => Err("a directory"),
+        t if t.is_symlink() => Err("a symlink"),
+        t if t.is_char_device() => Err("a character device"),
+        t if t.is_block_device() => Err("a block device"),
+        t if t.is_fifo() => Err("a FIFO"),
+        t if t.is_socket() => Err("a socket"),
+        _ => Err("of an unknown file type"),
+    }
+}
+
+/// A warning when `do_wipe_swap` is on and `swap_device` is, right now,
+/// missing or of a type the kill sequence refuses to overwrite. Never an
+/// error: the device node may appear after the daemon starts, and a daemon
+/// that does not start protects nothing.
+fn swap_device_warning(config: &Config) -> Option<String> {
+    let d = &config.destruction;
+    let device = d.swap_device.as_deref().filter(|_| d.do_wipe_swap)?;
+    let problem = match std::fs::metadata(device) {
+        Err(e) => format!(": {e}"),
+        Ok(m) => format!(" is {}", swap_target(m.file_type()).err()?),
+    };
+    Some(format!(
+        "destruction.swap_device {device}{problem}; a kill that finds it like this wipes no swap"
+    ))
 }
 
 /// Parse and validate a config from TOML text, the same way a file is loaded.
@@ -803,7 +850,7 @@ folders_to_remove = []
 melt_self = false
 # Sync filesystems before shutdown
 do_sync = true
-# Wipe swap partition
+# Wipe swap: a swap partition, or on Linux a swap file
 do_wipe_swap = false
 # swap_device = "/dev/sda2"
 
@@ -1126,6 +1173,37 @@ kill_commands = [
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn test_swap_device_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let swapfile = dir.path().join("swapfile");
+        std::fs::write(&swapfile, [0u8; 4096]).unwrap();
+        let missing = dir.path().join("missing");
+
+        let load_with = |device: &Path| {
+            let f = write_config(&format!(
+                "[destruction]\ndo_wipe_swap = true\nswap_device = \"{}\"\n",
+                device.display()
+            ));
+            load_for_test(f.path()).unwrap()
+        };
+
+        let warning = swap_device_warning(&load_with(dir.path())).unwrap();
+        let expected = format!("{} is a directory;", dir.path().display());
+        assert!(warning.contains(&expected), "{warning}");
+        let warning = swap_device_warning(&load_with(&missing)).unwrap();
+        let expected = format!("{}: No such file", missing.display());
+        assert!(warning.contains(&expected), "{warning}");
+
+        let mut config = load_with(&swapfile);
+        if cfg!(target_os = "linux") {
+            assert_eq!(swap_device_warning(&config), None);
+        }
+        config.destruction.do_wipe_swap = false;
+        config.destruction.swap_device = Some(missing.display().to_string());
+        assert_eq!(swap_device_warning(&config), None);
     }
 
     #[test]

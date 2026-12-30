@@ -6,15 +6,16 @@ use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::signal::{SigSet, SigmaskHow};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
-use plugkill_core::config::Config;
+use plugkill_core::config::{Config, swap_target};
 use plugkill_core::error::Error;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -658,7 +659,9 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
     }
 }
 
-/// Wipe swap by disabling it, overwriting the device, and re-enabling.
+/// Wipe swap: run `swapoff`, overwrite `device` in place with
+/// [`overwrite_swap`], then run `swapon`. `device` is a swap partition or, on
+/// Linux, a swap file. A refused or failed overwrite is the error returned.
 fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
     if dry_run {
         info!("[DRY RUN] would wipe swap device: {device}");
@@ -676,22 +679,139 @@ fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
         warn!("swapoff failed for {device}, continuing anyway");
     }
 
-    let status = Command::new("dd")
-        .args(["if=/dev/urandom", &format!("of={device}"), "bs=1M"])
-        .stderr(std::process::Stdio::null())
-        .status();
-
-    match status {
-        Ok(s) => {
-            // dd "fails" with an exit code when it hits end of device, which is expected
-            debug!("dd overwrite of {device} finished with status: {s}");
-        }
-        Err(e) => warn!("dd failed for {device}: {e}"),
-    }
+    let result = overwrite_swap(Path::new(device));
 
     // swapon (best effort)
     let _ = Command::new("swapon").arg(device).status();
 
+    result
+}
+
+const MIB: u64 = 1 << 20;
+
+/// Overwrite the swap target at `path` in place with random data from dd.
+///
+/// The type of `path` is checked before it is opened, because opening some
+/// device nodes does something by itself: `/dev/watchdog` arms the watchdog.
+/// The target is then opened for writing, without create or truncate.
+/// O_NONBLOCK keeps a FIFO from blocking the open and O_NOCTTY keeps a tty
+/// from becoming the daemon's controlling terminal. Symlinks are followed,
+/// since `/dev/disk/by-id/...` is one.
+///
+/// The open file decides: its type is checked again, and its size is where a
+/// seek to its end lands. That is the size of a regular file or a disk, and 0
+/// for `/dev/zero` or `/dev/null`, which FreeBSD lists as character devices
+/// like its disks. A size of 0 is refused. dd gets the file as standard output
+/// and no `of=`, so it cannot create anything, and every dd run has a count,
+/// so none runs without end. uutils dd 0.10.0 still truncates a regular file
+/// on its standard output, which `overwrite_part` stops with `conv=notrunc`.
+///
+/// Each dd run starts on a descriptor at offset 0 and places itself with
+/// `seek=`: GNU and FreeBSD dd seek from the current offset, and uutils dd
+/// rewinds a block device before it seeks. The first run writes the whole
+/// MiBs. A tail of less than 1 MiB gets a second run, in blocks of the largest
+/// power of two that divides it, so an odd-sized swap file gets 1-byte blocks.
+///
+/// When the size is not a multiple of 1 MiB, the daemon holds the target open
+/// during the first dd run. The descriptor for the last run is moved into the
+/// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
+/// device when its last opener closes, and that flush belongs in the child.
+fn overwrite_swap(path: &Path) -> Result<(), Error> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| {
+        Error::Kill(format!("{what} swap device {}: {e}", path.display()))
+    };
+    let refuse = |kind: &str| fail("refusing to overwrite", &format!("it is {kind}"));
+
+    let meta = fs::metadata(path).map_err(|e| fail("cannot stat", &e))?;
+    swap_target(meta.file_type()).map_err(refuse)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| fail("cannot open", &e))?;
+    let meta = file.metadata().map_err(|e| fail("cannot stat", &e))?;
+    swap_target(meta.file_type()).map_err(refuse)?;
+
+    let size = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| fail("cannot find the size of", &e))?;
+    if size == 0 {
+        return Err(refuse("empty"));
+    }
+    file.rewind()
+        .map_err(|e| fail("cannot seek to the start of", &e))?;
+    match clear_nonblock(&file) {
+        Ok(()) => {}
+        // FreeBSD hands the flag to the driver as FIONBIO, which a disk does
+        // not answer. The flag stays set, and a write to a disk there does
+        // not return EAGAIN; if one did, dd would fail and so would the wipe.
+        #[cfg(target_os = "freebsd")]
+        Err(nix::errno::Errno::ENOTTY)
+            if std::os::unix::fs::FileTypeExt::is_char_device(&meta.file_type()) => {}
+        Err(e) => return Err(fail("cannot clear O_NONBLOCK on", &e)),
+    }
+
+    let (whole, rest) = (size / MIB, size % MIB);
+    if rest == 0 {
+        return overwrite_part(file, MIB, whole, 0, path);
+    }
+    if whole > 0 {
+        // The clone shares the file offset, which the rewind puts back at 0.
+        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+        overwrite_part(clone, MIB, whole, 0, path)?;
+        file.rewind()
+            .map_err(|e| fail("cannot seek to the start of", &e))?;
+    }
+    let bs = 1 << rest.trailing_zeros();
+    overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)
+}
+
+/// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
+/// blocks after the start. `file` must be at offset 0. `iflag=fullblock`
+/// makes a short read from /dev/urandom still count as a full block.
+/// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
+/// cuts a regular file on its standard output to the end of the run without
+/// it. `conv=fsync` gets the data to disk before power-off, which does not
+/// sync. Any exit status other than success is an error.
+fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
+    let args = [
+        format!("bs={bs}"),
+        format!("count={count}"),
+        format!("seek={seek}"),
+        "iflag=fullblock".to_string(),
+        "conv=notrunc,fsync".to_string(),
+    ];
+    let status = spawn_dd(file, &args)?
+        .wait()
+        .map_err(|e| Error::Kill(format!("error waiting for dd on {}: {e}", path.display())))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::Kill(format!(
+            "dd overwrite of {} failed: {status}",
+            path.display()
+        )))
+    }
+}
+
+/// Start dd reading /dev/urandom with `target` as standard output. The
+/// `Command`, and with it the daemon's copy of `target`, is dropped before
+/// this returns.
+fn spawn_dd(target: File, args: &[String]) -> Result<Child, Error> {
+    Command::new("dd")
+        .arg("if=/dev/urandom")
+        .args(args)
+        .stdout(target)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| Error::Kill(format!("failed to spawn dd: {e}")))
+}
+
+fn clear_nonblock(file: &File) -> nix::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let fd = file.as_raw_fd();
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags.difference(OFlag::O_NONBLOCK)))?;
     Ok(())
 }
 
@@ -1421,6 +1541,297 @@ mod tests {
         let _ = child.kill();
         reap_killed_child(&mut child);
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    /// Run `overwrite_swap` on a thread and give up after one second.
+    fn overwrite_swap_within_one_second(
+        path: &Path,
+    ) -> Result<Result<(), Error>, std::sync::mpsc::RecvTimeoutError> {
+        let path = path.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(overwrite_swap(&path));
+        });
+        rx.recv_timeout(Duration::from_secs(1))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn zero_file(path: &Path, len: usize) {
+        fs::write(path, vec![0u8; len]).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn has_no_zero_block(data: &[u8]) -> bool {
+        data.chunks(4096).all(|block| block.iter().any(|&b| b != 0))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_of_whole_mebibytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        zero_file(&path, 3 << 20);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 3 << 20);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_with_partial_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + 4097;
+        zero_file(&path, len);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data[..1 << 20]));
+        assert!(data[len - 4097..].iter().any(|&b| b != 0));
+    }
+
+    /// The first of the two dd runs on a file with a partial MiB. uutils dd
+    /// 0.10.0 cuts a regular file on its standard output to the end of what
+    /// the run wrote, unless the run has `conv=notrunc`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_part_keeps_file_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + 4097;
+        zero_file(&path, len);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+
+        overwrite_part(file, MIB, 1, 0, &path).unwrap();
+
+        assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_part_reports_failed_dd() {
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let err = overwrite_part(full, 4096, 1, 0, Path::new("/dev/full")).unwrap_err();
+        assert!(
+            err.to_string().contains("dd overwrite of /dev/full failed"),
+            "{err}"
+        );
+    }
+
+    /// The size of the device test, so the tail is 2048 bytes and a `seek=`
+    /// counted in bytes fails here too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_of_device_test_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (3 << 20) + 2048;
+        zero_file(&path, len);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
+        assert!(data[len - 2048..].iter().any(|&b| b != 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_under_one_mebibyte() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        zero_file(&path, 6144);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), 6144);
+        assert!(data.chunks(2048).all(|b| b.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_follows_symlink_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("swapfile");
+        let link = dir.path().join("link");
+        let len = (1 << 20) + 4097;
+        zero_file(&target, len);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        overwrite_swap(&link).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let data = fs::read(&target).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data[..1 << 20]));
+        assert!(data[len - 4097..].iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn test_overwrite_swap_missing_path_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing");
+
+        assert!(overwrite_swap(&path).is_err());
+        assert!(fs::symlink_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn test_overwrite_swap_refuses_fifo_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        assert!(
+            overwrite_swap_within_one_second(&fifo)
+                .expect("overwrite_swap blocked on a FIFO")
+                .is_err()
+        );
+        assert!(overwrite_swap(dir.path()).is_err());
+    }
+
+    #[test]
+    fn test_overwrite_swap_leaves_fifo_unopened() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader_path = fifo.clone();
+        // An open for reading waits until the FIFO is opened for writing.
+        let reader = std::thread::spawn(move || {
+            let opened = File::open(&reader_path);
+            let _ = tx.send(());
+            opened
+        });
+        std::thread::sleep(Duration::from_millis(200));
+
+        let err = overwrite_swap(&fifo).unwrap_err();
+        assert!(err.to_string().contains("it is a FIFO"), "{err}");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "overwrite_swap opened the FIFO"
+        );
+
+        let _writer = OpenOptions::new().write(true).open(&fifo).unwrap();
+        reader.join().unwrap().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_refuses_empty_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        fs::write(&path, b"").unwrap();
+
+        let err = overwrite_swap(&path).unwrap_err();
+        assert!(err.to_string().contains("it is empty"), "{err}");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_overwrite_swap_refuses_device_of_size_zero() {
+        // /dev/full, so a missing refusal makes dd fail instead of running
+        // forever. The error is the refusal, so no dd ran.
+        let err = overwrite_swap(Path::new("/dev/full")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to overwrite swap device /dev/full: it is empty"),
+            "{err}"
+        );
+    }
+
+    /// Read `path` to its end in blocks of 4096 bytes: a FreeBSD disk device
+    /// fails a read whose length is not a multiple of its sector size.
+    fn read_in_blocks(path: &Path) -> Vec<u8> {
+        let mut file = File::open(path).unwrap();
+        let mut data = Vec::new();
+        let mut block = [0u8; 4096];
+        loop {
+            match file.read(&mut block).unwrap() {
+                0 => return data,
+                n => data.extend_from_slice(&block[..n]),
+            }
+        }
+    }
+
+    /// CI runs this on a loop device on Linux and a memory disk on FreeBSD,
+    /// each 3 MiB + 2048 bytes of zeros, see `.github/workflows/ci.yml`.
+    #[test]
+    #[ignore = "needs a scratch device in PLUGKILL_TEST_SWAP_DEVICE"]
+    fn test_overwrite_swap_device() {
+        let device = std::env::var_os("PLUGKILL_TEST_SWAP_DEVICE")
+            .expect("PLUGKILL_TEST_SWAP_DEVICE is not set");
+        let device = Path::new(&device);
+        let before = read_in_blocks(device);
+        assert_eq!(before.len() as u64 % MIB, 2048);
+        assert!(before.iter().all(|&b| b == 0));
+
+        overwrite_swap(device).unwrap();
+
+        let data = read_in_blocks(device);
+        assert_eq!(data.len(), before.len());
+        let zero_blocks: Vec<usize> = data
+            .chunks(4096)
+            .enumerate()
+            .filter(|(_, block)| block.iter().all(|&b| b == 0))
+            .map(|(i, _)| i * 4096)
+            .collect();
+        assert!(
+            zero_blocks.is_empty(),
+            "of {} bytes, the 4 KiB blocks at these offsets are still zero: {zero_blocks:?}",
+            data.len()
+        );
+        assert!(data[data.len() - 2048..].iter().any(|&b| b != 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_refuses_character_device() {
+        // /dev/full, so a missing refusal makes dd fail instead of running forever.
+        let err = overwrite_swap(Path::new("/dev/full")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to overwrite swap device /dev/full: it is a character device"),
+            "{err}"
+        );
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_overwrite_swap_refuses_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        fs::write(&path, [0u8; 8192]).unwrap();
+
+        let err = overwrite_swap(&path).unwrap_err();
+        assert!(err.to_string().contains("it is a regular file"), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), [0u8; 8192]);
+    }
+
+    #[test]
+    fn test_wipe_swap_dry_run_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let file = dir.path().join("swapfile");
+        fs::write(&file, [0u8; 8192]).unwrap();
+
+        assert!(wipe_swap(missing.to_str().unwrap(), true).is_ok());
+        assert!(wipe_swap(file.to_str().unwrap(), true).is_ok());
+        assert!(fs::symlink_metadata(&missing).is_err());
+        assert_eq!(fs::read(&file).unwrap(), [0u8; 8192]);
     }
 
     #[test]
