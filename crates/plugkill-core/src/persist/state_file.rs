@@ -1562,12 +1562,12 @@ mod tests {
         }
     }
 
-    /// PCI allowances come from enumeration: the pciconf form on FreeBSD and
-    /// a five-digit VMD domain on Linux.
+    /// PCI allowances come from enumeration: the pciconf form on FreeBSD, also
+    /// with an ARI function above 7, and a five-digit VMD domain on Linux.
     #[test]
     fn test_pci_allowances_in_every_enumerated_form_load_back_equal() {
         let mut s = full_state();
-        for sel in ["pci0:1:0:0", "10000:e0:1d.0"] {
+        for sel in ["pci0:1:0:0", "10000:e0:1d.0", "pci0:1:0:10"] {
             s.allowances.push(Allowance {
                 id: DeviceRef::Pci(sel.into()),
                 ..allowance("usb:0001:0002", None)
