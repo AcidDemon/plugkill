@@ -85,6 +85,10 @@ pub struct DaemonState {
     pub armed: bool,
     pub mode: DaemonMode,
     pub disarm_until: Option<BootInstant>,
+    /// When a learn mode switched on over the control socket ends. None in
+    /// enforce mode, and in the learn mode `--learn-mode` starts, which has no
+    /// limit.
+    pub learn_until: Option<BootInstant>,
     pub started_at: Instant,
     pub violations_logged: u64,
     pub last_poll: Option<Instant>,
@@ -131,6 +135,7 @@ impl DaemonState {
             armed: true,
             mode,
             disarm_until: None,
+            learn_until: None,
             started_at: Instant::now(),
             violations_logged: 0,
             last_poll: None,
@@ -221,6 +226,25 @@ impl DaemonState {
             return false;
         }
         self.rearm();
+        true
+    }
+
+    /// The switch to enforce mode, shared by the socket `enforce` and the
+    /// learn-mode timeout. The baselines stay, so a device that came in during
+    /// learn mode and is still there is a violation on the next poll.
+    pub fn enforce(&mut self) {
+        self.mode = DaemonMode::Enforce;
+        self.learn_until = None;
+    }
+
+    /// Back to enforce mode if learn mode has run out at `now`. True when it
+    /// did. The learn mode `--learn-mode` starts has no deadline, so it never
+    /// runs out.
+    pub fn enforce_if_learn_expired(&mut self, now: BootInstant) -> bool {
+        if self.learn_until.is_none_or(|deadline| now < deadline) {
+            return false;
+        }
+        self.enforce();
         true
     }
 
@@ -510,6 +534,35 @@ mod tests {
         assert!(!st.rearm_if_expired(now));
         assert!(!st.rebaseline_pending);
         assert!(poll_age(&st) >= stale, "the stall clock was restarted");
+    }
+
+    #[test]
+    fn test_learn_mode_ends_at_its_deadline_and_not_before() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+        st.learn_until = Some(after(now, 3600));
+
+        assert!(!st.enforce_if_learn_expired(after(now, 3599)));
+        assert_eq!(st.mode, DaemonMode::Learn);
+
+        assert!(st.enforce_if_learn_expired(after(now, 3600)));
+        assert_eq!(st.mode, DaemonMode::Enforce);
+        assert!(st.learn_until.is_none());
+        assert!(
+            !st.rebaseline_pending,
+            "what came in during learn mode must stay a violation"
+        );
+        assert!(!st.enforce_if_learn_expired(after(now, 3601)), "only once");
+    }
+
+    /// The learn mode `--learn-mode` starts has no limit.
+    #[test]
+    fn test_learn_mode_from_the_command_line_never_runs_out() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+
+        assert!(!st.enforce_if_learn_expired(after(now, 7200)));
+        assert_eq!(st.mode, DaemonMode::Learn);
     }
 
     /// W9: a window whose expiry the clock cannot hold panicked the poll

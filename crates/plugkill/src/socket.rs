@@ -565,7 +565,7 @@ fn handle_connection(
 fn gated_action(req: &Request) -> Option<&'static str> {
     match req {
         Request::Disarm { .. } => Some(ACTION_DISARM),
-        Request::Learn => Some(ACTION_LEARN),
+        Request::Learn { .. } => Some(ACTION_LEARN),
         Request::Reload => Some(ACTION_RELOAD),
         // A zero window only closes an open one, which removes a permission
         // the way revoke does, so it is never gated (E3, B3).
@@ -664,7 +664,7 @@ fn handle_request(
         Request::Violations => handle_violations(state),
         Request::Disarm { timeout_secs } => handle_disarm(state, timeout_secs, peer_uid),
         Request::Arm => handle_arm(state, peer_uid),
-        Request::Learn => handle_learn(state, peer_uid),
+        Request::Learn { timeout_secs } => handle_learn(state, timeout_secs, peer_uid),
         Request::Enforce => handle_enforce(state, peer_uid),
         Request::Reload => handle_reload(state, load_config, peer_uid),
         Request::Pair {
@@ -856,6 +856,9 @@ fn handle_status(
     let disarm_remaining_secs = st
         .disarm_until
         .map(|deadline| deadline.saturating_duration_since(now).as_secs());
+    let learn_remaining_secs = st
+        .learn_until
+        .map(|deadline| deadline.saturating_duration_since(now).as_secs());
 
     let usb_devices = bl.usb.as_ref().map(|s| s.len()).unwrap_or(0);
     let thunderbolt_devices = bl.thunderbolt.as_ref().map(|s| s.len()).unwrap_or(0);
@@ -879,6 +882,7 @@ fn handle_status(
         "mode": st.mode.to_string(),
         "uptime_secs": uptime_secs,
         "disarm_remaining_secs": disarm_remaining_secs,
+        "learn_remaining_secs": learn_remaining_secs,
         "usb_devices": usb_devices,
         "thunderbolt_devices": thunderbolt_devices,
         "sdcard_devices": sdcard_devices,
@@ -1244,19 +1248,65 @@ fn handle_arm(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Respons
     }))
 }
 
-fn handle_learn(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Response {
+/// The learn mode cap, the same hour disarm has.
+const MAX_LEARN_SECS: u64 = 3600;
+
+/// `timeout_secs` for `learn`, or the refusal. The CLI checks `--learn` with
+/// this too, so it refuses the same values before it sends them.
+pub(crate) fn check_learn_secs(secs: u64) -> Result<u64, String> {
+    if secs == 0 {
+        return Err("timeout_secs must be > 0".to_string());
+    }
+    if secs > MAX_LEARN_SECS {
+        return Err(format!("timeout_secs must be <= {MAX_LEARN_SECS} (1 hour)"));
+    }
+    Ok(secs)
+}
+
+/// Learn mode for `timeout_secs`, or for the whole hour without one. A second
+/// `learn` sets a new deadline, the way a second `disarm` does.
+fn handle_learn(
+    state: &Arc<Mutex<DaemonState>>,
+    timeout_secs: Option<u64>,
+    peer_uid: Option<u32>,
+) -> Response {
+    let secs = match timeout_secs.map_or(Ok(MAX_LEARN_SECS), check_learn_secs) {
+        Ok(secs) => secs,
+        Err(refusal) => return Response::err(refusal),
+    };
+    let Some(until) = BootInstant::now().checked_add(Duration::from_secs(secs)) else {
+        return Response::err("timeout_secs does not fit on the clock");
+    };
+
     let mut st = state.lock().unwrap();
+    // A deadline here would end the learn mode root started with
+    // --learn-mode, and the daemon would start killing an hour later.
+    if st.mode == DaemonMode::Learn && st.learn_until.is_none() {
+        info!(
+            "already in learning mode with no time limit, nothing to do for {}",
+            peer_label(peer_uid)
+        );
+        return Response::ok(serde_json::json!({
+            "message": "already in learning mode with no time limit (started with --learn-mode)",
+        }));
+    }
     st.mode = DaemonMode::Learn;
-    info!("switched to learning mode by {}", peer_label(peer_uid));
+    st.learn_until = Some(until);
+    info!(
+        "switched to learning mode for {} by {}",
+        format_duration(secs),
+        peer_label(peer_uid)
+    );
 
     Response::ok(serde_json::json!({
-        "message": "switched to learning mode",
+        "message": format!("switched to learning mode for {}", format_duration(secs)),
+        "learn_until_secs": secs,
     }))
 }
 
 fn handle_enforce(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Response {
     let mut st = state.lock().unwrap();
-    st.mode = DaemonMode::Enforce;
+    st.enforce();
     info!("switched to enforce mode by {}", peer_label(peer_uid));
 
     Response::ok(serde_json::json!({
@@ -2681,7 +2731,7 @@ mod tests {
     fn gated() -> Vec<Request> {
         vec![
             Request::Disarm { timeout_secs: 60 },
-            Request::Learn,
+            Request::Learn { timeout_secs: None },
             Request::Reload,
             Request::Pair {
                 window_secs: 60,
@@ -3202,6 +3252,153 @@ mod tests {
             .unwrap();
         assert!(mono_before.elapsed() < Duration::from_secs(3600));
         assert!(st.lock().unwrap().is_disarm_expired(resumed));
+    }
+
+    fn secs_from(t: BootInstant, secs: u64) -> BootInstant {
+        t.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    #[test]
+    fn test_learn_without_a_duration_ends_after_the_hour() {
+        let st = state();
+        let before = BootInstant::now();
+
+        let resp = handle_learn(&st, None, Some(1000));
+
+        assert!(resp.ok, "{:?}", resp.error);
+        let data = resp.data.expect("learn response carries data");
+        assert_eq!(data["message"], "switched to learning mode for 1h 0m 0s");
+        assert_eq!(data["learn_until_secs"], 3600);
+        let latest = secs_from(BootInstant::now(), 3600);
+        let mut s = st.lock().unwrap();
+        assert_eq!(s.mode, DaemonMode::Learn);
+        let until = s.learn_until.expect("learn over the socket has a deadline");
+        assert!(secs_from(before, 3600) <= until && until <= latest);
+        assert!(!s.enforce_if_learn_expired(secs_from(before, 3599)));
+        assert!(s.enforce_if_learn_expired(latest));
+        assert_eq!(s.mode, DaemonMode::Enforce);
+    }
+
+    /// Refused like a disarm of more than an hour, not clamped: a client
+    /// that asks for more must not believe it got it.
+    #[test]
+    fn test_learn_for_longer_than_the_hour_or_for_nothing_is_refused() {
+        let st = state();
+        for (secs, refusal) in [
+            (3601, "timeout_secs must be <= 3600 (1 hour)"),
+            (u64::MAX, "timeout_secs must be <= 3600 (1 hour)"),
+            (0, "timeout_secs must be > 0"),
+        ] {
+            let resp = handle_learn(&st, Some(secs), Some(1000));
+            assert!(!resp.ok, "learn for {secs}s was accepted");
+            assert_eq!(resp.error.as_deref(), Some(refusal));
+        }
+        let s = st.lock().unwrap();
+        assert_eq!(
+            s.mode,
+            DaemonMode::Enforce,
+            "a refused learn changed the mode"
+        );
+        assert!(s.learn_until.is_none());
+    }
+
+    #[test]
+    fn test_learn_for_less_than_the_hour_ends_then() {
+        let st = state();
+        let resp = handle_learn(&st, Some(600), Some(1000));
+        assert_eq!(
+            resp.data.unwrap()["message"],
+            "switched to learning mode for 10m 0s"
+        );
+
+        let mut s = st.lock().unwrap();
+        assert!(!s.enforce_if_learn_expired(secs_from(BootInstant::now(), 590)));
+        assert!(s.enforce_if_learn_expired(secs_from(BootInstant::now(), 600)));
+    }
+
+    /// The same suspend as for disarm: the hour runs on the boot clock.
+    #[test]
+    fn test_a_learn_mode_runs_out_across_a_suspend() {
+        let st = state();
+        let mono_before = std::time::Instant::now();
+        assert!(handle_learn(&st, None, Some(1000)).ok);
+
+        let resumed = secs_from(BootInstant::now(), 7200);
+        assert!(mono_before.elapsed() < Duration::from_secs(3600));
+        assert!(st.lock().unwrap().enforce_if_learn_expired(resumed));
+    }
+
+    /// Learn mode from `learn` ends after the hour, and the violation after
+    /// that is a kill again. Only the decision is taken, under dry run.
+    #[test]
+    fn test_a_violation_kills_again_once_learn_mode_runs_out() {
+        let mut cfg = Config::default();
+        cfg.general.dry_run = true;
+        let st = state();
+        assert!(handle_learn(&st, None, Some(1000)).ok);
+        assert!(
+            !crate::handle_violation(&st, "usb", "USB VIOLATION: test", &cfg),
+            "learn mode only logs"
+        );
+
+        let ran_out = secs_from(BootInstant::now(), 3600);
+        assert!(st.lock().unwrap().enforce_if_learn_expired(ran_out));
+
+        assert!(
+            crate::handle_violation(&st, "usb", "USB VIOLATION: test", &cfg),
+            "a violation after the hour must kill"
+        );
+    }
+
+    /// `--learn-mode` has no limit, and a `learn` must not give it one.
+    #[test]
+    fn test_learn_mode_from_the_command_line_outlasts_the_hour() {
+        let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+
+        let resp = handle_learn(&st, None, Some(1000));
+
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(
+            resp.data.unwrap()["message"],
+            "already in learning mode with no time limit (started with --learn-mode)"
+        );
+        let mut s = st.lock().unwrap();
+        assert!(s.learn_until.is_none(), "the learn gave it a deadline");
+        assert!(!s.enforce_if_learn_expired(secs_from(BootInstant::now(), 7200)));
+        assert_eq!(s.mode, DaemonMode::Learn);
+    }
+
+    #[test]
+    fn test_after_enforce_a_learn_has_the_limit() {
+        let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        assert!(handle_enforce(&st, Some(1000)).ok);
+
+        assert!(handle_learn(&st, None, Some(1000)).ok);
+
+        let mut s = st.lock().unwrap();
+        assert!(s.learn_until.is_some());
+        assert!(s.enforce_if_learn_expired(secs_from(BootInstant::now(), 3600)));
+        assert_eq!(s.mode, DaemonMode::Enforce);
+    }
+
+    #[test]
+    fn test_status_reports_the_learn_time_left() {
+        let (_dir, socket_path, _state) = start_test_listener();
+        let status =
+            || send(&socket_path, serde_json::json!({"command": "status"}))["data"].clone();
+        assert!(status()["learn_remaining_secs"].is_null(), "enforce mode");
+
+        send(
+            &socket_path,
+            serde_json::json!({"command": "learn", "timeout_secs": 600}),
+        );
+        let data = status();
+        assert_eq!(data["mode"], "learn", "{data}");
+        let left = data["learn_remaining_secs"].as_u64().expect("a number");
+        assert!((599..=600).contains(&left), "{data}");
+
+        send(&socket_path, serde_json::json!({"command": "enforce"}));
+        assert!(status()["learn_remaining_secs"].is_null(), "after enforce");
     }
 
     #[test]

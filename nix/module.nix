@@ -104,13 +104,15 @@ in
 
     requireAuth = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = true;
       description = ''
         Ask the caller for their own password before disarm, learn, reload and
         allowing a device, so that someone at an unlocked machine cannot simply
         turn plugkill off. Needs `security.polkit.enable` and a polkit agent in
         the session: with no agent to ask, every non-root caller is refused.
         root is always allowed, so `sudo plugkill --disarm` keeps working.
+        Set it to false to let every member of `services.plugkill.socketGroup`
+        run those commands without a password.
       '';
     };
 
@@ -182,7 +184,7 @@ in
       }
       {
         assertion = !cfg.requireAuth || config.security.polkit.enable;
-        message = "services.plugkill.requireAuth needs security.polkit.enable; without it every non-root disarm, learn, reload and allowance is refused.";
+        message = "services.plugkill.requireAuth is on by default and needs security.polkit.enable; without polkit every non-root disarm, learn, reload and allowance is refused. Either set security.polkit.enable = true, or set services.plugkill.requireAuth = false, which lets every member of services.plugkill.socketGroup run those commands without a password.";
       }
       {
         assertion = destructionPathsInTmp == [ ];

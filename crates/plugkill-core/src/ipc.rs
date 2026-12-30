@@ -59,8 +59,13 @@ pub enum Request {
     Disarm { timeout_secs: u64 },
     #[serde(rename = "arm")]
     Arm,
+    /// Switch to learn mode for `timeout_secs`, at most an hour. None asks
+    /// for the whole hour.
     #[serde(rename = "learn")]
-    Learn,
+    Learn {
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     #[serde(rename = "enforce")]
     Enforce,
     #[serde(rename = "reload")]
@@ -686,6 +691,21 @@ mod tests {
     fn test_kill_request_requires_reason() {
         let err = serde_json::from_str::<Request>(r#"{"command":"kill"}"#).unwrap_err();
         assert!(err.to_string().contains("reason"));
+    }
+
+    /// The tray sends `learn` with no duration, `--learn 600` sends one.
+    #[test]
+    fn test_learn_request_deserializes_with_and_without_a_duration() {
+        let plain: Request = serde_json::from_str(r#"{"command":"learn"}"#).unwrap();
+        assert!(matches!(plain, Request::Learn { timeout_secs: None }));
+        let timed: Request =
+            serde_json::from_str(r#"{"command":"learn","timeout_secs":600}"#).unwrap();
+        assert!(matches!(
+            timed,
+            Request::Learn {
+                timeout_secs: Some(600)
+            }
+        ));
     }
 
     /// Serve exactly one request on a fresh socket and answer with `response`.
