@@ -35,6 +35,13 @@ pub fn first_round() -> (FirstRound, FirstRoundOver) {
     (FirstRound { _held: held }, FirstRoundOver(over))
 }
 
+/// A [`FirstRoundOver`] with no first round to wait for: its wait ends at once.
+pub fn no_first_round() -> FirstRoundOver {
+    let (round, over) = first_round();
+    drop(round);
+    over
+}
+
 impl FirstRoundOver {
     /// Wait until every [`FirstRound`] is dropped, `limit` at most. Also ends
     /// when a sender thread could not start or panicked, because its
@@ -550,6 +557,17 @@ mod tests {
         assert!(elapsed >= limit, "{elapsed:?}");
         assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         drop(held);
+    }
+
+    #[test]
+    fn no_first_round_wait_ends_at_once() {
+        let over = no_first_round();
+
+        let start = Instant::now();
+        over.wait(POWER_OFF_WAIT);
+        let elapsed = start.elapsed();
+
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
     }
 
     fn receive(socket: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {

@@ -239,7 +239,7 @@ fn start_local_kill(
             error!("cannot start the local kill thread, killing from the listener: {e}");
             // The pass-on starts only after this returns, so there is no
             // first round to wait for.
-            local_kill(reason, sender::first_round().1);
+            local_kill(reason, sender::no_first_round());
         }
     }
 }
