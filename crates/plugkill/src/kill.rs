@@ -817,6 +817,13 @@ fn overwrite_open_file(
             remaining -= chunk_size;
         }
 
+        if budget.reached_stop() {
+            return Err(Error::Kill(format!(
+                "overwriting {} was cut short at the stop time of the shredding",
+                path.display()
+            )));
+        }
+
         file.sync_all()
             .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
     }
@@ -2536,6 +2543,37 @@ mod tests {
         assert_eq!(data.len(), 64 * 1024);
         assert!(has_no_zero_block(&data[..2 * SHRED_BUF_SIZE]));
         assert!(data[2 * SHRED_BUF_SIZE..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_the_overwrite_stops_before_the_fsync_of_the_last_pass_at_the_stop_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one_chunk.bin");
+        zero_file(&path, SHRED_BUF_SIZE);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let id = FileId::of(&lstat(&path).unwrap());
+
+        // The file is one chunk, so before the last fsync there is one chunk
+        // check per pass and one fsync check per earlier pass.
+        let t0 = BootInstant::now();
+        let reads = Cell::new(0u32);
+        let checks_before_last_fsync = 2 * SHRED_PASSES - 1;
+        let mut budget = budget_stopping_at(later(t0, 1), || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= checks_before_last_fsync {
+                t0
+            } else {
+                later(t0, 2)
+            }
+        });
+
+        let err = overwrite_open_file(&mut file, &path, id, &mut budget).unwrap_err();
+
+        assert!(err.to_string().contains("cut short"), "{err}");
+        assert_eq!(reads.get(), checks_before_last_fsync + 1);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), SHRED_BUF_SIZE);
+        assert!(has_no_zero_block(&data));
     }
 
     #[test]
