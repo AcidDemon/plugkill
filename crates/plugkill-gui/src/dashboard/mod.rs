@@ -359,6 +359,7 @@ impl Dashboard {
     }
 
     pub fn update(&self, update: &Update) {
+        follow_theme(&self.window);
         let m = model::build(&update.state, update.status.as_ref());
 
         self.icon.set_icon_name(Some(m.icon));
@@ -484,6 +485,7 @@ impl Dashboard {
         if self.layer_shell {
             self.place(x, y);
         }
+        follow_theme(&self.window);
         // Set before showing: GTK only picks the first focusable widget (the
         // Enforce toggle) when the window has no focus widget, and a click on
         // another button while open moves the focus there.
@@ -530,6 +532,31 @@ impl Dashboard {
     }
 }
 
+/// Sets the class `light` on the window under a light theme and takes it off
+/// under a dark one. The class picks no colour: the stylesheet reads it for
+/// how strong the shadows are and which way the accent keys' face moves. The
+/// window keeps the theme's text colour, and dark text means a light theme.
+/// GTK's `prefers-color-scheme` was light here on a dark desktop, so it is not
+/// used. Both windows call this when they open and on every update, so a
+/// theme change reaches a window that is open, and the class only changes
+/// when the theme does.
+pub fn follow_theme(window: &gtk::Window) {
+    let light = light_theme(WidgetExt::color(window));
+    if light != window.has_css_class("light") {
+        if light {
+            window.add_css_class("light");
+        } else {
+            window.remove_css_class("light");
+        }
+    }
+}
+
+/// Whether a theme with this text colour is a light one. Alpha is left out,
+/// so libadwaita's black at 80% counts as dark text.
+fn light_theme(text: gdk::RGBA) -> bool {
+    0.2126 * text.red() + 0.7152 * text.green() + 0.0722 * text.blue() <= 0.5
+}
+
 /// The disarm countdown: a faint full track, and the remaining time over it,
 /// both in the area's CSS colour, which is the theme's warning colour.
 fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i32, fraction: f64) {
@@ -548,6 +575,8 @@ fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i3
 
 #[cfg(test)]
 mod tests {
+    use super::light_theme;
+    use gtk::gdk::RGBA;
     use std::collections::BTreeSet;
 
     const STYLE: &str = include_str!("style.css");
@@ -718,5 +747,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GTK's own light theme has dark text, and libadwaita's text is black at
+    /// 80%: both are light themes. Catppuccin Mocha's light text is a dark one.
+    #[test]
+    fn test_dark_text_means_a_light_theme() {
+        assert!(light_theme(RGBA::new(0.180, 0.204, 0.212, 1.0)));
+        assert!(light_theme(RGBA::new(0.0, 0.0, 0.0, 0.8)));
+        assert!(!light_theme(RGBA::new(0.937, 0.945, 0.961, 1.0)));
     }
 }
