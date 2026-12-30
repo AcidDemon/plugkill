@@ -397,27 +397,33 @@ const REPORTED: usize = usize::MAX;
 fn shred_targets_until(targets: &[Target], dry_run: bool, stop: Option<BootInstant>) {
     let progress = Arc::new(AtomicUsize::new(0));
     if dry_run {
-        shred_targets(targets, true, &mut ShredBudget::new(stop), &progress);
+        shred_and_report(targets, true, &mut ShredBudget::new(stop), &progress);
         return;
     }
 
     let owned = targets.to_vec();
     let worker_progress = Arc::clone(&progress);
     let work = move || {
-        let mut budget = ShredBudget::new(stop);
-        if let Some(from) = shred_targets(&owned, false, &mut budget, &worker_progress) {
-            report_unfinished(&owned[from..]);
-        }
+        shred_and_report(&owned, false, &mut ShredBudget::new(stop), &worker_progress);
     };
     match shred_on_worker(targets, &progress, stop, work) {
         Ok(left) => report_unfinished(left),
         Err(e) => {
             error!("cannot start a thread for the shredding, shredding on this thread: {e}");
-            let mut budget = ShredBudget::new(stop);
-            if let Some(from) = shred_targets(targets, false, &mut budget, &progress) {
-                report_unfinished(&targets[from..]);
-            }
+            shred_and_report(targets, false, &mut ShredBudget::new(stop), &progress);
         }
+    }
+}
+
+/// [`shred_targets`], then report the targets this thread has to report.
+fn shred_and_report(
+    targets: &[Target],
+    dry_run: bool,
+    budget: &mut ShredBudget,
+    progress: &AtomicUsize,
+) {
+    if let Some(from) = shred_targets(targets, dry_run, budget, progress) {
+        report_unfinished(&targets[from..]);
     }
 }
 
@@ -2408,6 +2414,73 @@ mod tests {
     }
 
     #[test]
+    fn test_a_worker_that_stops_after_the_main_thread_reported_reports_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..10 {
+            fs::write(folder.join(format!("{i}.txt")), "secret").unwrap();
+        }
+
+        let t0 = BootInstant::now();
+        let counted = folder.clone();
+        let mut budget = budget_stopping_at(later(t0, 1), move || {
+            if fs::read_dir(&counted).unwrap().count() <= 7 {
+                later(t0, 2)
+            } else {
+                t0
+            }
+        });
+        let targets = [Target::Folder(folder.clone())];
+        let progress = AtomicUsize::new(REPORTED);
+
+        assert_eq!(shred_targets(&targets, false, &mut budget, &progress), None);
+        assert_eq!(progress.load(Ordering::SeqCst), REPORTED);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 7);
+    }
+
+    #[test]
+    fn test_a_file_cut_short_in_a_folder_is_reported_once_with_the_folder() {
+        const NAME: &str =
+            "kill::tests::test_a_file_cut_short_in_a_folder_is_reported_once_with_the_folder";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let folder = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap()).join("secrets");
+            let file = folder.join("big.bin");
+            // The clock passes the stop time once the first chunk is written.
+            let t0 = BootInstant::now();
+            let mut budget = budget_stopping_at(later(t0, 1), move || {
+                let data = fs::read(&file).unwrap();
+                if data[..SHRED_BUF_SIZE].iter().all(|&b| b == 0) {
+                    t0
+                } else {
+                    later(t0, 2)
+                }
+            });
+            let progress = AtomicUsize::new(0);
+            shred_and_report(&[Target::Folder(folder)], false, &mut budget, &progress);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        zero_file(&folder.join("big.bin"), 3 * SHRED_BUF_SIZE);
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("failed to shred"), "{stderr}");
+        assert_eq!(stderr.matches("stop time").count(), 1, "{stderr}");
+        assert!(
+            stderr.contains(&format!("before it finished {}", folder.display())),
+            "{stderr}"
+        );
+        assert!(folder.join("big.bin").exists());
+    }
+
+    #[test]
     fn test_the_overwrite_stops_at_the_stop_time_and_reports_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.bin");
@@ -2728,12 +2801,10 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(1))
     }
 
-    #[cfg(target_os = "linux")]
     fn zero_file(path: &Path, len: usize) {
         fs::write(path, vec![0u8; len]).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     fn has_no_zero_block(data: &[u8]) -> bool {
         data.chunks(4096).all(|block| block.iter().any(|&b| b != 0))
     }
