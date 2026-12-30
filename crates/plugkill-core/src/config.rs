@@ -740,19 +740,60 @@ pub fn swap_target(file_type: std::fs::FileType) -> Result<(), &'static str> {
 }
 
 /// A warning when `do_wipe_swap` is on and `swap_device` is, right now,
-/// missing or of a type the kill sequence refuses to overwrite. Never an
-/// error: the device node may appear after the daemon starts, and a daemon
-/// that does not start protects nothing.
+/// missing, of a type the kill sequence refuses to overwrite, or on Linux
+/// held by another block device. Never an error: the device node may appear
+/// after the daemon starts, and a daemon that does not start protects nothing.
 fn swap_device_warning(config: &Config) -> Option<String> {
     let d = &config.destruction;
     let device = d.swap_device.as_deref().filter(|_| d.do_wipe_swap)?;
-    let problem = match std::fs::metadata(device) {
-        Err(e) => format!(": {e}"),
-        Ok(m) => format!(" is {}", swap_target(m.file_type()).err()?),
+    let (problem, advice) = match std::fs::metadata(device) {
+        Err(e) => (format!(": {e}"), ""),
+        Ok(m) => match swap_target(m.file_type()) {
+            Err(kind) => (format!(" is {kind}"), ""),
+            Ok(()) => (
+                format!(" is held by {}", holders(&m)?.join(", ")),
+                ". Name the device the swap is on.",
+            ),
+        },
     };
     Some(format!(
-        "destruction.swap_device {device}{problem}; a kill that finds it like this wipes no swap"
+        "destruction.swap_device {device}{problem}; a kill that finds it like this wipes no swap{advice}"
     ))
+}
+
+/// The holders of the device `meta` describes, when it is a block device that
+/// has any. The kill sequence opens a block device with `O_EXCL`, which fails
+/// while it is held.
+#[cfg(target_os = "linux")]
+fn holders(meta: &std::fs::Metadata) -> Option<Vec<String>> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !meta.file_type().is_block_device() {
+        return None;
+    }
+    let (major, minor) = (libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    Some(sysfs_holders(Path::new("/sys"), major, minor)).filter(|h| !h.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn holders(_: &std::fs::Metadata) -> Option<Vec<String>> {
+    None
+}
+
+/// The entries of `<sysfs>/dev/block/<major>:<minor>/holders`, sorted: the
+/// block devices stacked on that device, such as dm, md or bcache devices.
+/// An active swap or a mounted filesystem leaves no entry there. A folder
+/// that is missing or that fails to read gives none.
+#[cfg(target_os = "linux")]
+fn sysfs_holders(sysfs: &Path, major: u32, minor: u32) -> Vec<String> {
+    let dir = sysfs.join(format!("dev/block/{major}:{minor}/holders"));
+    let names = std::fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let mut names = names.unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// Parse and validate a config from TOML text, the same way a file is loaded.
@@ -1218,6 +1259,25 @@ kill_commands = [
         config.destruction.do_wipe_swap = false;
         config.destruction.swap_device = Some(missing.display().to_string());
         assert_eq!(swap_device_warning(&config), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sysfs_holders() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let block = sysfs.path().join("dev/block");
+        let held = block.join("8:2/holders");
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::create_dir_all(block.join("8:3/holders")).unwrap();
+        std::fs::create_dir_all(block.join("8:4")).unwrap();
+        // Holders are symlinks in sysfs; these lead nowhere, and only the names count.
+        for name in ["dm-1", "dm-0"] {
+            std::os::unix::fs::symlink(format!("../../{name}"), held.join(name)).unwrap();
+        }
+
+        assert_eq!(sysfs_holders(sysfs.path(), 8, 2), ["dm-0", "dm-1"]);
+        assert!(sysfs_holders(sysfs.path(), 8, 3).is_empty());
+        assert!(sysfs_holders(sysfs.path(), 8, 4).is_empty());
     }
 
     #[test]

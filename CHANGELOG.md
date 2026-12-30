@@ -7,6 +7,11 @@ change between minor versions, and any such change is listed here.
 
 ## [Unreleased]
 
+### Added
+
+- Linux: plugkill warns at start and on reload when `swap_device` is held
+  by another block device, such as a mapping in `/dev/mapper`.
+
 ### Changed
 
 - plugkill-gui follows the GTK theme, light or dark variant included, and
