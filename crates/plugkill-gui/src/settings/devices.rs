@@ -144,10 +144,9 @@ fn no_selector_reason(bus: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether the config's lists cover this selector. PCI ignore entries are
-/// matched as substrings of the bare id, the way `plugkill_core::pci`
-/// does it, so a prefix entry covers everything under it. Every other bus is
-/// the whole selector.
+/// Whether the config's lists cover this selector. PCI ignore entries use the
+/// daemon's rule: a full selector covers only itself, a shorter entry covers
+/// any selector that contains it. Every other bus is the whole selector.
 fn in_whitelist(bus: &str, selector: &str, whitelisted: &[String]) -> bool {
     if bus != "pci" {
         return whitelisted.iter().any(|w| w == selector);
@@ -158,15 +157,15 @@ fn in_whitelist(bus: &str, selector: &str, whitelisted: &[String]) -> bool {
     whitelisted
         .iter()
         .filter_map(|w| w.strip_prefix("pci:"))
-        .any(|token| !token.is_empty() && bare.contains(token))
+        .any(|token| plugkill_core::pci::ignore_entry_covers(token, bare))
 }
 
 /// Whether the whitelist still covers this device, taking the instance it is
 /// covered by. A USB entry stands for `count` devices, which the caller
 /// spells as that many copies of the selector, so the second device of one
 /// model is only covered when the entry says there are two. A PCI entry is a
-/// substring of an address rather than a device, so it covers everything
-/// under it and counts nothing.
+/// selector or a prefix of one rather than a device, so it covers what it
+/// matches and counts nothing.
 fn takes_instance(
     bus: &str,
     selector: &str,
@@ -505,8 +504,8 @@ fn lookup<'a>(selector: &str, attached: &'a BTreeMap<String, Attached>) -> Optio
     if let Some(a) = attached.get(selector) {
         return Some(a);
     }
-    // A pci entry can be a prefix of the address, which is how the daemon
-    // matches it, so an exact miss is tried again the daemon's way.
+    // A shorter pci entry can be a prefix of the address, which is how the
+    // daemon matches it, so an exact miss is tried again the daemon's way.
     let entry = [selector.to_string()];
     attached
         .iter()
@@ -926,13 +925,31 @@ mod tests {
 
     #[test]
     fn test_a_pci_ignore_prefix_covers_everything_under_it() {
-        // The daemon matches pci.ignore as a substring, so a prefix entry
-        // quiets the whole bus and the panel must not offer to add it again.
+        // A shorter entry quiets everything containing it, so the panel must
+        // not offer to add it again.
         let d = devices(&[("pci", true, &["0000:01:00.0", "0000:02:00.0"], 0)]);
         let groups = groups(&d, &[], &["pci:0000:01".to_string()]);
         let pci = group(&groups, "PCI");
         assert_eq!(pci.nodes[0].row.action, Action::Covered("in the whitelist"));
         assert_eq!(pci.nodes[1].row.action, Action::Add);
+    }
+
+    #[test]
+    fn test_a_full_pci_ignore_selector_covers_only_itself() {
+        // The daemon matches a full selector exactly, so the VMD device with a
+        // longer domain is not covered and is offered for adding.
+        let d = devices(&[("pci", true, &["0000:01:00.0", "10000:01:00.0"], 0)]);
+        let groups = groups(&d, &[], &["pci:0000:01:00.0".to_string()]);
+        let pci = group(&groups, "PCI");
+        assert_eq!(pci.nodes[0].row.action, Action::Covered("in the whitelist"));
+        assert_eq!(pci.nodes[1].row.action, Action::Add);
+    }
+
+    #[test]
+    fn test_a_full_pci_ignore_selector_does_not_name_a_longer_domain_device() {
+        let d = devices(&[("pci", true, &["10000:01:00.0"], 0)]);
+        let attached = attached(&d);
+        assert_eq!(describe("pci:0000:01:00.0", &attached), NOT_CONNECTED);
     }
 
     #[test]

@@ -257,7 +257,15 @@ grace_secs = 0
 
 [pci]
 policy = "monitor"               # kill, monitor
-ignore = []                      # selectors to ignore, e.g. "0000:01:00.0" ("pci0:1:0:0" on FreeBSD)
+# On Linux a selector is the name of the device's directory under
+# /sys/bus/pci/devices, in lowercase and with the domain, such as
+# "0000:01:00.0". On FreeBSD it is what pciconf -l prints between the @ and
+# the last colon, such as "pci0:1:0:0". A full selector matches only that
+# device. A shorter entry matches any selector that contains it, so
+# "0000:00:1f" also matches "10000:00:1f.0" and "pci0:1:1" also matches
+# "pci0:1:10:0". An address without the domain, such as "01:00.0", is a
+# shorter entry and matches that address in every domain.
+ignore = []                      # selectors to ignore
 
 [display]
 policy = "monitor"               # kill, monitor
