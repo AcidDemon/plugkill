@@ -1,7 +1,5 @@
 use log::{debug, error, info, warn};
-use nix::NixPath;
 use nix::dir::{Dir, OwningIter};
-use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
@@ -20,14 +18,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Maximum time to wait for a kill command to finish.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum time to retry opening a file whose lease is being broken. The
-/// kernel's default lease-break-time is 45 s.
-const LEASE_BREAK_TIMEOUT: Duration = Duration::from_secs(50);
+/// How long one kill may wait for leases to be broken, for all files together.
+/// The owner of a file can take a new lease after each break, so a limit per
+/// file would let a few leased files hold the power-off back for minutes.
+const LEASE_BUDGET: Duration = Duration::from_secs(15);
 
 /// Pause between two attempts to open a file under a lease.
 const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -131,14 +130,16 @@ pub(crate) fn execute_kill_sequence(
 
     log_kill_event(config, reason);
 
+    let mut lease_budget = LeaseBudget::new();
+
     for path in &config.destruction.files_to_remove {
-        if let Err(e) = shred_file(path, dry_run) {
+        if let Err(e) = shred_file(path, dry_run, &mut lease_budget) {
             error!("failed to shred file {}: {e}", path.display());
         }
     }
 
     for path in &config.destruction.folders_to_remove {
-        if let Err(e) = shred_directory(path, dry_run) {
+        if let Err(e) = shred_directory(path, dry_run, &mut lease_budget) {
             error!("failed to shred directory {}: {e}", path.display());
         }
     }
@@ -373,7 +374,7 @@ fn file_type(st: &FileStat) -> libc::mode_t {
 /// - Does not overwrite files with more than one hard link (nlink > 1)
 /// - Opens file once and reuses fd across passes to prevent TOCTOU
 /// - Not effective against COW/journaling filesystems; use full disk encryption
-fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
+fn shred_file(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<(), Error> {
     // Defensive: only shred absolute paths without path traversal
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -426,12 +427,13 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
         return Ok(());
     }
 
-    let mut file = open_for_shredding(None, path).map_err(|e| {
+    let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| {
         Error::Kill(format!(
             "cannot open file for shredding {}: {e}",
             path.display()
         ))
     })?;
+    let mut file = budget.open(None, &name).map_err(|e| open_error(path, e))?;
     overwrite_open_file(&mut file, path, FileId::of(&st))?;
     drop(file);
 
@@ -446,20 +448,71 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 /// following a symlink or blocking on a FIFO.
 ///
 /// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
-/// is being broken, where a blocking open would wait for the break. Retry
-/// until the lease is gone or `LEASE_BREAK_TIMEOUT` has passed.
-fn open_for_shredding<P: ?Sized + NixPath>(dir: Option<RawFd>, path: &P) -> io::Result<File> {
-    let flags = OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let deadline = Instant::now() + LEASE_BREAK_TIMEOUT;
-    loop {
-        match openat(dir, path, flags, Mode::empty()) {
-            // SAFETY: openat returned a new descriptor that nothing else owns.
-            Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
-            Err(Errno::EWOULDBLOCK) if Instant::now() < deadline => {
-                std::thread::sleep(LEASE_RETRY_INTERVAL);
-            }
-            Err(e) => return Err(e.into()),
+/// is being broken, where a blocking open would wait for the break.
+/// O_NOCTTY keeps a terminal that a swap put at `path` from becoming the
+/// controlling terminal of the daemon.
+fn open_for_shredding(dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
+    let flags = OFlag::O_WRONLY
+        | OFlag::O_NOFOLLOW
+        | OFlag::O_NONBLOCK
+        | OFlag::O_CLOEXEC
+        | OFlag::O_NOCTTY;
+    let fd = openat(dir, path, flags, Mode::empty())?;
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// One open attempt, as [`open_for_shredding`] makes it.
+type OpenAttempt<'a> = Box<dyn FnMut(Option<RawFd>, &CStr) -> io::Result<File> + 'a>;
+
+/// The time one kill has left to wait for leases on the files it shreds.
+struct LeaseBudget<'a> {
+    left: Duration,
+    open: OpenAttempt<'a>,
+    pause: Box<dyn FnMut(Duration) + 'a>,
+}
+
+impl LeaseBudget<'static> {
+    fn new() -> Self {
+        LeaseBudget {
+            left: LEASE_BUDGET,
+            open: Box::new(open_for_shredding),
+            pause: Box::new(std::thread::sleep),
         }
+    }
+}
+
+impl LeaseBudget<'_> {
+    /// Open `path` for shredding. While the file is under a lease, retry
+    /// until the open succeeds or the budget is used up. Once it is used up,
+    /// every file gets one attempt.
+    fn open(&mut self, dir: Option<RawFd>, path: &CStr) -> io::Result<File> {
+        loop {
+            match (self.open)(dir, path) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && !self.left.is_zero() => {
+                    let wait = LEASE_RETRY_INTERVAL.min(self.left);
+                    (self.pause)(wait);
+                    self.left -= wait;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+/// The error for a file that [`LeaseBudget::open`] could not open.
+fn open_error(path: &Path, e: io::Error) -> Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        Error::Kill(format!(
+            "skipped {}: its lease was not released within the lease budget of {} s for this kill, the file stays on disk",
+            path.display(),
+            LEASE_BUDGET.as_secs()
+        ))
+    } else {
+        Error::Kill(format!(
+            "cannot open file for shredding {}: {e}",
+            path.display()
+        ))
     }
 }
 
@@ -543,7 +596,7 @@ fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result
 ///
 /// If `path` itself is a symlink to a directory, the target is resolved once
 /// and walked. Below that, symlinks are removed and never followed.
-fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
+fn shred_directory(path: &Path, dry_run: bool, budget: &mut LeaseBudget) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
             "refusing to shred non-absolute path: {}",
@@ -568,7 +621,7 @@ fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
     };
 
     match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => shred_tree(&dir),
+        Ok(m) if m.is_dir() => shred_tree(&dir, budget),
         _ => Ok(()),
     }
 }
@@ -604,9 +657,9 @@ fn open_folder(path: &Path) -> Result<Level, Error> {
 /// Below `path` every step goes through the descriptor of the parent
 /// directory and the entry name, so an entry that is replaced by a symlink
 /// while the walk runs cannot lead it out of the folder.
-fn shred_tree(path: &Path) -> Result<(), Error> {
+fn shred_tree(path: &Path, budget: &mut LeaseBudget) -> Result<(), Error> {
     let mut levels = vec![open_folder(path)?];
-    walk(&mut levels);
+    walk(&mut levels, budget);
     fs::remove_dir(path)
         .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
 }
@@ -614,7 +667,7 @@ fn shred_tree(path: &Path) -> Result<(), Error> {
 /// Shred everything below the bottom level of `levels`. A directory below it
 /// is pushed as a new level and removed when its entries are done. The bottom
 /// level is closed but not removed.
-fn walk(levels: &mut Vec<Level>) {
+fn walk(levels: &mut Vec<Level>, budget: &mut LeaseBudget) {
     while let Some(level) = levels.last_mut() {
         let entry = match level.entries.next() {
             Some(Ok(entry)) => entry,
@@ -634,7 +687,7 @@ fn walk(levels: &mut Vec<Level>) {
         };
         let name = entry.file_name();
         if name != c"." && name != c".." {
-            shred_entry(levels, name.to_owned());
+            shred_entry(levels, name.to_owned(), budget);
         }
     }
 }
@@ -663,7 +716,7 @@ fn leave_level(levels: &mut Vec<Level>) {
 
 /// Shred the entry `name` of the top level, or push it as a new level if it
 /// is a directory.
-fn shred_entry(levels: &mut Vec<Level>, name: CString) {
+fn shred_entry(levels: &mut Vec<Level>, name: CString, budget: &mut LeaseBudget) {
     let Some(parent) = levels.last() else {
         return;
     };
@@ -688,7 +741,7 @@ fn shred_entry(levels: &mut Vec<Level>, name: CString) {
             enter_subdirectory(levels, name, path);
             return;
         }
-        libc::S_IFREG => shred_file_at(dir, &name, &path, FileId::of(&st)),
+        libc::S_IFREG => shred_file_at(dir, &name, &path, FileId::of(&st), budget),
         _ => remove_unopened(dir, &name, &path, &st),
     };
     if let Err(e) = result {
@@ -743,10 +796,16 @@ fn enter_subdirectory(levels: &mut Vec<Level>, name: CString, path: PathBuf) {
 
 /// Shred the regular file `name` in the directory `dir`. `expected` is the
 /// file the fstatat on `name` saw.
-fn shred_file_at(dir: RawFd, name: &CStr, path: &Path, expected: FileId) -> Result<(), Error> {
+fn shred_file_at(
+    dir: RawFd,
+    name: &CStr,
+    path: &Path,
+    expected: FileId,
+    budget: &mut LeaseBudget,
+) -> Result<(), Error> {
     debug!("shredding file: {}", path.display());
 
-    let mut file = match open_for_shredding(Some(dir), name) {
+    let mut file = match budget.open(Some(dir), name) {
         Ok(file) => file,
         Err(e) => {
             // Replaced by a symlink, FIFO, socket or device node since the
@@ -755,10 +814,7 @@ fn shred_file_at(dir: RawFd, name: &CStr, path: &Path, expected: FileId) -> Resu
                 Ok(st) if !matches!(file_type(&st), libc::S_IFREG | libc::S_IFDIR) => {
                     remove_unopened(dir, name, path, &st)
                 }
-                _ => Err(Error::Kill(format!(
-                    "cannot open file for shredding {}: {e}",
-                    path.display()
-                ))),
+                _ => Err(open_error(path, e)),
             };
         }
     };
@@ -1419,17 +1475,28 @@ impl ChildExt for std::process::Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Instant;
 
     #[test]
     fn test_shred_file_rejects_relative_path() {
-        let err = shred_file(Path::new("relative/path.txt"), false);
+        let err = shred_file(
+            Path::new("relative/path.txt"),
+            false,
+            &mut LeaseBudget::new(),
+        );
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains("non-absolute"));
     }
 
     #[test]
     fn test_shred_file_rejects_path_traversal() {
-        let err = shred_file(Path::new("/tmp/../etc/shadow"), false);
+        let err = shred_file(
+            Path::new("/tmp/../etc/shadow"),
+            false,
+            &mut LeaseBudget::new(),
+        );
         assert!(err.is_err());
         assert!(err.unwrap_err().to_string().contains(".."));
     }
@@ -1437,7 +1504,11 @@ mod tests {
     #[test]
     fn test_shred_file_dry_run() {
         // Should succeed without touching the filesystem
-        let result = shred_file(Path::new("/tmp/nonexistent_test_file"), true);
+        let result = shred_file(
+            Path::new("/tmp/nonexistent_test_file"),
+            true,
+            &mut LeaseBudget::new(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1448,7 +1519,7 @@ mod tests {
         fs::write(&path, "sensitive data here!!!").unwrap();
 
         assert!(path.exists());
-        let result = shred_file(&path, false);
+        let result = shred_file(&path, false, &mut LeaseBudget::new());
         assert!(result.is_ok());
         assert!(!path.exists());
     }
@@ -1459,14 +1530,18 @@ mod tests {
         let path = dir.path().join("empty.txt");
         fs::write(&path, "").unwrap();
 
-        let result = shred_file(&path, false);
+        let result = shred_file(&path, false, &mut LeaseBudget::new());
         assert!(result.is_ok());
         assert!(!path.exists());
     }
 
     #[test]
     fn test_shred_directory_dry_run() {
-        let result = shred_directory(Path::new("/tmp/nonexistent_dir"), true);
+        let result = shred_directory(
+            Path::new("/tmp/nonexistent_dir"),
+            true,
+            &mut LeaseBudget::new(),
+        );
         assert!(result.is_ok());
     }
 
@@ -1479,7 +1554,7 @@ mod tests {
         fs::write(sub.join("file2.txt"), "secret2").unwrap();
 
         let target = dir.path().to_path_buf();
-        let result = shred_directory(&target, false);
+        let result = shred_directory(&target, false, &mut LeaseBudget::new());
         assert!(result.is_ok());
         assert!(!target.exists());
     }
@@ -1492,7 +1567,7 @@ mod tests {
         let path = path.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(shred_directory(&path, false));
+            let _ = tx.send(shred_directory(&path, false, &mut LeaseBudget::new()));
         });
         rx.recv_timeout(Duration::from_secs(1))
     }
@@ -1511,7 +1586,7 @@ mod tests {
         let link = target.join("link");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
 
-        shred_directory(&target, false).unwrap();
+        shred_directory(&target, false, &mut LeaseBudget::new()).unwrap();
 
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
@@ -1563,7 +1638,7 @@ mod tests {
         let configured = dir.path().join("configured");
         std::os::unix::fs::symlink(&real, &configured).unwrap();
 
-        shred_directory(&configured, false).unwrap();
+        shred_directory(&configured, false, &mut LeaseBudget::new()).unwrap();
 
         assert!(fs::symlink_metadata(&real).is_err());
         assert!(fs::symlink_metadata(&configured).is_ok());
@@ -1609,7 +1684,7 @@ mod tests {
         // the link before the walk entered it.
         let mut levels = vec![open_folder(&folder).unwrap()];
         enter_subdirectory(&mut levels, c"sub".to_owned(), link.clone());
-        walk(&mut levels);
+        walk(&mut levels, &mut LeaseBudget::new());
 
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
@@ -1633,13 +1708,55 @@ mod tests {
         // As if the fstatat had seen the outside file under this name, so
         // only O_NOFOLLOW keeps it from being overwritten.
         let expected = FileId::of(&lstat(&outside_file).unwrap());
-        shred_file_at(folder_fd.as_raw_fd(), c"entry", &link, expected).unwrap();
+        shred_file_at(
+            folder_fd.as_raw_fd(),
+            c"entry",
+            &link,
+            expected,
+            &mut LeaseBudget::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
             "not named in the config"
         );
         assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn test_shred_file_at_removes_a_swapped_hard_link_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_file = dir.path().join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        let entry = folder.join("entry");
+        fs::hard_link(&outside_file, &entry).unwrap();
+        let folder_fd = File::open(&folder).unwrap();
+
+        let other = dir.path().join("other.txt");
+        fs::write(&other, "the file the look saw").unwrap();
+        let expected = FileId::of(&lstat(&other).unwrap());
+
+        // As if the fstatat had seen another regular file under this name,
+        // and the name was swapped for a hard link to the outside file.
+        shred_file_at(
+            folder_fd.as_raw_fd(),
+            c"entry",
+            &entry,
+            expected,
+            &mut LeaseBudget::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert_eq!(fs::metadata(&outside_file).unwrap().nlink(), 1);
+        assert!(fs::symlink_metadata(&entry).is_err());
     }
 
     #[test]
@@ -1658,6 +1775,7 @@ mod tests {
                 c"fifo",
                 &shred_path,
                 expected,
+                &mut LeaseBudget::new(),
             ));
         });
 
@@ -1733,7 +1851,7 @@ mod tests {
         }
 
         // The folders above the one at the limit are not empty.
-        assert!(shred_directory(&levels[0], false).is_err());
+        assert!(shred_directory(&levels[0], false, &mut LeaseBudget::new()).is_err());
 
         for level in &levels[..=MAX_SHRED_DEPTH] {
             assert!(fs::symlink_metadata(level.join("f")).is_err());
@@ -1766,7 +1884,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let shred_path = path.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(shred_file(&shred_path, false));
+            let _ = tx.send(shred_file(&shred_path, false, &mut LeaseBudget::new()));
         });
 
         std::thread::sleep(Duration::from_millis(300));
@@ -1784,6 +1902,172 @@ mod tests {
             .expect("shred_file did not return after the lease was released")
             .unwrap();
         assert!(fs::symlink_metadata(&path).is_err());
+    }
+
+    /// A full budget whose open attempts go to `open`, and whose pauses are
+    /// added up in `paused` instead of slept.
+    fn budget_with<'a>(
+        open: impl FnMut(Option<RawFd>, &CStr) -> io::Result<File> + 'a,
+        paused: &'a Cell<Duration>,
+    ) -> LeaseBudget<'a> {
+        LeaseBudget {
+            left: LEASE_BUDGET,
+            open: Box::new(open),
+            pause: Box::new(move |wait| paused.set(paused.get() + wait)),
+        }
+    }
+
+    #[test]
+    fn test_lease_budget_is_one_budget_for_all_files_of_a_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        fs::write(&file, "secret1").unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let entry = folder.join("entry.txt");
+        fs::write(&entry, "secret2").unwrap();
+        let folder_fd = File::open(&folder).unwrap();
+
+        let attempts = Cell::new(0u32);
+        let paused = Cell::new(Duration::ZERO);
+        let mut budget = budget_with(
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err(io::ErrorKind::WouldBlock.into())
+            },
+            &paused,
+        );
+
+        let err = shred_file(&file, false, &mut budget).unwrap_err();
+        assert!(err.to_string().contains("skipped"), "{err}");
+        let pauses = LEASE_BUDGET.as_millis() / LEASE_RETRY_INTERVAL.as_millis();
+        assert_eq!(u128::from(attempts.get()), pauses + 1);
+        assert_eq!(paused.get(), LEASE_BUDGET);
+        assert_eq!(budget.left, Duration::ZERO);
+
+        attempts.set(0);
+        let expected = FileId::of(&lstat(&entry).unwrap());
+        let err = shred_file_at(
+            folder_fd.as_raw_fd(),
+            c"entry.txt",
+            &entry,
+            expected,
+            &mut budget,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("skipped"), "{err}");
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(paused.get(), LEASE_BUDGET);
+
+        assert_eq!(fs::read_to_string(&file).unwrap(), "secret1");
+        assert_eq!(fs::read_to_string(&entry).unwrap(), "secret2");
+    }
+
+    #[test]
+    fn test_lease_wait_takes_only_the_pauses_from_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased.txt");
+        fs::write(&path, "secret").unwrap();
+
+        let attempts = Cell::new(0u32);
+        let paused = Cell::new(Duration::ZERO);
+        let mut budget = budget_with(
+            |dir, path| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() < 3 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    open_for_shredding(dir, path)
+                }
+            },
+            &paused,
+        );
+
+        shred_file(&path, false, &mut budget).unwrap();
+
+        assert!(fs::symlink_metadata(&path).is_err());
+        assert_eq!(attempts.get(), 3);
+        assert_eq!(budget.left, LEASE_BUDGET - 2 * LEASE_RETRY_INTERVAL);
+    }
+
+    #[test]
+    fn test_a_file_opened_at_the_first_attempt_uses_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("free.txt");
+        fs::write(&path, "secret").unwrap();
+
+        let paused = Cell::new(Duration::ZERO);
+        let mut budget = budget_with(open_for_shredding, &paused);
+
+        shred_file(&path, false, &mut budget).unwrap();
+
+        assert!(fs::symlink_metadata(&path).is_err());
+        assert_eq!(paused.get(), Duration::ZERO);
+        assert_eq!(budget.left, LEASE_BUDGET);
+    }
+
+    #[test]
+    fn test_the_walk_leaves_a_skipped_file_and_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        let leased = folder.join("leased.txt");
+        fs::write(&leased, "secret1").unwrap();
+        let other = folder.join("other.txt");
+        fs::write(&other, "secret2").unwrap();
+
+        let paused = Cell::new(Duration::ZERO);
+        let first = RefCell::new(None::<CString>);
+        let mut budget = budget_with(
+            |dir, path| {
+                if first
+                    .borrow_mut()
+                    .get_or_insert_with(|| path.to_owned())
+                    .as_c_str()
+                    == path
+                {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    open_for_shredding(dir, path)
+                }
+            },
+            &paused,
+        );
+
+        // The folder cannot be removed while the skipped file is in it.
+        assert!(shred_directory(&folder, false, &mut budget).is_err());
+
+        let skipped = folder.join(OsStr::from_bytes(
+            first.borrow().as_ref().unwrap().to_bytes(),
+        ));
+        let (walked_on, content) = if skipped == leased {
+            (&other, "secret1")
+        } else {
+            (&leased, "secret2")
+        };
+        assert_eq!(fs::read_to_string(&skipped).unwrap(), content);
+        assert!(fs::symlink_metadata(walked_on).is_err());
+        assert_eq!(budget.left, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_dry_run_uses_no_budget_and_opens_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file.txt");
+        fs::write(&file, "secret").unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("entry.txt"), "secret").unwrap();
+
+        let paused = Cell::new(Duration::ZERO);
+        let mut budget = budget_with(|_, _| panic!("dry_run opened a file"), &paused);
+
+        shred_file(&file, true, &mut budget).unwrap();
+        shred_directory(&folder, true, &mut budget).unwrap();
+
+        assert_eq!(budget.left, LEASE_BUDGET);
+        assert!(file.exists());
+        assert!(folder.join("entry.txt").exists());
     }
 
     #[test]
@@ -2322,7 +2606,7 @@ mod tests {
 
     #[test]
     fn test_shred_directory_rejects_relative() {
-        let err = shred_directory(Path::new("relative/dir"), false);
+        let err = shred_directory(Path::new("relative/dir"), false, &mut LeaseBudget::new());
         assert!(err.is_err());
     }
 
