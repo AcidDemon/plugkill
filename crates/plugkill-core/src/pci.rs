@@ -78,6 +78,16 @@ fn is_full_selector(entry: &str) -> bool {
     is_linux_selector(entry) || is_freebsd_selector(entry)
 }
 
+/// Whether one config ignore entry covers `selector`: a full selector covers
+/// only itself, a shorter entry any selector that contains it.
+pub fn ignore_entry_covers(entry: &str, selector: &str) -> bool {
+    if is_full_selector(entry) {
+        entry == selector
+    } else {
+        !entry.is_empty() && selector.contains(entry)
+    }
+}
+
 fn is_hex_digit(b: u8) -> bool {
     b.is_ascii_digit() || matches!(b, b'a'..=b'f')
 }
@@ -360,6 +370,16 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         assert!(!is_full_selector("pci0:1:0"));
         assert!(!is_full_selector("pci0:1:0:0:"));
         assert!(!is_full_selector(""));
+    }
+
+    #[test]
+    fn test_ignore_entry_covers() {
+        assert!(ignore_entry_covers("0000:01:00.0", "0000:01:00.0"));
+        assert!(!ignore_entry_covers("0000:01:00.0", "10000:01:00.0"));
+        assert!(ignore_entry_covers("pci0:1:0:0", "pci0:1:0:0"));
+        assert!(!ignore_entry_covers("pci0:1:0:0", "pci0:1:0:1"));
+        assert!(ignore_entry_covers("0000:01:00", "0000:01:00.1"));
+        assert!(!ignore_entry_covers("", "0000:01:00.0"));
     }
 
     #[test]
