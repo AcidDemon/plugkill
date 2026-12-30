@@ -49,6 +49,11 @@ let
   svc = good.config.systemd.services.plugkill;
   sc = svc.serviceConfig;
 
+  timeoutStop =
+    deadline:
+    (withDestruction { deadline_secs = deadline; })
+    .config.systemd.services.plugkill.serviceConfig.TimeoutStopSec;
+
   inTmp = withDestruction { files_to_remove = [ "/tmp/key.gpg" "/var/tmp" "/tmpfoo/ok" ]; };
   inTmpFailed = failedAssertions inTmp;
   tmpMessage = lib.findFirst (m: lib.hasInfix "/tmp/key.gpg" m) null inTmpFailed;
@@ -77,7 +82,9 @@ let
     (expect (sc.NotifyAccess == "main") "NotifyAccess")
     (expect (sc.WatchdogSignal == "SIGKILL") "WatchdogSignal")
     (expect (sc.LimitCORE == 0) "LimitCORE")
-    (expect (sc.TimeoutStopSec == 120) "TimeoutStopSec")
+    (expect (sc.TimeoutStopSec == 120) "TimeoutStopSec is ${toString sc.TimeoutStopSec} for the default deadline")
+    (expect (timeoutStop 300 == 330) "TimeoutStopSec is ${toString (timeoutStop 300)} for deadline_secs = 300")
+    (expect (timeoutStop 0 == 120) "TimeoutStopSec is ${toString (timeoutStop 0)} for deadline_secs = 0")
     (expect (sc.OOMScoreAdjust == -1000) "OOMScoreAdjust")
     (expect (sc.LimitNOFILE == 4096) "LimitNOFILE")
     (expect (sc.LimitMEMLOCK == "infinity") "LimitMEMLOCK")

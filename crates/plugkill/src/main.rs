@@ -1044,7 +1044,7 @@ where
     };
     let reason = first.clone();
     let spawned = std::thread::Builder::new()
-        .name("plugkill-watchdog-hold".into())
+        .name(kill::WATCHDOG_HOLD_THREAD.into())
         .spawn(move || {
             warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
             loop {
@@ -5832,7 +5832,7 @@ mod tests {
         // Back here while the thread still waits for the release: the
         // caller did not wait for it.
         assert_eq!(sent_now, 1);
-        assert_eq!(thread.thread().name(), Some("plugkill-watchdog-hold"));
+        assert_eq!(thread.thread().name(), Some(kill::WATCHDOG_HOLD_THREAD));
         assert!(sent_rx.try_recv().is_err());
 
         release_tx.send(()).unwrap();

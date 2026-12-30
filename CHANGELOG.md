@@ -298,9 +298,14 @@ change between minor versions, and any such change is listed here.
   device that is off at the kill is no longer overwritten.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
   power-off, and plugkill no longer looks for `swapon` at start.
+- NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
+  120 s, so a shutdown during a kill no longer ends it before its deadline.
 
 ### Fixed
 
+- A panic on another thread during a kill no longer powers off at once. The
+  thread ends and the kill goes on to its own power-off. A panic on the kill
+  thread, the deadline thread or the watchdog hold thread still powers off.
 - Re-arming after a disarm restarts the poll age that `status` reports as
   `last_poll_ms_ago`. Before, a status taken between the re-arm and the next
   poll showed `armed` with the poll age left over from before the disarm, and

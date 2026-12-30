@@ -405,7 +405,7 @@ The module runs plugkill as a hardened systemd service: restricted capabilities,
 
 It always passes `--socket-group`, set from `services.plugkill.socketGroup` (default `plugkill`). plugkill then chowns the socket to that group and sets it mode 0660, so the group is the intended way to reach the socket without root. The module ships `/run/plugkill` at mode 0755, so group members can traverse it and connect. The socket's own 0660 mode and group ownership are what restrict access.
 
-The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon 120 s to stop.
+The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon `deadline_secs` plus 30 s to stop, and at least 120 s. A kill blocks SIGTERM, so a shutdown during one waits that long before it ends the daemon with SIGKILL.
 
 Each destruction path goes into `ReadWritePaths` with a `-` prefix, so a missing file does not stop the unit from starting. The parent directories stay read-only, so under this unit a shredded file is overwritten but its directory entry may remain, and a shredded folder is emptied but not removed. The unit runs with `PrivateTmp`, so a destruction path under `/tmp` or `/var/tmp` would name the daemon's own empty copy; the module refuses such a path at evaluation.
 
@@ -471,6 +471,10 @@ UMask=0077
 WantedBy=multi-user.target
 ```
 
+A kill blocks SIGTERM, so a `systemctl poweroff` or a press of the power key during one waits `TimeoutStopSec` and then ends the daemon with SIGKILL, wherever the kill has got to. 120 s covers the default `deadline_secs` of 30: if you raise `deadline_secs`, raise `TimeoutStopSec` to at least 30 s more than it. The shutdown job has a limit of its own: `poweroff.target`, `reboot.target` and `halt.target` set `JobTimeoutSec=30min` with a forced power-off, reboot or halt, so a shutdown ends a kill 30 minutes after the shutdown started, whatever `TimeoutStopSec` says. With `deadline_secs = 0` nothing else limits the kill, and a shutdown cuts the kill off 120 s after the shutdown started.
+
+The power-off tries `reboot(2)` first, which works with the `CAP_SYS_BOOT` the daemon has as root, and that is the step that powers off. The `Sysrq` step after it does not work under this unit or the NixOS one: `ProtectKernelTunables=true` makes `/proc/sysrq-trigger` read-only, so its write fails.
+
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now plugkill.service
@@ -507,6 +511,8 @@ service plugkill start
 Test with `plugkill_flags="--dry-run"` in `/etc/rc.conf` first, or run `plugkill --dry-run` by hand. Set `plugkill_socket_group` to a group name to pass `--socket-group` to plugkill, making the control socket accessible to that group. The rc script sends the daemon's output to syslog at the `authpriv` facility under the `plugkill` tag, so warnings go to `/var/log/auth.log`, which only root can read. The copy in `/var/log/auth.log` and the rotated copies next to it, `/var/log/auth.log.0.bz2` through `/var/log/auth.log.6.bz2`, stay after `melt_self`. To remove them, list them in `files_to_remove` under `[destruction]`; the kill sequence shreds that list first, and a file that does not exist costs one error line and nothing more. The relay has its own script at `freebsd/rc.d/plugkill-relay` with the `plugkill_relay_enable` knob; its output goes to `/var/log/auth.log` under the `plugkill_relay` tag.
 
 Config lives in `/usr/local/etc/plugkill` and the control socket in `/var/run/plugkill`.
+
+A shutdown gives a running kill at most about 100 s: the rc script waits for plugkill, which blocks SIGTERM during a kill, until `rcshutdown_timeout` (90 s by default) ends `rc.shutdown`, and init sends SIGKILL 10 s after that. With `deadline_secs` above 60, set `rcshutdown_timeout` in `/etc/rc.conf` to at least 30 more than `deadline_secs`, and `kern.init_shutdown_timeout` in `/etc/sysctl.conf`, which is init's own limit on `rc.shutdown` and 120 by default, above `rcshutdown_timeout`.
 
 Lid monitoring needs the machine awake long enough for plugkill to see the close, so hand the event to plugkill instead of ACPI:
 
