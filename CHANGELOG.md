@@ -42,9 +42,10 @@ change between minor versions, and any such change is listed here.
 - plugkill-gui follows the GTK theme, light or dark variant included, and
   picks up a theme change without a restart. The dashboard and the settings
   window take their colours from the theme, the status colours, the
-  countdown ring and the editor's syntax colours included, and the theme
-  draws their buttons and switches. The fixed dark and light palettes are
-  gone.
+  countdown ring and the editor's syntax colours included. plugkill draws
+  its keys and its wells itself, in the theme's colours, and the theme
+  draws the switches, entries and drop downs. The fixed dark and light
+  palettes are gone.
 - The tray menu no longer shows the time since the daemon's last poll.
   That count was new in every status reply, so the menu changed once a
   second even while nothing else did, and the panel was sent each change.
