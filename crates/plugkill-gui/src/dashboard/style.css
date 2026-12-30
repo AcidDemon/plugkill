@@ -72,8 +72,7 @@ window.plugkill-dashboard {
 }
 /* Wells: the mode switch, the bus grid, and the lists and controls of a
    settings panel are recessed into the card. The window colour darkened is
-   the well, and darkened further it is every shadow, so a light theme gets a
-   grey shadow where a dark one gets a near black one. */
+   the well, and darkened further it is every shadow. */
 .segm,
 .well {
   background-color: shade(@window_bg_color, 0.86);
@@ -81,6 +80,18 @@ window.plugkill-dashboard {
   padding: 5px;
   box-shadow:
     inset 0 2px 5px alpha(shade(@window_bg_color, 0.35), 0.65),
+    inset 0 -1px 0 alpha(shade(@window_bg_color, 1.4), 0.5);
+}
+/* Under a light theme (the class light, which dashboard/mod.rs sets from the
+   theme's text colour) the wells and the shadows step toward the text colour
+   instead, at the strengths of the light design before the retheme: shade()
+   tints a near white, and a shadow that is right on a dark card is far too
+   heavy on a light one. */
+.light .segm,
+.light .well {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.12);
+  box-shadow:
+    inset 0 2px 4px alpha(@window_fg_color, 0.18),
     inset 0 -1px 0 alpha(shade(@window_bg_color, 1.4), 0.5);
 }
 
@@ -147,6 +158,23 @@ window.plugkill-dashboard {
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.84),
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.98)
   );
+}
+.light .tile,
+.light .presets > button,
+.light .foot > button,
+.light .dashboard button.rowbtn,
+.light .segm > button.seg:checked,
+.light .dashboard button.bigbtn {
+  border-bottom-color: mix(@window_bg_color, @window_fg_color, 0.28);
+  box-shadow: 0 1px 2px alpha(@window_fg_color, 0.2);
+}
+.light .presets > button:active,
+.light .foot > button:active,
+.light .dashboard button.rowbtn:active,
+.light .segm > button.seg:active,
+.light .dashboard button.bigbtn:active {
+  border-top-color: mix(@window_bg_color, @window_fg_color, 0.28);
+  box-shadow: inset 0 1px 3px alpha(@window_fg_color, 0.26);
 }
 
 .segm > button.seg {
