@@ -702,8 +702,9 @@ const MIB: u64 = 1 << 20;
 /// seek to its end lands. That is the size of a regular file or a disk, and 0
 /// for `/dev/zero` or `/dev/null`, which FreeBSD lists as character devices
 /// like its disks. A size of 0 is refused. dd gets the file as standard output
-/// and no `of=`, so it can neither create nor truncate anything, and every dd
-/// run has a count, so none runs without end.
+/// and no `of=`, so it cannot create anything, and every dd run has a count,
+/// so none runs without end. uutils dd 0.10.0 still truncates a regular file
+/// on its standard output, which `overwrite_part` stops with `conv=notrunc`.
 ///
 /// Each dd run starts on a descriptor at offset 0 and places itself with
 /// `seek=`: GNU and FreeBSD dd seek from the current offset, and uutils dd
@@ -767,16 +768,18 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 
 /// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
 /// blocks after the start. `file` must be at offset 0. `iflag=fullblock`
-/// makes a short read from /dev/urandom still count as a full block, and
-/// `conv=fsync` gets the data to disk before power-off, which does not sync.
-/// Any exit status other than success is an error.
+/// makes a short read from /dev/urandom still count as a full block.
+/// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
+/// cuts a regular file on its standard output to the end of the run without
+/// it. `conv=fsync` gets the data to disk before power-off, which does not
+/// sync. Any exit status other than success is an error.
 fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
     let args = [
         format!("bs={bs}"),
         format!("count={count}"),
         format!("seek={seek}"),
         "iflag=fullblock".to_string(),
-        "conv=fsync".to_string(),
+        "conv=notrunc,fsync".to_string(),
     ];
     let status = spawn_dd(file, &args)?
         .wait()
@@ -1607,6 +1610,35 @@ mod tests {
         overwrite_part(file, MIB, 1, 0, &path).unwrap();
 
         assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_part_reports_failed_dd() {
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let err = overwrite_part(full, 4096, 1, 0, Path::new("/dev/full")).unwrap_err();
+        assert!(
+            err.to_string().contains("dd overwrite of /dev/full failed"),
+            "{err}"
+        );
+    }
+
+    /// The size of the device test, so the tail is 2048 bytes and a `seek=`
+    /// counted in bytes fails here too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_overwrite_swap_file_of_device_test_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (3 << 20) + 2048;
+        zero_file(&path, len);
+
+        overwrite_swap(&path).unwrap();
+
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
+        assert!(data[len - 2048..].iter().any(|&b| b != 0));
     }
 
     #[cfg(target_os = "linux")]

@@ -33,8 +33,9 @@ jobs:
 
       # The swap wipe on a real block device. The test is ignored without a
       # device, and cargo test also passes when the name matches no test, so
-      # the step looks for "1 passed". The end of the output also goes into an
-      # annotation, which can be read without a GitHub login.
+      # the step looks for "1 passed". The version of dd and the end of the
+      # output also go into an annotation, which can be read without a GitHub
+      # login.
       - name: Swap wipe on a loop device
         run: |
           img="$RUNNER_TEMP/swapdev.img"
@@ -45,12 +46,14 @@ jobs:
           # udev sets the owner back to root when it handles the attach.
           sudo udevadm settle
           sudo chown "$(id -u)" "$dev"
+          dd=$(dd --version | head -n 1)
           ls -l "$dev" > "$log"
           PLUGKILL_TEST_SWAP_DEVICE="$dev" cargo test -p plugkill --bin plugkill -- \
             --ignored --exact --color never kill::tests::test_overwrite_swap_device \
             >> "$log" 2>&1 || true
+          echo "$dd"
           cat "$log"
-          echo "::notice title=Swap wipe on a loop device::$(tail -n 25 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+          echo "::notice title=Swap wipe on a loop device::$({ echo "$dd"; tail -n 25 "$log"; } | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
           grep -q '^test result: ok\. 1 passed' "$log"
 
   msrv:
