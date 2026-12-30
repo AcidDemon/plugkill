@@ -204,11 +204,17 @@ jobs:
       - name: NixOS module check
         run: nix build .#checks.x86_64-linux.module
 
-      # The devShell build exercises the crate; this one exercises the
+      # The devShell build exercises the GUI crate; this one exercises its
       # packaging: wrapGAppsHook4, the sandboxed checkPhase, and the desktop
       # entry and icon that postInstall lays down.
       - name: Package
         run: nix build .#gui
+
+      # The checkPhase runs the daemon's tests inside the Nix sandbox, which
+      # has only the programs the package lists. The check job's runner has
+      # far more, so a test that needs one of them passes there and fails here.
+      - name: Daemon package
+        run: nix build .#default
 
   prose:
     name: Banned characters and filler words
