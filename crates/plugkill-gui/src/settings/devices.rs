@@ -1,6 +1,5 @@
 //! The devices panel: everything the `devices` command reports, grouped by
-//! bus and nested by port, and what already covers each entry. Spec D1 to D4,
-//! K1, K2.
+//! bus and nested by port, and what already covers each entry.
 //!
 //! The entries are the daemon's own lines, the same ones the tray tooltips
 //! show. Nothing here enumerates anything itself.
@@ -16,14 +15,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 /// How far one level of the tree is pushed in, in pixels. The editor's
-/// tables use the same step, so the two read as one shape (K2).
+/// tables use the same step, so the two read as one shape.
 const INDENT: i32 = 18;
 
-/// Said where a name would go when nothing matching is attached (K1).
+/// Said where a name would go when nothing matching is attached.
 pub(super) const NOT_CONNECTED: &str = "not connected";
 
 /// Said instead when the bus could not be listed in full, so nothing here
-/// knows whether the device is attached (K1).
+/// knows whether the device is attached.
 const NOT_LISTED: &str = "not in the daemon's listing";
 
 /// Said where a name would go when the device is attached but names itself
@@ -33,9 +32,9 @@ const UNNAMED: &str = "attached, unnamed";
 /// What one entry offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Not covered yet, and this listing names it: offer to whitelist it (D2).
+    /// Not covered yet, and this listing names it: offer to whitelist it.
     Add,
-    /// Already covered, and by what (D3).
+    /// Already covered, and by what.
     Covered(&'static str),
     /// This bus has a whitelist, but it is keyed on something this listing
     /// does not carry, so the action cannot be offered. Says which.
@@ -51,7 +50,7 @@ pub struct Entry {
     /// An id, and a name where the daemon knows one.
     pub text: String,
     /// The sysfs port path for USB and Thunderbolt, the address for PCI,
-    /// empty everywhere else and on a daemon that does not send one (K2a).
+    /// empty everywhere else and on a daemon that does not send one.
     pub path: String,
 }
 
@@ -67,7 +66,7 @@ pub struct Row {
     pub action: Action,
 }
 
-/// A device and whatever is plugged into it (K2). A flat bus is all roots
+/// A device and whatever is plugged into it. A flat bus is all roots
 /// with no children.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
@@ -79,7 +78,7 @@ pub struct Node {
 pub struct Group {
     pub name: &'static str,
     pub watched: bool,
-    /// Why the group is greyed, or None while the bus is watched (D4).
+    /// Why the group is greyed, or None while the bus is watched.
     pub reason: Option<String>,
     pub nodes: Vec<Node>,
     /// How many entries the daemon dropped past its cap.
@@ -109,7 +108,7 @@ fn entries(d: &BusDevices) -> Vec<Entry> {
 }
 
 /// The buses whose path encodes a topology. The rest stay flat: an interface,
-/// a lid or a connector has nothing to nest (K2). Thunderbolt is flat as
+/// a lid or a connector has nothing to nest. Thunderbolt is flat as
 /// well: its sysfs name packs the route into `<domain>-<route>` with no
 /// separator inside it, so there is no parent to read out of it.
 fn nests(bus: &str) -> bool {
@@ -163,7 +162,7 @@ fn in_whitelist(bus: &str, selector: &str, whitelisted: &[String]) -> bool {
 }
 
 /// Whether the whitelist still covers this device, taking the instance it is
-/// covered by. A USB entry stands for `count` devices (K2b), which the caller
+/// covered by. A USB entry stands for `count` devices, which the caller
 /// spells as that many copies of the selector, so the second device of one
 /// model is only covered when the entry says there are two. A PCI entry is a
 /// substring of an address rather than a device, so it covers everything
@@ -246,7 +245,7 @@ pub fn segments(ancestors: &[bool], last: bool, w: f64, h: f64) -> Vec<(f64, f64
     out
 }
 
-/// Nest rows by their path (K2). The parent of `2-3.4` is `2-3`; a row whose
+/// Nest rows by their path. The parent of `2-3.4` is `2-3`; a row whose
 /// own parent is not in the reply hangs off the nearest listed ancestor, and
 /// one with no listed ancestor, no separator, or no path at all is a root.
 /// Order is the order the daemon sent, at every level.
@@ -382,8 +381,8 @@ pub fn groups(devices: &Devices, allowed: &[String], whitelisted: &[String]) -> 
 }
 
 /// Everything "Add this and everything behind it" would add: this device when
-/// nothing covers it yet, and each device behind it, by its own identity
-/// (K2b). There is deliberately no entry meaning "anything on this port": the
+/// nothing covers it yet, and each device behind it, by its own identity.
+/// There is deliberately no entry meaning "anything on this port": the
 /// config names what is there now, so a device plugged in later is still a
 /// violation.
 /// Two devices of one model are one whitelist entry, so the rows are folded
@@ -426,7 +425,7 @@ fn gather(node: &Node, out: &mut Vec<Row>) {
     }
 }
 
-/// What an expansion would do, said before it is applied (K2c).
+/// What an expansion would do, said before it is applied.
 pub fn summary(rows: &[(Row, u32)]) -> String {
     let what: Vec<String> = rows
         .iter()
@@ -444,7 +443,7 @@ pub fn summary(rows: &[(Row, u32)]) -> String {
     )
 }
 
-/// Every device the reply lists, by its `<bus>:<identity>` selector (K1, K2).
+/// Every device the reply lists, by its `<bus>:<identity>` selector.
 /// Built off `groups`, so the names are the ones on screen. A bus the reply
 /// listed in full also gets a bare `<bus>:` marker, which is what lets
 /// `describe` say a device is not attached rather than merely unlisted.
@@ -467,7 +466,7 @@ pub fn attached(devices: &Devices) -> BTreeMap<String, Attached> {
 }
 
 /// How many devices of each identity the reply lists. Two receivers of one
-/// model are one whitelist entry covering two (K2b), so this is the ceiling a
+/// model are one whitelist entry covering two, so this is the ceiling a
 /// panel may raise that entry's `count` to: never more than are plugged in.
 pub fn instances(devices: &Devices) -> HashMap<String, u32> {
     let mut out: HashMap<String, u32> = HashMap::new();
@@ -516,7 +515,7 @@ fn lookup<'a>(selector: &str, attached: &'a BTreeMap<String, Attached>) -> Optio
 }
 
 /// The name to show beside an id: what the reply calls the device, or why
-/// there is none (K1). Never empty, so no row shows a blank where a name
+/// there is none. Never empty, so no row shows a blank where a name
 /// would go.
 pub fn describe(selector: &str, attached: &BTreeMap<String, Attached>) -> String {
     match lookup(selector, attached) {
@@ -553,7 +552,7 @@ pub struct DevicesPanel {
     /// Holds the groups, so redrawing does not touch the header above them.
     list: gtk::Box,
     /// The whitelist action and the covered check both go through the editor,
-    /// which owns the in-memory config (D2, D3).
+    /// which owns the in-memory config.
     editor: Rc<EditorPanel>,
     /// What is on screen. The poll ticks far more often than a bus changes,
     /// so the groups are only rebuilt when they differ.
@@ -630,7 +629,7 @@ impl DevicesPanel {
     }
 
     /// One device, then whatever hangs off it, drawn like `tree` so a glance
-    /// says what hangs off what (K2).
+    /// says what hangs off what.
     fn node_widget(
         &self,
         node: &Node,
@@ -660,7 +659,7 @@ impl DevicesPanel {
                     let notice = self.notice.clone();
                     // Two of one model are one entry standing for both, so the
                     // click has to be able to raise an entry that is already
-                    // there. What is plugged in is the ceiling (K2b).
+                    // there. What is plugged in is the ceiling.
                     let present = counts.get(&selector).copied().unwrap_or(1);
                     button.connect_clicked(move |_| {
                         let refused = editor.add_whitelist_entry(&selector, present).err();
@@ -701,7 +700,7 @@ impl DevicesPanel {
     }
 
     /// "Add this and everything behind it", and the confirmation it opens:
-    /// what would be added, and a way out, before anything is (K2b, K2c).
+    /// what would be added, and a way out, before anything is.
     fn expand_button(&self, rows: Vec<(Row, u32)>, depth: i32) -> (gtk::Button, gtk::Box) {
         let confirm = gtk::Box::new(gtk::Orientation::Vertical, 4);
         confirm.add_css_class("tile");
@@ -1137,7 +1136,7 @@ mod tests {
         );
         assert_eq!(attached["usb:05e3:0610"].name, "Hub");
         // The bus was watched and listed whole, so a miss on it is a device
-        // that is really not there (K1).
+        // that is really not there.
         assert!(attached.contains_key("usb:"));
         assert_eq!(describe("usb:dead:beef", &attached), NOT_CONNECTED);
 
@@ -1211,7 +1210,7 @@ mod tests {
     #[test]
     fn test_the_instance_count_is_how_many_of_a_model_are_plugged_in() {
         // The ceiling a row's whitelist action may raise an entry to, so it
-        // can cover a second receiver and no more than that (K2b).
+        // can cover a second receiver and no more than that.
         let d = nested(
             "usb",
             &[

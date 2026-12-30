@@ -1,4 +1,4 @@
-//! Colouring and numbering for the output panes (K3).
+//! Colouring and numbering for the output panes.
 //!
 //! Two small tokenizers, one for TOML and one for Nix, rendered as Pango
 //! markup in the labels the panes already use. No syntax crate: it would tie
@@ -223,8 +223,8 @@ pub fn markup(lang: Lang, text: &str, palette: &Palette) -> String {
         .join("\n")
 }
 
-/// One diff line: the B5 mark, and the colours inside it, so a changed line
-/// stays marked while it is highlighted (K3a). The star is bold and the
+/// One diff line: the star, and the colours inside it, so a changed line
+/// stays marked while it is highlighted. The star is bold and the
 /// colour spans sit within the bold, which is the nesting Pango accepts.
 pub fn diff_line_markup(lang: Lang, line: &str, changed: bool, palette: &Palette) -> String {
     let body = line_markup(lang, line, palette);
