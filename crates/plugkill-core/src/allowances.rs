@@ -66,7 +66,8 @@ impl fmt::Display for DeviceRef {
 /// Every form `pci::enumerate_pci` produces. Linux: `0000:01:00.0`, a domain of
 /// four to eight hex digits (a VMD domain is `10000`), then two, two and a
 /// single function digit. FreeBSD: `pci0:1:0:0`, domain, bus, slot and
-/// function in decimal, as `pciconf -l` prints them.
+/// function in decimal, as `pciconf -l` prints them. With ARI the function is
+/// up to 255 at slot 0; without it a function is up to 7.
 fn is_pci_selector(s: &str) -> bool {
     is_linux_pci_selector(s) || is_freebsd_pci_selector(s)
 }
@@ -89,12 +90,27 @@ fn is_freebsd_pci_selector(s: &str) -> bool {
         return false;
     };
     let parts: Vec<&str> = rest.split(':').collect();
-    let decimal = |p: &str, max_len: usize| {
-        (1..=max_len).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_digit())
+    let decimal = |p: &str, max: u32| -> Option<u32> {
+        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        if !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u32>().ok().filter(|&n| n <= max)
     };
-    // Lengths of a u32 domain, a u8 bus, a slot up to 31, a function up to 7.
-    matches!(parts.as_slice(), [domain, bus, slot, function]
-        if decimal(domain, 10) && decimal(bus, 3) && decimal(slot, 2) && decimal(function, 1))
+    let [domain, bus, slot, function] = parts.as_slice() else {
+        return false;
+    };
+    let (Some(_), Some(_), Some(slot), Some(function)) = (
+        decimal(domain, 65535),
+        decimal(bus, 255),
+        decimal(slot, 31),
+        decimal(function, 255),
+    ) else {
+        return false;
+    };
+    slot == 0 || function <= 7
 }
 
 /// A USB id as sysfs reports it: up to four hex digits, lowercase. Selectors
@@ -427,6 +443,41 @@ mod tests {
         }
     }
 
+    /// The lowest and highest field values `pciconf -l` can print, including
+    /// an ARI function above 7 at slot 0.
+    #[test]
+    fn test_freebsd_pci_selector_round_trips_the_enumerated_range() {
+        for sel in [
+            "pci0:0:0:0",
+            "pci0:255:31:7",
+            "pci0:0:0:255",
+            "pci0:1:0:10",
+            "pci65535:255:31:7",
+        ] {
+            let s = format!("pci:{sel}");
+            assert_eq!(r(&s), DeviceRef::Pci(sel.into()), "{s}");
+            assert_eq!(r(&s).selector(), s, "round trip of {s}");
+        }
+    }
+
+    #[test]
+    fn test_freebsd_pci_selector_refuses_values_enumeration_never_prints() {
+        for sel in [
+            "pci00:1:0:0",
+            "pci0:01:0:0",
+            "pci0:1:00:0",
+            "pci0:1:0:00",
+            "pci0:256:0:0",
+            "pci0:0:32:0",
+            "pci0:0:0:256",
+            "pci0:1:1:8",
+            "pci65536:0:0:0",
+        ] {
+            let s = format!("pci:{sel}");
+            assert!(s.parse::<DeviceRef>().is_err(), "'{s}' should be refused");
+        }
+    }
+
     #[test]
     fn test_display_without_serial_parses_and_prints_short() {
         let d = r("display:TMA:2064");
@@ -469,7 +520,7 @@ mod tests {
             "pci:pci0:1:0:a",
             "pci:pci:1:0:0",
             "pci:pci0:1000:0:0",
-            "pci:pci0:1:0:10",
+            "pci:pci0:1:1:10",
             "display:SAMSUNG:772d",
             "display:SAM",
             "display:SAM:772d:811021873:extra",
