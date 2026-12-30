@@ -63,16 +63,24 @@ impl fmt::Display for DeviceRef {
     }
 }
 
-/// `0000:01:00.0`: four hex digits, two, two, then a single function digit.
+/// `0000:01:00.0`: a domain of four or more hex digits (VMD uses five), then
+/// two, two, and a single function digit.
 fn is_pci_selector(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 12
-        && b[4] == b':'
-        && b[7] == b':'
-        && b[10] == b'.'
-        && [0, 1, 2, 3, 5, 6, 8, 9, 11]
+    let mut parts = s.split(':');
+    let (Some(domain), Some(bus), Some(devfn), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    domain.len() >= 4
+        && domain.bytes().all(|b| b.is_ascii_hexdigit())
+        && bus.len() == 2
+        && bus.bytes().all(|b| b.is_ascii_hexdigit())
+        && devfn.len() == 4
+        && devfn.as_bytes()[2] == b'.'
+        && [0, 1, 3]
             .iter()
-            .all(|&i| b[i].is_ascii_hexdigit())
+            .all(|&i| devfn.as_bytes()[i].is_ascii_hexdigit())
 }
 
 /// A USB id as sysfs reports it: up to four hex digits, lowercase. Selectors
@@ -393,6 +401,14 @@ mod tests {
     }
 
     #[test]
+    fn test_pci_selector_accepts_a_long_vmd_domain() {
+        assert_eq!(
+            r("pci:10000:01:00.0"),
+            DeviceRef::Pci("10000:01:00.0".into())
+        );
+    }
+
+    #[test]
     fn test_display_without_serial_parses_and_prints_short() {
         let d = r("display:TMA:2064");
         assert_eq!(d, DeviceRef::Display(edid("TMA", 0x2064, None)));
@@ -425,6 +441,7 @@ mod tests {
             "thunderbolt:",
             "sdcard:",
             "pci:01:00.0",
+            "pci:000:01:00.0",
             "pci:0000:01:00.x",
             "display:SAMSUNG:772d",
             "display:SAM",
