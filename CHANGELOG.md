@@ -28,6 +28,26 @@ change between minor versions, and any such change is listed here.
   baseline of closed with policy `kill`. It comes at start, after new
   baselines, and on each reload while the check waits. A line at info
   says when AC is connected or the lid is opened and the check starts.
+- A warning at start and on reload when `do_wipe_swap` is on and
+  `swap_device` does not exist or is a type of file the swap wipe refuses.
+  It says "a kill that finds it like this wipes no swap", and the daemon
+  starts all the same. After the update, look for it in the log and
+  correct `swap_device` if it is there.
+- An error at start and on reload when `do_wipe_swap` is on and `swapoff`
+  or `dd` is not on the daemon's `PATH`, such as "do_wipe_swap is on but dd
+  is not in PATH; the swap wipe will not run". Before, that showed only at
+  the kill.
+- A warning at start and on reload for each bus that is switched on with
+  policy `monitor`, which logs a change and never kills for it.
+- The `status` reply has three more fields: `bus_states`, which gives each
+  bus as `watching`, `monitor_only`, `no_baseline` or `off`;
+  `kill_started`, true once a kill has started; and `sleep_ms` from the
+  config. The answer to `learn` gives the length of learning mode in
+  seconds as `learn_until_secs`.
+- plugkill-gui: the read-only section "Commands and destruction" in the
+  Settings ends with the kill deadline, as
+  `Kill deadline: powers off 30 s after a kill starts`, or as
+  `Kill deadline: off` when `deadline_secs` is 0.
 
 ### Changed
 
@@ -41,6 +61,206 @@ change between minor versions, and any such change is listed here.
   window still open when it fills admits nothing.
 - A command that changes the state answers after the state is written,
   and says so when it could not be written.
+- A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
+  default. When it runs out the machine powers off, whatever the kill
+  sequence is doing, so a long shred or swap wipe can now end early, and
+  what it has not overwritten yet stays on the disk. Every install that
+  does not set it gets the deadline with this update. Raise it if the kill
+  sequence needs longer, or set `deadline_secs = 0` to switch it off. With
+  the deadline on, the shredding of the listed files and folders stops when
+  half of `deadline_secs` has passed, 15 seconds by default, so that the
+  kill commands and the swap wipe still get their turn, and the log names
+  each listed path that was not finished. At the deadline plugkill tries
+  the power-off command last, after the ways to power off that start no
+  program: `reboot(2)` power-off, sysrq on Linux, and `reboot(2)` autoboot.
+- The steps of a kill have limits of their own. `sync` and `swapoff` are
+  given up after 5 minutes each and each `dd` run of the swap wipe after
+  30 minutes, and a kill command keeps its 30 seconds. The kill then goes
+  on with the next step. With the default deadline of 30 seconds the
+  deadline comes first. A longer deadline does not lift these limits.
+- A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
+  is in, and a kill that pass starts runs to its end. A second signal ends
+  the daemon at once, unless a kill has started. Stopping while armed logs
+  a warning that nothing is monitored until plugkill runs again, and the
+  control socket is removed. Before, the first signal ended the daemon at
+  once.
+- The shredder no longer overwrites a file that has more than one hard
+  link. It removes the listed name and logs an error, and the data stays
+  reachable under the other name. Before, the overwrite destroyed it under
+  every name. If you keep hard-link copies of a listed folder elsewhere,
+  list those folders as well.
+- Below a listed folder the shredder goes 256 levels deep. What lies
+  deeper is logged at error and stays on disk.
+- When another process holds a lease on a file that the shredder
+  overwrites, plugkill waits for the lease, at most 15 seconds for all
+  files of a kill together. A file whose lease is not given up in that time
+  stays on disk, and the log names it. Before, plugkill waited on each such
+  file until the kernel broke the lease after `lease-break-time`, 45
+  seconds by default, and then overwrote it.
+- Linux: a power, network or lid grace period that is counting down when
+  the machine goes to sleep fires, and so does a lid close that suspends
+  the machine. A suspend that no check saw before the machine slept still
+  ends a grace period at the first check after the resume: a lid grace
+  period always, and a power or network one if the cable is still out or
+  the link still down then. A lid that this check is the first to see
+  closed fires without a grace period, where it used to start one. A grace
+  period fires at logind's suspend signal even when logind then calls the
+  suspend off. After a resume plugkill checks at once. With
+  `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly
+  ends in a kill at the resume: the network manager takes the link down
+  before the machine sleeps, and the check at the resume comes before the
+  link is back.
+- Linux: a kill that has started blocks sleep. With `watch_lid` on,
+  plugkill holds logind's delay inhibitor the whole time, so every suspend
+  waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill
+  that starts on the way to sleep has only that long before the machine
+  sleeps. What is left of it runs after the resume, and until then the
+  keys stay in memory. With `general.relay_socket` set, up to 300 ms
+  of that time go to the notice for the relay. If the whole kill has to
+  run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`, and
+  every suspend then waits that long. With `watch_lid` off, logind does
+  not wait for such a kill, which then runs after the resume, and raising
+  `InhibitDelayMaxSec` changes nothing. A reload that switches `watch_lid`
+  on takes the delay inhibitor, which needed a restart before. FreeBSD has
+  no logind and behaves as before.
+- With `[network] policy = "kill"` and an empty `network.interfaces`, a
+  physical link that comes up after the baseline is watched from then on,
+  such as a dock's Ethernet port, USB tethering or Wi-Fi switched on later.
+  Undocking or switching that Wi-Fi off then starts the grace period, or
+  kills at once with `grace_secs = 0`. To watch only some links, list
+  them, as in `interfaces = ["eth0"]`; plugkill then reads no other link.
+  A listed interface that is not up at the baseline is logged with a
+  warning and watched once it comes up.
+- `[power] policy = "trigger-once"`: the one trigger is used up only by a
+  real kill. An unplug that was only logged in learning mode or simulated
+  in dry run fires again after `enforce`, and in learning mode and in dry
+  run it repeats on every poll until AC is back.
+- A Thunderbolt host router that shows up after the start is a violation
+  like any other new device. On a machine whose controller appears only
+  when a device is plugged in, the first plug kills in enforce mode until
+  the host router is on `[thunderbolt_whitelist]`. To get its `unique_id`,
+  plug a device in while plugkill is disarmed and run
+  `plugkill --list-devices`. Otherwise switch `watch_thunderbolt` off.
+- The tray, the dashboard and `plugkill --status` count a bus as watched
+  only when it is compared against a baseline. A bus that is switched on
+  but has policy `monitor` or no baseline is left out of "Watching N of
+  8", of the tooltip's list of buses and of the `Watching:` line.
+  `plugkill --status` starts with a line `Protection:` and has a block
+  `Buses:` with the state of each bus. In learning mode the tray tooltip
+  reads "violations are logged, nothing is killed", as in dry run, instead
+  of the number of violations, which stays in the menu and in the
+  dashboard footer.
+- At start the daemon logs how many entries each whitelist has, and when
+  it captures a baseline, at start, on re-arm and on reload, how many
+  devices each bus has. The entries and the devices themselves are logged
+  only with `RUST_LOG=debug`. Before, every whitelist entry and every
+  connected USB, Thunderbolt and SD card device was in the log at the
+  default level. `plugkill --list-devices` still prints the devices.
+- `plugkill --reload` reports a config file that does not load and exits
+  non-zero, and the running config stays as it was. Only root reads the
+  reason in the answer; every other caller is pointed to the daemon log. A
+  reload that lowers protection logs a warning for each such change, such
+  as `reload switched dry_run on`, `reload stopped watching USB` or
+  `reload switched the kill deadline off`.
+- NixOS module: the plugkill unit has `Restart=always`, a watchdog of 30
+  seconds, 120 s to stop and `LimitCORE=0`, is exempt from the OOM killer,
+  and lets plugkill lock its memory. It puts `swapoff` and `dd` on the
+  unit's `PATH` for `do_wipe_swap`. A destruction path that does not exist
+  no longer keeps the unit from starting. The build fails when
+  `services.plugkill.settings.destruction` names a path under `/tmp` or
+  `/var/tmp`: the unit has its own `/tmp`, so plugkill would shred its
+  empty copy and leave the real file. Move such paths elsewhere.
+- plugkill locks its memory at start, which it can do only when
+  `LimitMEMLOCK` is unlimited. Otherwise it logs a warning and runs on
+  without the lock, and the kill path may be paged out. Off NixOS, copy the
+  new lines of the example unit in the README into your unit:
+  `Restart=always`, `WatchdogSec=30` with `NotifyAccess=main` and
+  `WatchdogSignal=SIGKILL`, `LimitCORE=0`, `TimeoutStopSec=120`,
+  `OOMScoreAdjust=-1000`, `LimitNOFILE=4096` and `LimitMEMLOCK=infinity`.
+- Under systemd, plugkill pings the watchdog on every round of its poll
+  loop, disarmed or not, so that a unit with `WatchdogSec` restarts a
+  daemon whose poll loop is stuck. A ping waits for systemd for 1 second
+  at most. When a kill starts, plugkill moves the watchdog's limit a day
+  out, so that the watchdog does not end the kill. When that message does not go
+  through at once, the kill starts all the same, and a thread sends it
+  again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
+  environment at start, so the kill commands and the other programs it
+  starts do not get it.
+- FreeBSD rc scripts: the output of plugkill and plugkill-relay goes to
+  syslog at `authpriv`, so to `/var/log/auth.log`, which only root can
+  read. Before, it went to the console. `service plugkill status` and
+  `service plugkill stop` work, and so do those of the relay.
+  `plugkill_flags`, `plugkill_relay_flags` and a `flags=` override of
+  `service -E` reach the program. The new `plugkill_socket_group` names
+  the group for `--socket-group`.
+- On Linux the test suite needs `dbus-daemon` on the `PATH`: the tests of
+  the suspend watch fail without it. The flake adds `dbus` to the check
+  inputs; packagers who run the tests elsewhere need it as well.
+- plugkill tells plugkill-relay when a kill starts, over the relay's new
+  `general.notify_socket`, so the peers hear of a kill in enforce mode. The
+  relay no longer polls plugkill's status, and its
+  `general.poll_interval_ms` and `services.plugkill-relay.pollIntervalMs`
+  are no longer used. They are still accepted from 50 to 10000, as before,
+  and a value outside that range still keeps the relay from starting. Off
+  NixOS, set `general.relay_socket` in plugkill's config to the relay's
+  `notify_socket`, by default `/run/plugkill-relay/notify.sock`, or
+  `/var/run/plugkill-relay/notify.sock` on FreeBSD. Without it the peers do
+  not hear of a kill that starts on this machine. The NixOS module sets it
+  when the relay is enabled. With the setting, a kill spends at most
+  300 ms on the notice before the shredding starts.
+- `plugkill-relay --trigger REASON` takes down the machine it runs on,
+  every time and in a mesh of any size. It sends the KILL to the peers and
+  then asks the local plugkill for its kill sequence. If plugkill is not
+  running, or runs in dry run or learning mode, the command powers the
+  machine off directly, without the kill sequence. Before, that machine
+  stayed up in a mesh of two. To test the delivery, run
+  `plugkill-relay --trigger test --peers-only`, which sends to the peers
+  only. With the relay's `--dry-run`, `--trigger` sends nothing.
+- plugkill-relay resends a KILL to a peer that does not answer for up to
+  `[retry] retry_deadline_secs`, 30 seconds by default and 3600 at most.
+  `plugkill-relay --trigger` waits that long for such a peer and then
+  exits non-zero; before, it gave up after about 200 ms. It also exits
+  non-zero when no peer has an address. When a peer is given by hostname,
+  it waits before it sends until the first lookup of every peer hostname
+  has finished, 1 second at most; with IP addresses only nothing changes.
+  A peer whose hostname has no answer by then gets the KILL on a retry if
+  the name gets an answer before `retry_deadline_secs` runs out, and none
+  when the command powers the machine off directly.
+- A relay that gets a KILL from a peer powers the machine off directly when
+  plugkill there runs in dry run, or does not report the kill as started
+  within 2 seconds, or within `sleep_ms` plus 1 second when that is
+  longer. Before, a plugkill in dry run answered `ok`, and the machine
+  stayed up. In a test only the relay's own dry run keeps the machine up,
+  and the relay warns at its start when plugkill runs in dry run and the
+  relay does not.
+- When plugkill does not take a kill, because it is not running or runs in
+  learning mode or dry run, the relay's direct power-off waits up to 200 ms
+  with the default config, and 1 second at most, while the relay sends the
+  KILL to its peers up to `max_retries + 1` times. That holds for
+  `plugkill-relay --trigger` and for a relay that gets a KILL from a peer.
+- plugkill-relay refuses a config in which no peer has an address, unless
+  `general.listen_only = true` allows it; a peer with an address still gets
+  KILLs then. A peer address needs a port from 1 to 65535. An IPv6 literal
+  is refused, and so is a host made only of digits and dots that is no
+  IPv4 address, such as `10.0.0.256:7654` or `010.0.0.1:7654`, and a peer
+  name with control characters. `general.notify_socket` must be an
+  absolute path other than `plugkill_socket`. Before, an address only had
+  to contain a colon. A relay whose config is refused does not start, so
+  check the config before the update.
+- plugkill-relay looks peer hostnames up in the background, and no longer
+  at the moment of a kill. While a hostname has no answer, it is looked up
+  again after 1, 2 and 4 seconds and then every 5 seconds, and the failure
+  is logged once a minute at most.
+- For 60 seconds after a relay has sent a KILL, its own or a peer's that it
+  passed on, it acknowledges every other KILL and passes none on. In a
+  mesh of three or more the peers only acknowledge each other's pass-ons.
+- NixOS module of the relay: the new options `openFirewall`, off by
+  default, `listenOnly` and `retryDeadlineSecs`. A default NixOS firewall
+  drops the KILLs of the peers, so set `openFirewall = true` unless the
+  port is open another way. The build fails when no peer in
+  `services.plugkill-relay.peers` has an address and `listenOnly` is
+  false. The unit has `Restart=always` and no longer waits for
+  `network-online.target`.
 - With `[power] policy = "trigger-once"` or `"ac-required"`, a laptop that
   was armed on battery now kills at the first unplug after AC was
   connected, with the grace period and `require_locked` as configured.
@@ -83,9 +303,10 @@ change between minor versions, and any such change is listed here.
 - plugkill-gui follows the GTK theme, light or dark variant included, and
   picks up a theme change without a restart. The dashboard and the settings
   window take their colours from the theme, the status colours, the
-  countdown ring and the editor's syntax colours included, and the theme
-  draws their buttons and switches. The fixed dark and light palettes are
-  gone.
+  countdown ring and the editor's syntax colours included. plugkill draws
+  its keys and its wells itself, in the theme's colours, and the theme
+  draws the switches, entries and drop downs. The fixed dark and light
+  palettes are gone.
 - The tray menu no longer shows the time since the daemon's last poll.
   That count was new in every status reply, so the menu changed once a
   second even while nothing else did, and the panel was sent each change.
@@ -99,17 +320,104 @@ change between minor versions, and any such change is listed here.
   device that is off at the kill is no longer overwritten.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
   power-off, and plugkill no longer looks for `swapon` at start.
+- NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
+  120 s, so a shutdown during a kill no longer ends it before its deadline.
 
 ### Fixed
 
+- A panic on another thread during a kill no longer powers off at once. The
+  thread ends and the kill goes on to its own power-off. A panic on the kill
+  thread, the deadline thread or the watchdog hold thread still powers off.
 - Re-arming after a disarm restarts the poll age that `status` reports as
   `last_poll_ms_ago`. Before, a status taken between the re-arm and the next
   poll showed `armed` with the poll age left over from before the disarm, and
   after a disarm of more than 30 seconds plugkill-gui showed the daemon as
   stalled for a moment.
+- While the daemon is disarmed, the Diagnostics panel in the Settings of
+  plugkill-gui shows "Last poll" as unknown, with "no passes run while the
+  daemon is disarmed". Before, it showed a problem there once a disarm had
+  lasted 30 seconds, with a hint to read the journal, although a disarmed
+  daemon runs no passes on purpose. With the daemon armed the row is as
+  before.
 - With `[lid] policy = "monitor"`, every lid close and every lid open is
   logged. Before, only the first close was, and a reload to
   `policy = "kill"` after it left the lid check off with the lid open.
+- A kill that has started no longer ends with the daemon exiting while the
+  machine stays up. When a way to power off fails, plugkill tries the next
+  one, and starts over after the last. From the start of the kill no
+  signal but SIGKILL ends the daemon. Before, a failed power-off ended the
+  daemon with an error, and only SIGINT and SIGTERM were ignored during
+  the kill.
+- A power, lid or link state that plugkill cannot read no longer ends a
+  grace period that is counting down. Before, an unknown reading ended it,
+  which held off the kill.
+- Linux: the `online` value of a mains supply decides whether AC is
+  connected. A battery's status counts only when there is no mains supply,
+  and the battery of a device such as a mouse never counts. Before, any
+  battery that reported charging or full meant AC.
+- A bus whose baseline cannot be captured is retried on every poll and
+  watched once the capture works, with a warning once a minute at most
+  until then. Before, a Thunderbolt, SD card or PCI bus whose baseline
+  failed, or a USB bus whose baseline failed on reload or re-arm, stayed
+  unmonitored until the next re-arm, reload or restart.
+- A logind or, on FreeBSD, a `pciconf` that does not answer no longer
+  holds the poll loop: plugkill gives up on it after 2 seconds.
+- The swap wipe keeps a swap file and its size. On Linux `swap_device` can
+  name a swap file, which is overwritten in place. Before, a kill cut a
+  swap file to 0 bytes and then wrote until the filesystem was full. On
+  FreeBSD a regular file is refused.
+- The swap wipe no longer creates a `swap_device` that does not exist.
+  Before, `dd` created a file there, and under `/dev` on Linux that file
+  lies in RAM. A directory, a FIFO, a socket, a character device on Linux
+  and a target of size 0 are refused before `dd` starts. The kill then
+  logs `swap wipe failed: ...` at error and goes on with no swap
+  overwritten. A `dd` that fails is logged the same way. Before, a `dd`
+  that failed was not reported as a failure.
+- `plugkill --revoke` takes a PCI selector in the FreeBSD form, such as
+  `pci:pci0:1:0:0`, and a Linux selector whose domain has five to eight hex
+  digits, such as `pci:10000:01:00.0` for a device behind a VMD
+  controller. Before, both were refused as "not a PCI selector", and such
+  an allowance went away only with all the others or at its expiry.
+  `plugkill --allowances --toml` and `--nix` print such allowances now,
+  and in the Settings of plugkill-gui such a device can be added to the
+  config from the device list and the violation history.
+- plugkill-relay exits with an error when its UDP listener cannot bind or
+  stops, and when its notify socket stops, so that the service manager can
+  restart it. Before, a failed bind ended only the listener, and the relay
+  ran on without receiving KILLs.
+- plugkill-gui: the dashboard footer gives the uptime and the number of
+  violations on two lines. Before, a long uptime cut the line off.
+
+### Security
+
+- The control socket takes at most 32 connections at once. 4 of them are
+  kept for root, so a `kill` from the relay gets through a flood; a user
+  other than root holds at most 8, and all such users together 28. The
+  limit of 8 counts user ids, so a member of the socket group who has
+  several, for example through rootless containers, can fill all 28 places
+  and lock the trays of the other users out, while root's 4 stay free. A
+  connection lives 30 seconds at most, and a request is one line of at most
+  4096 bytes. `pair` and `allow_last` refuse an expiry longer than 30 days,
+  `--for 720h`; a very large one used to crash the daemon.
+- The shredder no longer follows a symlink out of a listed folder: a link
+  inside it is removed and its target is kept. Before, a link to a
+  directory was walked, and what lay behind it was shredded. A listed
+  folder that is itself a symlink is still followed. At start and on
+  reload plugkill warns for each entry of `files_to_remove` and
+  `folders_to_remove` that is a symlink, and says what a kill does with it.
+- plugkill sets its core dump size to 0 at start, so a crash leaves no copy
+  of its memory on disk. The NixOS unit and the example unit in the README
+  add `LimitCORE=0` and `WatchdogSignal=SIGKILL`, so that a watchdog
+  timeout dumps no core either.
+- Linux: a disarm, a pairing window and an allowance with an expiry run
+  out while the machine sleeps. Before, their time stood still during a
+  suspend, so a disarm with ten minutes left when the lid closed still had
+  ten minutes at the resume.
+- plugkill-relay does not start when the folder of its `notify_socket`
+  belongs to another user or gives other users any access, because that
+  user could put a socket of their own in its place. The folder must have
+  mode 0700 and belong to the user the relay runs as, and the error names
+  it. The relay creates a missing folder that way.
 
 ## [0.2.0] - 2026-09-30
 

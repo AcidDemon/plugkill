@@ -41,6 +41,11 @@ let
   destructionPathsInTmp = lib.filter (
     p: lib.any (dir: p == dir || lib.hasPrefix "${dir}/" p) [ "/tmp" "/var/tmp" ]
   ) destructionPaths;
+  # The kill deadline, 30 s when unset as in plugkill-core's config, 0 when off.
+  deadlineSecs = destruction.deadline_secs or 30;
+  # A kill blocks SIGTERM, so a shutdown during one waits TimeoutStopSec and
+  # then sends SIGKILL. The wait has to outlast the deadline.
+  timeoutStopSec = lib.max 120 (deadlineSecs + 30);
 in
 {
   options.services.plugkill = {
@@ -251,7 +256,7 @@ in
         WatchdogSignal = "SIGKILL";
         # Nor may any other crash write one; systemd-coredump honours this.
         LimitCORE = 0;
-        TimeoutStopSec = 120;
+        TimeoutStopSec = timeoutStopSec;
         # The OOM killer must not take the daemon before the machine it guards.
         OOMScoreAdjust = -1000;
         LimitNOFILE = 4096;

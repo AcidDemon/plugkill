@@ -1183,7 +1183,10 @@ fn handle_devices(config: &Arc<RwLock<Config>>) -> Response {
         // Unfiltered by `pci.ignore`: that list says which addresses do not
         // kill, not which exist. Dropping them here left a client unable to
         // tell an ignored card from an absent one.
-        || pci::enumerate_pci(&[]).map(|s| s.devices().iter().cloned().collect::<Vec<_>>()),
+        || {
+            pci::enumerate_pci(&[], &std::collections::HashSet::new())
+                .map(|s| s.devices().iter().cloned().collect::<Vec<_>>())
+        },
         // A PCI address is an identity, not a topology: the bridge a device
         // sits behind is only in the sysfs link, so the path comes from there.
         |a: &String| (a.clone(), pci_path(a)),

@@ -62,27 +62,31 @@ impl PciSnapshot {
     }
 }
 
-/// A selector is ignored if it contains any non-empty ignore token as a
-/// substring, so `pci0:1:0` can mask a whole slot's flapping functions.
-fn is_ignored(selector: &str, ignore: &[String]) -> bool {
-    ignore
-        .iter()
-        .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
+/// A selector is ignored if it is in `exact`, or if it contains any non-empty
+/// config ignore token as a substring, so `pci0:1:0` can mask a whole slot's
+/// flapping functions. Exact matches keep an allowance for `0000:01:00.0` from
+/// also hiding `10000:01:00.0`.
+fn is_ignored(selector: &str, ignore: &[String], exact: &HashSet<String>) -> bool {
+    exact.contains(selector)
+        || ignore
+            .iter()
+            .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
 }
 
-/// Enumerate connected PCI devices, excluding any matching `ignore`.
-pub fn enumerate_pci(ignore: &[String]) -> Result<PciSnapshot, Error> {
+/// Enumerate connected PCI devices, excluding any matching `ignore` substring
+/// or `exact` selector.
+pub fn enumerate_pci(ignore: &[String], exact: &HashSet<String>) -> Result<PciSnapshot, Error> {
     #[cfg(target_os = "linux")]
     {
-        linux::enumerate(ignore)
+        linux::enumerate(ignore, exact)
     }
     #[cfg(target_os = "freebsd")]
     {
-        freebsd::enumerate(ignore)
+        freebsd::enumerate(ignore, exact)
     }
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
-        let _ = ignore;
+        let _ = (ignore, exact);
         Ok(PciSnapshot::from_set(HashSet::new()))
     }
 }
@@ -92,7 +96,7 @@ mod linux {
     use super::{Error, HashSet, PciSnapshot, is_ignored};
     use std::path::Path;
 
-    pub fn enumerate(ignore: &[String]) -> Result<PciSnapshot, Error> {
+    pub fn enumerate(ignore: &[String], exact: &HashSet<String>) -> Result<PciSnapshot, Error> {
         let root = Path::new("/sys/bus/pci/devices");
         let entries = std::fs::read_dir(root).map_err(|e| {
             Error::Pci(format!(
@@ -103,7 +107,7 @@ mod linux {
         let mut devices = HashSet::new();
         for entry in entries.flatten() {
             let sel = entry.file_name().to_string_lossy().to_string();
-            if !is_ignored(&sel, ignore) {
+            if !is_ignored(&sel, ignore, exact) {
                 devices.insert(sel);
             }
         }
@@ -113,7 +117,7 @@ mod linux {
 
 #[cfg(target_os = "freebsd")]
 mod freebsd {
-    use super::{Error, PciSnapshot, output_within, parse_pciconf};
+    use super::{Error, HashSet, PciSnapshot, output_within, parse_pciconf};
     use std::process::Command;
     use std::time::Duration;
 
@@ -121,7 +125,7 @@ mod freebsd {
     const PCICONF: &str = "/usr/sbin/pciconf";
     const PCICONF_TIMEOUT: Duration = Duration::from_secs(2);
 
-    pub fn enumerate(ignore: &[String]) -> Result<PciSnapshot, Error> {
+    pub fn enumerate(ignore: &[String], exact: &HashSet<String>) -> Result<PciSnapshot, Error> {
         let mut cmd = Command::new(PCICONF);
         cmd.arg("-l");
         let (status, stdout) = output_within(cmd, PCICONF_TIMEOUT)
@@ -130,7 +134,7 @@ mod freebsd {
             return Err(Error::Pci(format!("pciconf exited: {status}")));
         }
         let text = String::from_utf8_lossy(&stdout);
-        Ok(PciSnapshot::from_set(parse_pciconf(&text, ignore)))
+        Ok(PciSnapshot::from_set(parse_pciconf(&text, ignore, exact)))
     }
 }
 
@@ -192,11 +196,11 @@ fn output_within(
 /// Each line looks like `nvme0@pci0:1:0:0:\tclass=0x010802 ...`; the stable id is
 /// the `pciN:b:s:f` selector after the `@`.
 #[cfg(any(target_os = "freebsd", test))]
-fn parse_pciconf(output: &str, ignore: &[String]) -> HashSet<String> {
+fn parse_pciconf(output: &str, ignore: &[String], exact: &HashSet<String>) -> HashSet<String> {
     output
         .lines()
         .filter_map(parse_pciconf_selector)
-        .filter(|s| !is_ignored(s, ignore))
+        .filter(|s| !is_ignored(s, ignore, exact))
         .collect()
 }
 
@@ -237,25 +241,47 @@ hostb0@pci0:0:0:0:\tclass=0x060000 card=0x00000000 chip=0x14631022 rev=0x00
 nvme0@pci0:1:0:0:\tclass=0x010802 card=0x00000000 chip=0x53472646 rev=0x01
 none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
 ";
-        let all = parse_pciconf(out, &[]);
+        let all = parse_pciconf(out, &[], &HashSet::new());
         assert_eq!(all.len(), 3);
         assert!(all.contains("pci0:1:0:0"));
         assert!(all.contains("pci0:2:0:0"));
 
         // ignore a whole slot by substring
-        let filtered = parse_pciconf(out, &["pci0:2:0".to_string()]);
+        let filtered = parse_pciconf(out, &["pci0:2:0".to_string()], &HashSet::new());
         assert_eq!(filtered.len(), 2);
         assert!(!filtered.contains("pci0:2:0:0"));
+
+        let exact = HashSet::from(["pci0:1:0:0".to_string()]);
+        let filtered = parse_pciconf(out, &[], &exact);
+        assert_eq!(filtered.len(), 2);
+        assert!(!filtered.contains("pci0:1:0:0"));
+        assert!(filtered.contains("pci0:2:0:0"));
     }
 
     #[test]
     fn test_is_ignored() {
+        let exact = HashSet::new();
         let ig = vec!["0000:01:00".to_string()];
-        assert!(is_ignored("0000:01:00.0", &ig));
-        assert!(is_ignored("0000:01:00.1", &ig));
-        assert!(!is_ignored("0000:02:00.0", &ig));
+        assert!(is_ignored("0000:01:00.0", &ig, &exact));
+        assert!(is_ignored("0000:01:00.1", &ig, &exact));
+        assert!(!is_ignored("0000:02:00.0", &ig, &exact));
         // empty token never matches
-        assert!(!is_ignored("0000:01:00.0", &[String::new()]));
+        assert!(!is_ignored("0000:01:00.0", &[String::new()], &exact));
+    }
+
+    #[test]
+    fn test_an_allowance_matches_exactly() {
+        let exact = HashSet::from(["0000:01:00.0".to_string()]);
+        assert!(is_ignored("0000:01:00.0", &[], &exact));
+        assert!(!is_ignored("10000:01:00.0", &[], &exact));
+    }
+
+    #[test]
+    fn test_a_config_ignore_entry_still_matches_as_a_substring() {
+        let ig = vec!["01:00".to_string()];
+        let exact = HashSet::from(["0000:01:00.0".to_string()]);
+        assert!(is_ignored("0000:01:00.0", &ig, &exact));
+        assert!(is_ignored("10000:01:00.0", &ig, &exact));
     }
 
     #[test]
