@@ -359,3 +359,54 @@ fn test_readme_general_block_matches_default_config() {
         "README [general] block and --default-config disagree"
     );
 }
+
+#[test]
+fn test_readme_destruction_block_matches_default_config() {
+    let output = Command::cargo_bin("plugkill")
+        .unwrap()
+        .arg("--default-config")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let emitted = String::from_utf8(output.stdout).unwrap();
+
+    assert!(
+        !emitted.to_lowercase().contains("securely"),
+        "--default-config still promises secure deletion"
+    );
+
+    let readme_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md");
+    let readme = fs::read_to_string(&readme_path).unwrap();
+
+    let mut comments = Vec::new();
+    let mut inside = false;
+    for line in emitted.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            inside = trimmed == "[destruction]";
+            continue;
+        }
+        if inside && trimmed.starts_with('#') {
+            comments.push(trimmed);
+        }
+    }
+
+    let headings = ["Configuration", "What the journal keeps after a kill"];
+    for heading in headings {
+        assert!(
+            comments.iter().any(|line| line.contains(heading)),
+            "[destruction] comments do not name the README heading {heading:?}"
+        );
+    }
+    assert!(readme.lines().any(|line| line == "## Configuration"));
+    assert!(
+        readme
+            .lines()
+            .any(|line| line == "### What the journal keeps after a kill")
+    );
+    assert_eq!(
+        section_keys(&readme, "[destruction]"),
+        section_keys(&emitted, "[destruction]"),
+        "README [destruction] block and --default-config disagree"
+    );
+}
