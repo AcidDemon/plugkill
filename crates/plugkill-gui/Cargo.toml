@@ -23,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 env_logger = "0.11"
-# v4_10 for Widget::color(), which tells the dashboard whether the desktop is light.
+# v4_10 for Widget::color(), which the device tree draws its stems in.
 gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
 gtk4-layer-shell = "0.8"
 async-channel = "2"

@@ -904,6 +904,7 @@ fn build_output(root: &gtk::Box, out: &Rc<Out>, commands: &async_channel::Sender
     let foot = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let reload = gtk::Button::with_label("Reload the daemon's own config file");
     reload.add_css_class("bigbtn");
+    reload.add_css_class("suggested-action");
     reload.set_halign(gtk::Align::Start);
     let commands = commands.clone();
     reload.connect_clicked(move |_| {
