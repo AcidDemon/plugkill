@@ -2186,7 +2186,7 @@ fn capture_usb_baseline() -> Result<(DeviceSnapshot, UsbNames), Error> {
             .get(&(id.vendor_id.clone(), id.product_id.clone()))
             .map(|n| format!(" ({n})"))
             .unwrap_or_default();
-        info!("  {id}{name} (count: {count})");
+        log::debug!("  {id}{name} (count: {count})");
     }
 
     Ok((snapshot, names))
@@ -2259,7 +2259,7 @@ fn capture_thunderbolt_baseline_with(
             .get(&id.unique_id)
             .map(|n| format!(" ({n})"))
             .unwrap_or_default();
-        info!("  {id}{name}");
+        log::debug!("  {id}{name}");
     }
     Ok((snapshot, names))
 }
@@ -2313,7 +2313,7 @@ fn capture_sdcard_baseline_with(
             .get(&id.serial)
             .map(|n| format!(" ({n})"))
             .unwrap_or_default();
-        info!("  {id}{name}");
+        log::debug!("  {id}{name}");
     }
     Ok((snapshot, names))
 }
