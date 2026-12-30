@@ -99,17 +99,12 @@ pub fn build(state: &TrayState, status: Option<&Status>, notice: Option<&str>) -
         (_, Some(s)) => s,
     };
 
-    let mut info = format!("Up {}", format_uptime(status.uptime_secs));
-    if let Some(ms) = status.last_poll_ms_ago {
-        info.push_str(&format!(", polled {ms} ms ago"));
-    }
-
     let mut entries = vec![
         Entry::Header {
             text: format!("{title}, {detail}"),
             icon: header_icon,
         },
-        Entry::Info(info),
+        Entry::Info(format!("Up {}", format_uptime(status.uptime_secs))),
     ];
     entries.extend(notice);
     entries.extend([
@@ -311,7 +306,7 @@ mod tests {
             labels(&entries)[..6],
             [
                 "Armed, enforce mode",
-                "Up 1m, polled 180 ms ago",
+                "Up 1m",
                 "Open dashboard",
                 "Settings",
                 "Disarm for 5 minutes",
@@ -327,6 +322,30 @@ mod tests {
     }
 
     #[test]
+    fn test_the_poll_counter_alone_never_changes_the_menu() {
+        // The counter is new in every status reply, and ksni sends the panel
+        // each row that differs from the last menu, once a second.
+        let states = [
+            TrayState::Armed,
+            TrayState::Learning,
+            TrayState::DryRun,
+            TrayState::Disarmed { secs_left: 60 },
+            TrayState::KillPending {
+                bus: "lid".into(),
+                reason: "lid closed".into(),
+                secs_left: 3,
+            },
+        ];
+        for state in &states {
+            let menu = |ms: u64| {
+                let s = status(serde_json::json!({"last_poll_ms_ago": ms}));
+                build(state, Some(&s), None)
+            };
+            assert_eq!(menu(79), menu(147), "{state:?}");
+        }
+    }
+
+    #[test]
     fn test_a_refused_disarm_is_said_out_loud_and_the_state_stays_armed() {
         let s = status(serde_json::json!({"last_poll_ms_ago": 180}));
         let notice = "Disarm refused: authentication required";
@@ -334,7 +353,7 @@ mod tests {
 
         assert_eq!(
             labels(&entries)[..3],
-            ["Armed, enforce mode", "Up 1m, polled 180 ms ago", notice,]
+            ["Armed, enforce mode", "Up 1m", notice,]
         );
         // The refusal reads, it does not act: still armed, still offering disarm.
         assert!(matches!(entries[0], Entry::Header { icon: "armed", .. }));

@@ -488,6 +488,14 @@ fn main() {
     // thread the kill sequence does not control.
     let signals = kill::SignalsBlocked::new();
 
+    let deadline = match kill::Deadline::start(&kill::SystemPowerOff) {
+        Ok(deadline) => Some(deadline),
+        Err(e) => {
+            error!("cannot start the kill deadline thread, a kill will have no deadline: {e}");
+            None
+        }
+    };
+
     let initial_mode = if cli.learn_mode {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
         DaemonMode::Learn
@@ -733,11 +741,8 @@ fn main() {
         let now = BootInstant::now();
         let (needs_rebaseline, is_armed, remote_kill) = {
             let mut st = daemon_state.lock().unwrap();
-            if !st.armed && st.is_disarm_expired(now) {
+            if st.rearm_if_expired(now) {
                 info!("disarm timeout expired, re-arming");
-                st.armed = true;
-                st.disarm_until = None;
-                st.rebaseline_pending = true;
             }
             // One warning per allowance as its deadline comes up, so the
             // journal says why the device is about to turn into a violation
@@ -922,6 +927,7 @@ fn main() {
                     &description,
                     &kill::SystemPowerOff,
                     &block_sleep_for_kill,
+                    deadline.as_ref(),
                 );
                 if config_arc.read().unwrap().general.dry_run {
                     warn!("[DRY RUN] continuing patrol");

@@ -131,6 +131,10 @@ pub struct DestructionConfig {
     pub do_wipe_swap: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swap_device: Option<String>,
+    /// Seconds from the start of a kill until the machine is powered off,
+    /// whatever the sequence is doing by then. 0 switches the deadline off.
+    #[serde(default = "default_deadline_secs")]
+    pub deadline_secs: u64,
 }
 
 impl Default for DestructionConfig {
@@ -142,8 +146,13 @@ impl Default for DestructionConfig {
             do_sync: true,
             do_wipe_swap: false,
             swap_device: None,
+            deadline_secs: default_deadline_secs(),
         }
     }
+}
+
+fn default_deadline_secs() -> u64 {
+    30
 }
 
 fn default_true() -> bool {
@@ -908,6 +917,9 @@ do_sync = true
 # Wipe swap: a swap partition, or on Linux a swap file
 do_wipe_swap = false
 # swap_device = "/dev/sda2"
+# Power off this many seconds after a kill starts, even if shredding is not
+# done yet; 0 switches the deadline off
+deadline_secs = 30
 
 [thunderbolt_whitelist]
 # Whitelisted Thunderbolt/USB4 devices by unique_id (UUID).
@@ -1003,6 +1015,7 @@ mod tests {
         assert!(config.destruction.files_to_remove.is_empty());
         assert!(config.destruction.do_sync);
         assert!(!config.destruction.do_wipe_swap);
+        assert_eq!(config.destruction.deadline_secs, 30);
     }
 
     #[test]
@@ -1010,6 +1023,7 @@ mod tests {
         let f = write_config("");
         let config = load_for_test(f.path()).unwrap();
         assert_eq!(config.general.sleep_ms, 250);
+        assert_eq!(config.destruction.deadline_secs, 30);
     }
 
     #[test]
@@ -1181,6 +1195,7 @@ melt_self = true
 do_sync = false
 do_wipe_swap = true
 swap_device = "/dev/sda2"
+deadline_secs = 0
 
 [commands]
 kill_commands = [
@@ -1193,6 +1208,7 @@ kill_commands = [
         assert_eq!(config.general.sleep_ms, 500);
         assert!(config.destruction.melt_self);
         assert!(!config.destruction.do_sync);
+        assert_eq!(config.destruction.deadline_secs, 0);
         assert_eq!(config.commands.kill_commands.len(), 2);
     }
 

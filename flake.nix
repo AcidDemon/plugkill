@@ -33,6 +33,7 @@
             "--skip=test_list_devices_no_root"
             "--skip=test_generate_whitelist_no_root"
           ];
+          nativeCheckInputs = [pkgs.dbus];
 
           # The polkit actions for require_auth. Inert unless the daemon is
           # started with it, and polkit only reads them once the package is on
@@ -60,11 +61,11 @@
           src = pkgs.lib.cleanSource ./.;
 
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "--package" "plugkill-gui" ];
-          cargoTestFlags = [ "--package" "plugkill-gui" ];
+          cargoBuildFlags = ["--package" "plugkill-gui"];
+          cargoTestFlags = ["--package" "plugkill-gui"];
 
-          nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 ];
-          buildInputs = with pkgs; [ gtk4 gtk4-layer-shell ];
+          nativeBuildInputs = with pkgs; [pkg-config wrapGAppsHook4];
+          buildInputs = with pkgs; [gtk4 gtk4-layer-shell];
 
           # The desktop entry is named for the GTK application id, so the
           # compositor matches the dashboard window to it and the launcher
@@ -81,7 +82,7 @@
           meta = {
             description = "Tray icon and dashboard for the plugkill daemon";
             license = pkgs.lib.licenses.gpl3Plus;
-            platforms = [ "x86_64-linux" "aarch64-linux" ];
+            platforms = ["x86_64-linux" "aarch64-linux"];
             mainProgram = "plugkill-gui";
           };
         };
@@ -92,7 +93,7 @@
         };
 
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = with pkgs; [ pkg-config ];
+          nativeBuildInputs = with pkgs; [pkg-config];
           buildInputs = with pkgs; [
             cargo
             rustc

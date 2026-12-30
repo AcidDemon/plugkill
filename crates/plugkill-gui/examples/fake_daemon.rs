@@ -27,6 +27,10 @@ const GRACE: Duration = Duration::from_secs(23);
 /// Uptime the fake reports on top of its own run time, so the footer shows days.
 const UPTIME_BASE: u64 = 2 * 86_400 + 4 * 3_600 + 17 * 60;
 
+/// `sleep_ms` in CONFIG. The daemon stamps every pass, so its
+/// `last_poll_ms_ago` climbs to about this and starts over.
+const SLEEP_MS: u64 = 750;
+
 /// The config the fake writes and then reports as the one it loaded, so the
 /// editor opens on a file with something in every section it can show.
 const CONFIG: &str = "\
@@ -170,7 +174,11 @@ impl Fake {
             "pci_watching": true,
             "display_watching": false,
             "violations_logged": if self.learn { 3 } else { 0 },
-            "last_poll_ms_ago": if self.stalled { 45_000 } else { 180 },
+            "last_poll_ms_ago": if self.stalled {
+                45_000
+            } else {
+                self.started.elapsed().as_millis() as u64 % SLEEP_MS
+            },
             "dry_run": self.dry_run,
             "pending_violation": pending,
             "power_state": if pending.is_some() { "battery" } else { "ac" },

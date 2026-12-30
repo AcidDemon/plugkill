@@ -20,6 +20,10 @@ change between minor versions, and any such change is listed here.
   countdown ring and the editor's syntax colours included, and the theme
   draws their buttons and switches. The fixed dark and light palettes are
   gone.
+- The tray menu no longer shows the time since the daemon's last poll.
+  That count was new in every status reply, so the menu changed once a
+  second even while nothing else did, and the panel was sent each change.
+  The Diagnostics panel in Settings still shows it as "Last poll".
 - Linux: the swap wipe refuses a `swap_device` that is in use at the kill,
   such as the partition under an encrypted swap or under LVM, or a mounted
   filesystem, where it used to overwrite it. The kill logs
@@ -29,6 +33,14 @@ change between minor versions, and any such change is listed here.
   device that is off at the kill is no longer overwritten.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
   power-off, and plugkill no longer looks for `swapon` at start.
+
+### Fixed
+
+- Re-arming after a disarm restarts the poll age that `status` reports as
+  `last_poll_ms_ago`. Before, a status taken between the re-arm and the next
+  poll showed `armed` with the poll age left over from before the disarm, and
+  after a disarm of more than 30 seconds plugkill-gui showed the daemon as
+  stalled for a moment.
 
 ## [0.2.0] - 2026-09-30
 

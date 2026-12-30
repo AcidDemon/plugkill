@@ -214,6 +214,7 @@ mod tests {
                 do_sync: false,
                 do_wipe_swap: true,
                 swap_device: Some("/dev/sda2".to_string()),
+                deadline_secs: 45,
             },
             commands: CommandsConfig {
                 kill_commands: vec![
@@ -363,6 +364,10 @@ mod tests {
             config.destruction.do_wipe_swap
         );
         assert_eq!(back.destruction.swap_device, config.destruction.swap_device);
+        assert_eq!(
+            back.destruction.deadline_secs,
+            config.destruction.deadline_secs
+        );
     }
 
     #[test]

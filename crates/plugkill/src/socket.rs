@@ -1217,15 +1217,14 @@ fn handle_disarm(
 
 fn handle_arm(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Response {
     let mut st = state.lock().unwrap();
-    // Only a disarmed -> armed transition re-baselines. `arm` is ungated, so
-    // an arm on an already-armed daemon must not re-capture: that would bless
-    // hardware or cancel a running grace with no authentication. `armed` is
-    // cleared only by the gated disarm, so being disarmed here means someone
-    // already authenticated.
-    let was_disarmed = !st.armed;
-    st.armed = true;
-    st.disarm_until = None;
-    if !was_disarmed {
+    // Only a disarmed -> armed transition re-baselines and restarts the stall
+    // clock. `arm` is ungated, so an arm on an already-armed daemon must not
+    // re-capture, which would bless hardware or cancel a running grace, nor
+    // touch `last_poll`, which would hide a stalled loop, with no
+    // authentication. `armed` is cleared only by the gated disarm, so being
+    // disarmed here means someone already authenticated.
+    if st.armed {
+        st.disarm_until = None;
         info!(
             "daemon already armed, nothing to do for {}",
             peer_label(peer_uid)
@@ -1234,7 +1233,7 @@ fn handle_arm(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> Respons
             "message": "already armed",
         }));
     }
-    st.rebaseline_pending = true;
+    st.rearm();
     info!(
         "daemon armed by {} (baselines will be re-captured)",
         peer_label(peer_uid)
@@ -2721,6 +2720,77 @@ mod tests {
         )
     }
 
+    /// What `TrayState::from_status` reads to call a daemon stalled: the armed
+    /// flag and the poll age in milliseconds.
+    fn armed_and_poll_age(st: &Arc<Mutex<DaemonState>>) -> (bool, Option<u64>) {
+        let (_, cfg, bl) = parts(false);
+        let resp = handle_status(st, &cfg, &bl);
+        assert!(resp.ok, "status failed: {:?}", resp.error);
+        let data = resp.data.expect("status carries data");
+        (
+            data["armed"].as_bool().expect("armed is a bool"),
+            data["last_poll_ms_ago"].as_u64(),
+        )
+    }
+
+    /// A daemon disarmed by `disarm` whose loop last finished a pass `secs`
+    /// ago, which is where a long disarm leaves it.
+    fn disarmed_with_poll_age(secs: u64) -> Arc<Mutex<DaemonState>> {
+        let st = state();
+        {
+            let mut s = st.lock().unwrap();
+            s.armed = false;
+            s.disarm_until = BootInstant::now().checked_add(Duration::from_secs(600));
+            s.last_poll = Instant::now().checked_sub(Duration::from_secs(secs));
+            assert!(s.last_poll.is_some(), "the clock goes back {secs}s");
+        }
+        st
+    }
+
+    /// INV-442: the loop skips its passes while disarmed, so after a disarm of
+    /// more than 30 s `last_poll` is past the GUI's stall limit. A status taken
+    /// after `arm` and before the loop's next pass must not pair that age with
+    /// `armed: true`.
+    #[test]
+    fn test_status_right_after_arm_is_not_stalled() {
+        let st = disarmed_with_poll_age(31);
+        let (_, cfg, bl) = parts(false);
+        let fake = FakeAuthority::refusing();
+
+        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake, &file_loads);
+        assert!(resp.ok, "arm: {:?}", resp.error);
+
+        let (armed, age) = armed_and_poll_age(&st);
+        assert!(armed, "arm went through");
+        let age = age.expect("the poll age is still reported");
+        assert!(age <= 30_000, "armed paired with a {age} ms old poll");
+    }
+
+    /// The re-arm restarts the stall clock rather than clearing it: a loop
+    /// that never finishes a pass after `arm` keeps a growing poll age, so it
+    /// crosses the GUI's stall limit 30 s later instead of reading as armed
+    /// for good.
+    #[test]
+    fn test_poll_age_keeps_growing_when_no_pass_follows_arm() {
+        let st = disarmed_with_poll_age(31);
+        let (_, cfg, bl) = parts(false);
+        let fake = FakeAuthority::refusing();
+        let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake, &file_loads);
+        assert!(resp.ok, "arm: {:?}", resp.error);
+
+        let (_, first) = armed_and_poll_age(&st);
+        std::thread::sleep(Duration::from_millis(50));
+        let (armed, later) = armed_and_poll_age(&st);
+
+        assert!(armed);
+        let first = first.expect("a poll age right after arm");
+        let later = later.expect("a poll age with no pass since");
+        assert!(
+            later >= first + 50,
+            "the poll age must keep counting: {first} ms, then {later} ms"
+        );
+    }
+
     /// A refused authority stops disarm, learn and reload, and the state is
     /// exactly as it was: the point of the gate is that the command never ran.
     #[test]
@@ -2794,6 +2864,8 @@ mod tests {
         let (st, cfg, bl) = parts(true);
         let fake = FakeAuthority::refusing();
         assert!(st.lock().unwrap().armed, "the daemon starts armed");
+        let stale = Duration::from_secs(31);
+        st.lock().unwrap().last_poll = Instant::now().checked_sub(stale);
 
         let resp = handle_request(Request::Arm, &st, &cfg, &bl, USER, &fake, &file_loads);
 
@@ -2808,6 +2880,10 @@ mod tests {
         assert!(
             !s.rebaseline_pending,
             "an arm that changes nothing must not re-capture baselines"
+        );
+        assert!(
+            s.last_poll.unwrap().elapsed() >= stale,
+            "an ungated arm must not hide a stalled loop"
         );
     }
 
