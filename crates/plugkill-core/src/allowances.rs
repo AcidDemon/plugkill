@@ -27,7 +27,7 @@ pub enum DeviceRef {
     Usb(UsbDeviceId),
     Thunderbolt(ThunderboltDeviceId),
     SdCard(SdCardDeviceId),
-    /// PCI selector, for example `0000:01:00.0`.
+    /// PCI selector, `0000:01:00.0` on Linux and `pci0:1:0:0` on FreeBSD.
     Pci(String),
     /// The monitor, never the connector it is plugged into. Spec A2a.
     Display(EdidId),
@@ -63,16 +63,38 @@ impl fmt::Display for DeviceRef {
     }
 }
 
-/// `0000:01:00.0`: four hex digits, two, two, then a single function digit.
+/// Every form `pci::enumerate_pci` produces. Linux: `0000:01:00.0`, a domain of
+/// four to eight hex digits (a VMD domain is `10000`), then two, two and a
+/// single function digit. FreeBSD: `pci0:1:0:0`, domain, bus, slot and
+/// function in decimal, as `pciconf -l` prints them.
 fn is_pci_selector(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 12
-        && b[4] == b':'
-        && b[7] == b':'
-        && b[10] == b'.'
-        && [0, 1, 2, 3, 5, 6, 8, 9, 11]
-            .iter()
-            .all(|&i| b[i].is_ascii_hexdigit())
+    is_linux_pci_selector(s) || is_freebsd_pci_selector(s)
+}
+
+fn is_linux_pci_selector(s: &str) -> bool {
+    let Some((domain, rest)) = s.split_once(':') else {
+        return false;
+    };
+    let b = rest.as_bytes();
+    (4..=8).contains(&domain.len())
+        && domain.bytes().all(|c| c.is_ascii_hexdigit())
+        && b.len() == 7
+        && b[2] == b':'
+        && b[5] == b'.'
+        && [0, 1, 3, 4, 6].iter().all(|&i| b[i].is_ascii_hexdigit())
+}
+
+fn is_freebsd_pci_selector(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("pci") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let decimal = |p: &str, max_len: usize| {
+        (1..=max_len).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_digit())
+    };
+    // Lengths of a u32 domain, a u8 bus, a slot up to 31, a function up to 7.
+    matches!(parts.as_slice(), [domain, bus, slot, function]
+        if decimal(domain, 10) && decimal(bus, 3) && decimal(slot, 2) && decimal(function, 1))
 }
 
 /// A USB id as sysfs reports it: up to four hex digits, lowercase. Selectors
@@ -111,7 +133,9 @@ impl FromStr for DeviceRef {
                 serial: rest.to_string(),
             })),
             "pci" if is_pci_selector(rest) => Ok(Self::Pci(rest.to_string())),
-            "pci" => Err(format!("'{rest}' is not a PCI selector like 0000:01:00.0")),
+            "pci" => Err(format!(
+                "'{rest}' is not a PCI selector like 0000:01:00.0 or pci0:1:0:0"
+            )),
             "display" => parse_display(rest).map(Self::Display),
             "power" | "network" | "lid" => Err(format!(
                 "{bus} violations are events rather than devices, so there is nothing to allow; \
@@ -392,6 +416,17 @@ mod tests {
         assert_eq!(r("pci:0000:01:00.0").bus(), "pci");
     }
 
+    /// The selectors `enumerate_pci` hands the pairing window: a VMD domain on
+    /// Linux and the `pciconf -l` form on FreeBSD.
+    #[test]
+    fn test_every_enumerated_pci_form_round_trips() {
+        for sel in ["10000:e0:1d.0", "pci0:1:0:0", "pci0:255:31:7", "pci1:0:2:1"] {
+            let s = format!("pci:{sel}");
+            assert_eq!(r(&s), DeviceRef::Pci(sel.into()), "{s}");
+            assert_eq!(r(&s).selector(), s, "round trip of {s}");
+        }
+    }
+
     #[test]
     fn test_display_without_serial_parses_and_prints_short() {
         let d = r("display:TMA:2064");
@@ -426,6 +461,15 @@ mod tests {
             "sdcard:",
             "pci:01:00.0",
             "pci:0000:01:00.x",
+            "pci:000:01:00.0",
+            "pci:123456789:01:00.0",
+            "pci:0000:01:00.00",
+            "pci:pci0:1:0",
+            "pci:pci0:1:0:0:0",
+            "pci:pci0:1:0:a",
+            "pci:pci:1:0:0",
+            "pci:pci0:1000:0:0",
+            "pci:pci0:1:0:10",
             "display:SAMSUNG:772d",
             "display:SAM",
             "display:SAM:772d:811021873:extra",

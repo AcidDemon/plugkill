@@ -346,7 +346,8 @@ pub fn decode_state(
     Ok(state)
 }
 
-/// Write the state file in `dir`, replacing the old one in one step.
+/// Write the state file in `dir`, replacing the old one in one step. One
+/// writer at a time, see [`super::replace_file`].
 pub fn save_state(dir: &Path, state: &SavedState) -> Result<(), PersistError> {
     let bytes = encode_state(state)?;
     replace_file(dir, STATE_FILE_NAME, &bytes)?;
@@ -542,17 +543,18 @@ fn to_wire(s: &SavedState) -> Result<Wire, PersistError> {
 }
 
 /// The connectors in the order of the snapshot. The loader wants them sorted
-/// by name and each name once, which `DisplaySnapshot::from_connectors` gives,
-/// so a snapshot that is not is refused here rather than there.
+/// by name, which `DisplaySnapshot::from_connectors` gives, so a snapshot that
+/// is not is refused here rather than there. A name can appear more than once:
+/// on Linux `card0-DP-1` and `card1-DP-1` are both `DP-1`.
 fn put_display(snap: &DisplaySnapshot) -> Result<WireDisplay, PersistError> {
     put_count(
         "the display baseline",
         snap.connectors.len(),
         MAX_BASELINE_ENTRIES,
     )?;
-    if !strictly_ascending(snap.connectors.iter().map(|c| c.connector.as_str())) {
+    if !sorted_by_name(snap.connectors.iter().map(|c| c.connector.as_str())) {
         return Err(not_writable(
-            "the display connectors are not sorted by name, each name once".to_owned(),
+            "the display connectors are not sorted by name".to_owned(),
         ));
     }
     let connectors = snap
@@ -668,12 +670,12 @@ fn put_allowances(list: &[Allowance]) -> Result<Vec<WireAllowance>, PersistError
         .collect()
 }
 
-fn strictly_ascending<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+fn sorted_by_name<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     let Some(mut prev) = names.next() else {
         return true;
     };
     for name in names {
-        if name <= prev {
+        if name < prev {
             return false;
         }
         prev = name;
@@ -883,9 +885,9 @@ fn from_wire(w: Wire) -> Result<SavedState, PersistError> {
 
 fn get_display(d: WireDisplay) -> Result<DisplaySnapshot, PersistError> {
     get_count("the display baseline", &d.connectors, MAX_BASELINE_ENTRIES)?;
-    if !strictly_ascending(d.connectors.iter().map(|c| c.connector.as_str())) {
+    if !sorted_by_name(d.connectors.iter().map(|c| c.connector.as_str())) {
         return Err(bad(
-            "the display connectors are not sorted by name, each name once".to_owned(),
+            "the display connectors are not sorted by name".to_owned()
         ));
     }
     let connectors = d
@@ -1527,6 +1529,20 @@ mod tests {
         }
     }
 
+    /// PCI allowances come from enumeration: the pciconf form on FreeBSD and
+    /// a five-digit VMD domain on Linux.
+    #[test]
+    fn test_pci_allowances_in_every_enumerated_form_load_back_equal() {
+        let mut s = full_state();
+        for sel in ["pci0:1:0:0", "10000:e0:1d.0"] {
+            s.allowances.push(Allowance {
+                id: DeviceRef::Pci(sel.into()),
+                ..allowance("usb:0001:0002", None)
+            });
+        }
+        assert_round_trip(&s, Some(&boot_id(7)));
+    }
+
     #[test]
     fn test_an_allowance_that_would_not_read_back_is_not_written() {
         let mut s = full_state();
@@ -1555,6 +1571,60 @@ mod tests {
             d.connectors.reverse();
         }
         assert_not_writable(&s, "reversed connectors");
+    }
+
+    /// A laptop with a dock: two cards each expose `DP-1`.
+    fn two_dp1_display() -> DisplaySnapshot {
+        DisplaySnapshot::from_connectors(vec![
+            DisplayConnector {
+                connector: "eDP-1".into(),
+                connected: true,
+                edid: None,
+            },
+            DisplayConnector {
+                connector: "DP-1".into(),
+                connected: true,
+                edid: Some(edid("SAM", "LS27A800U")),
+            },
+            DisplayConnector {
+                connector: "DP-1".into(),
+                connected: false,
+                edid: None,
+            },
+        ])
+    }
+
+    #[test]
+    fn test_a_display_baseline_with_a_name_twice_loads_back_equal() {
+        let mut s = full_state();
+        s.buses.display.baseline = Some(two_dp1_display());
+        assert_round_trip(&s, Some(&boot_id(7)));
+        let back = decode(&encode_state(&s).unwrap()).unwrap();
+        let back = back.buses.display.baseline.unwrap();
+        let first = &back.connectors[0];
+        assert_eq!(first.connector, "DP-1");
+        assert!(first.connected);
+        assert_eq!(
+            first.edid.as_ref().map(|e| e.name.as_str()),
+            Some("LS27A800U")
+        );
+        assert_eq!(back.connectors[1].connector, "DP-1");
+        assert!(!back.connectors[1].connected);
+        assert_eq!(back.connectors[1].edid, None);
+    }
+
+    #[test]
+    fn test_display_connectors_out_of_order_are_refused_by_the_loader() {
+        let mut s = full_state();
+        s.buses.display.baseline = Some(two_dp1_display());
+        let mut v = json(&s);
+        let list = v
+            .pointer_mut("/buses/display/baseline/connectors")
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        // DP-1, DP-1, eDP-1 becomes eDP-1, DP-1, DP-1.
+        list.rotate_right(1);
+        assert!(matches!(decode_value(&v), Err(PersistError::Malformed(_))));
     }
 
     #[test]

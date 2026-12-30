@@ -230,6 +230,10 @@ pub fn open_for_load(
 /// Replace `dir/name` with `bytes` in one step: write a new temporary file in
 /// the same directory, then rename it over the real one. A write that fails
 /// leaves the real file as it was.
+///
+/// One writer per file: the temporary name is fixed, so two writers of the
+/// same file at once can lose a write while both report success. The daemon
+/// must hold its state lock around every write.
 pub fn replace_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     replace_with(dir, name, |f| f.write_all(bytes))
 }
@@ -255,8 +259,7 @@ fn replace_with(
         .open(&tmp)?;
     let written = file
         .set_permissions(Permissions::from_mode(0o600))
-        .and_then(|()| write(&mut file))
-        .and_then(|()| file.sync_data());
+        .and_then(|()| write(&mut file));
     drop(file);
     let result = written.and_then(|()| fs::rename(&tmp, dir.join(name)));
     if result.is_err() {

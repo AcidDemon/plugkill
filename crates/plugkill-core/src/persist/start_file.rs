@@ -176,7 +176,8 @@ fn bad(why: &str) -> PersistError {
     PersistError::Malformed(why.to_owned())
 }
 
-/// Write the start record in `dir`, replacing the old one in one step.
+/// Write the start record in `dir`, replacing the old one in one step. One
+/// writer at a time, see [`super::replace_file`].
 pub fn save_start_record(dir: &Path, record: &StartRecord) -> io::Result<()> {
     replace_file(dir, START_FILE_NAME, &record.encode())
 }
