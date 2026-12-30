@@ -98,7 +98,11 @@ window.plugkill-dashboard {
 /* Keys: what sits on the card is raised and lit from the top. The face is
    the window colour a step toward the text colour. shade() above 1 is the
    lit side and clamps at white, so the same rule holds on a light theme.
-   Only the keys are reset: every other control stays the theme's. */
+   Only the keys are reset: every other control stays the theme's. No border
+   is set, so a theme that outlines its buttons, as GTK's high contrast
+   themes do, keeps that outline in its own colours. The lit and the dark
+   edge are inset shadows inside it, and box-shadow is one list: every rule
+   that changes an edge writes all of it. */
 .presets > button,
 .foot > button,
 .dashboard button.rowbtn,
@@ -106,9 +110,6 @@ window.plugkill-dashboard {
 .dashboard button.bigbtn {
   background-color: transparent;
   background-image: none;
-  border: none;
-  border-top: 1px solid transparent;
-  border-bottom: 1px solid transparent;
   box-shadow: none;
   text-shadow: none;
   min-height: 0;
@@ -120,16 +121,15 @@ window.plugkill-dashboard {
 .tile,
 .presets > button,
 .foot > button,
-.dashboard button.rowbtn,
-.segm > button.seg:checked,
-.dashboard button.bigbtn {
+.dashboard button.rowbtn {
   background-image: linear-gradient(
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.14),
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.9)
   );
-  border-top: 1px solid shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.55);
-  border-bottom: 1px solid shade(@window_bg_color, 0.6);
-  box-shadow: 0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55);
+  box-shadow:
+    0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55),
+    inset 0 1px 0 shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.55),
+    inset 0 -1px 0 shade(@window_bg_color, 0.6);
 }
 .presets > button:hover,
 .foot > button:hover,
@@ -139,48 +139,34 @@ window.plugkill-dashboard {
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.5),
     shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.15)
   );
-  border-top-color: shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.9);
-}
-/* Pressed: the drop shadow becomes an inset one and the lit edge goes dark,
-   so the key sinks. */
-.presets > button:active,
-.foot > button:active,
-.dashboard button.rowbtn:active,
-.segm > button.seg:active,
-.dashboard button.bigbtn:active {
-  border-top-color: shade(@window_bg_color, 0.6);
-  box-shadow: inset 0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.7);
-}
-.presets > button:active,
-.foot > button:active,
-.dashboard button.rowbtn:active {
-  background-image: linear-gradient(
-    shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.84),
-    shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.98)
-  );
+  box-shadow:
+    0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55),
+    inset 0 1px 0 shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.9),
+    inset 0 -1px 0 shade(@window_bg_color, 0.6);
 }
 .light .tile,
 .light .presets > button,
 .light .foot > button,
-.light .dashboard button.rowbtn,
-.light .segm > button.seg:checked,
-.light .dashboard button.bigbtn {
-  border-bottom-color: mix(@window_bg_color, @window_fg_color, 0.28);
-  box-shadow: 0 1px 2px alpha(@window_fg_color, 0.2);
+.light .dashboard button.rowbtn {
+  box-shadow:
+    0 1px 2px alpha(@window_fg_color, 0.2),
+    inset 0 1px 0 shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.55),
+    inset 0 -1px 0 mix(@window_bg_color, @window_fg_color, 0.28);
 }
-.light .presets > button:active,
-.light .foot > button:active,
-.light .dashboard button.rowbtn:active,
-.light .segm > button.seg:active,
-.light .dashboard button.bigbtn:active {
-  border-top-color: mix(@window_bg_color, @window_fg_color, 0.28);
-  box-shadow: inset 0 1px 3px alpha(@window_fg_color, 0.26);
+.light .presets > button:hover,
+.light .foot > button:hover,
+.light .dashboard button.rowbtn:hover,
+.light .settings .tile:hover {
+  box-shadow:
+    0 1px 2px alpha(@window_fg_color, 0.2),
+    inset 0 1px 0 shade(mix(@window_bg_color, @window_fg_color, 0.12), 1.9),
+    inset 0 -1px 0 mix(@window_bg_color, @window_fg_color, 0.28);
 }
 
 .segm > button.seg {
   color: alpha(@window_fg_color, 0.75);
   border-radius: 6px;
-  padding: 6px;
+  padding: 7px 6px;
 }
 .segm > button.seg:hover {
   background-color: alpha(@window_fg_color, 0.11);
@@ -195,7 +181,10 @@ window.plugkill-dashboard {
     shade(@accent_bg_color, 1.04),
     shade(@accent_bg_color, 0.9)
   );
-  border-top-color: shade(@accent_bg_color, 1.3);
+  box-shadow:
+    0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55),
+    inset 0 1px 0 shade(@accent_bg_color, 1.3),
+    inset 0 -1px 0 shade(@window_bg_color, 0.6);
   color: @accent_fg_color;
 }
 .segm > button.seg:checked:hover,
@@ -215,6 +204,10 @@ window.plugkill-dashboard {
     shade(mix(@accent_bg_color, @window_fg_color, 0.25), 1.04),
     shade(mix(@accent_bg_color, @window_fg_color, 0.25), 0.9)
   );
+  box-shadow:
+    0 1px 2px alpha(@window_fg_color, 0.2),
+    inset 0 1px 0 shade(@accent_bg_color, 1.3),
+    inset 0 -1px 0 mix(@window_bg_color, @window_fg_color, 0.28);
 }
 .light .segm > button.seg:checked:hover,
 .light .dashboard button.bigbtn:hover {
@@ -224,16 +217,16 @@ window.plugkill-dashboard {
   );
 }
 .presets > button {
-  padding: 7px 0;
+  padding: 8px 0;
 }
 .foot > button {
-  padding: 6px 10px;
+  padding: 7px 10px;
 }
 /* Arm now, Disarm 5 min and the editor's Reload. */
 .dashboard button.bigbtn {
   font-size: 12.5px;
   font-weight: 600;
-  padding: 8px 12px;
+  padding: 9px 12px;
 }
 /* Disarm 5 min: a plain key under a translucent wash of the error hue, with
    the label in the text colour, as the kill-pending box carries it. */
@@ -241,8 +234,51 @@ window.plugkill-dashboard {
 .dashboard button.bigbtn.destructive-action:hover {
   background-color: mix(@window_bg_color, @window_fg_color, 0.12);
   background-image: linear-gradient(alpha(@error_color, 0.5), alpha(@error_color, 0.35));
-  border-top-color: alpha(@error_color, 0.8);
+  box-shadow:
+    0 2px 4px alpha(shade(@window_bg_color, 0.35), 0.55),
+    inset 0 1px 0 alpha(@error_color, 0.8),
+    inset 0 -1px 0 shade(@window_bg_color, 0.6);
   color: @window_fg_color;
+}
+.light .dashboard button.bigbtn.destructive-action,
+.light .dashboard button.bigbtn.destructive-action:hover {
+  box-shadow:
+    0 1px 2px alpha(@window_fg_color, 0.2),
+    inset 0 1px 0 alpha(@error_color, 0.8),
+    inset 0 -1px 0 mix(@window_bg_color, @window_fg_color, 0.28);
+}
+/* Pressed: the drop shadow becomes an inset one and the lit edge goes dark,
+   so the key sinks. These come last and name Disarm 5 min on its own, so
+   that they win over every rule above. */
+.presets > button:active,
+.foot > button:active,
+.dashboard button.rowbtn:active,
+.segm > button.seg:active,
+.dashboard button.bigbtn:active,
+.dashboard button.bigbtn.destructive-action:active {
+  box-shadow:
+    inset 0 3px 4px alpha(shade(@window_bg_color, 0.35), 0.7),
+    inset 0 1px 0 shade(@window_bg_color, 0.6),
+    inset 0 -1px 0 shade(@window_bg_color, 0.6);
+}
+.presets > button:active,
+.foot > button:active,
+.dashboard button.rowbtn:active {
+  background-image: linear-gradient(
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.84),
+    shade(mix(@window_bg_color, @window_fg_color, 0.12), 0.98)
+  );
+}
+.light .presets > button:active,
+.light .foot > button:active,
+.light .dashboard button.rowbtn:active,
+.light .segm > button.seg:active,
+.light .dashboard button.bigbtn:active,
+.light .dashboard button.bigbtn.destructive-action:active {
+  box-shadow:
+    inset 0 2px 3px alpha(@window_fg_color, 0.26),
+    inset 0 1px 0 mix(@window_bg_color, @window_fg_color, 0.28),
+    inset 0 -1px 0 mix(@window_bg_color, @window_fg_color, 0.28);
 }
 
 /* A command the daemon did not run. Wears the disarmed form: it is a warning
@@ -285,7 +321,7 @@ window.plugkill-dashboard {
   font-feature-settings: "tnum";
 }
 .tile {
-  padding: 7px 8px;
+  padding: 8px;
   border-radius: 8px;
 }
 /* Unwatched buses stay readable, at 3:1 or more; the lamp carries the state. */
