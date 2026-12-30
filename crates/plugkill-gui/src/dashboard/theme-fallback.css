@@ -1,0 +1,16 @@
+/* The colour names style.css uses, and nothing else. main.rs loads this file
+   at STYLE_PROVIDER_PRIORITY_FALLBACK, so the theme, the GTK settings and the
+   user's gtk.css all win over every line here: a line only counts for a name
+   none of them defines.
+
+   Palettes shipped as a colour file (Rose Pine) define only the libadwaita
+   names. Full GTK4 themes without them (GTK's own, Dracula, Nordic) get them
+   from the classic names here. */
+@define-color window_bg_color @theme_bg_color;
+@define-color window_fg_color @theme_fg_color;
+@define-color view_bg_color @theme_base_color;
+@define-color accent_color @theme_selected_bg_color;
+/* Every theme checked defines these three. The literals are for one that does not. */
+@define-color success_color #2ec27e;
+@define-color warning_color #e5a50a;
+@define-color error_color #e01b24;

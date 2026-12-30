@@ -86,6 +86,11 @@
           };
         };
 
+        checks.module = import ./nix/module-check.nix {
+          inherit nixpkgs pkgs;
+          module = self.nixosModules.default;
+        };
+
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [ pkg-config ];
           buildInputs = with pkgs; [

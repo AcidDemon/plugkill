@@ -15,7 +15,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// One line of the table (F1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub selector: String,

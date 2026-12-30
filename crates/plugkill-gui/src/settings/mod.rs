@@ -2,7 +2,7 @@
 //!
 //! An ordinary resizable window, not the dashboard's layer-shell popover,
 //! because it is a place to sit and work (A1). It shares the dashboard's
-//! stylesheet, so the card, the wells and the keys look the same in both.
+//! stylesheet, so the card and the wells look the same in both.
 //!
 //! Nothing here writes a file. The editor panel shows the TOML and the Nix it
 //! would emit, with a copy button, and that is the whole of it.
@@ -15,7 +15,6 @@ mod diagnostics;
 mod violations;
 
 use crate::commands::Command;
-use crate::dashboard;
 use crate::poll::Update;
 use crate::status::{Devices, Status, TrayState, Violations};
 use gtk::glib;
@@ -108,7 +107,7 @@ impl Settings {
             glib::Propagation::Stop
         });
 
-        // Both classes: the card, wells and keys come from the dashboard's
+        // Both classes: the card and the wells come from the dashboard's
         // stylesheet, and .settings takes back the popover's rounded edge.
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class("dashboard");
@@ -117,6 +116,7 @@ impl Settings {
 
         let sidebar = gtk::ListBox::new();
         sidebar.add_css_class("sidebar");
+        sidebar.add_css_class("navigation-sidebar");
         sidebar.set_selection_mode(gtk::SelectionMode::Single);
 
         let stack = gtk::Stack::new();
@@ -156,7 +156,6 @@ impl Settings {
     /// From the tray menu or the dashboard footer. A second open is the same
     /// window brought forward, never another one.
     pub fn open(&self) {
-        dashboard::follow_theme(&self.window);
         self.window.present();
     }
 

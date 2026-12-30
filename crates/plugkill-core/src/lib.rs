@@ -1,5 +1,6 @@
 pub mod allowances;
 pub mod authz;
+pub mod clock;
 pub mod config;
 pub mod display;
 pub mod edid;
@@ -9,6 +10,7 @@ pub mod lid;
 pub mod network;
 pub mod pci;
 pub mod power;
+pub mod relay_notify;
 pub mod sdcard;
 pub mod state;
 pub mod sysfs;

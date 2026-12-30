@@ -19,8 +19,10 @@ toml = "0.8"
 log = "0.4"
 
 # logind lives on Linux only; the D-Bus paths are cfg'd out elsewhere.
+# libc for clock_gettime(CLOCK_BOOTTIME), which std does not expose.
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = { version = "5", features = ["blocking"] }
+libc = "0.2"
 
 # libusb (rusb) for USB enumeration; libc/nix for sysctl and the SIOCGIFMEDIA ioctl.
 [target.'cfg(target_os = "freebsd")'.dependencies]
