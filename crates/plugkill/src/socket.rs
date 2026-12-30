@@ -2316,7 +2316,8 @@ mod tests {
 
     /// With every place not kept for root held by other users, a user who
     /// holds none is refused, root gets each place kept for it, and with all
-    /// places taken root is refused too.
+    /// places taken root is refused too. A place root gives back stays closed
+    /// to other users.
     #[test]
     fn test_the_places_kept_for_root_go_to_root_alone() {
         let mut places = Places::default();

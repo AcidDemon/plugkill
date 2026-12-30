@@ -1945,6 +1945,32 @@ mod tests {
         );
     }
 
+    /// Wait up to 10 seconds for the relay to connect, read the notice,
+    /// evaluate `check`, and answer `Logged`. The deadline bounds only a
+    /// failed run: a passing test returns as soon as the notice arrives.
+    fn accept_relay_notice(
+        listener: std::os::unix::net::UnixListener,
+        check: impl FnOnce() -> bool + Send + 'static,
+    ) -> std::thread::JoinHandle<Option<(relay_notify::Notice, bool)>> {
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if start.elapsed() < Duration::from_secs(10) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let notice = relay_notify::read_notice(&stream).unwrap();
+            let checked = check();
+            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
+            Some((notice, checked))
+        })
+    }
+
     /// The relay hears of the kill before the sequence writes or destroys
     /// anything, and in dry run the notice says so.
     #[test]
@@ -1957,23 +1983,7 @@ mod tests {
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let log_seen = log_file.clone();
-        let relay = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return None,
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            let notice = relay_notify::read_notice(&stream).unwrap();
-            let log_written_yet = log_seen.exists();
-            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
-            Some((notice, log_written_yet))
-        });
+        let relay = accept_relay_notice(listener, move || log_seen.exists());
 
         let mut config = Config::default();
         config.general.dry_run = true;
@@ -2295,23 +2305,7 @@ mod tests {
         let marker = dir.path().join("block-sleep-ran");
         let listener = UnixListener::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let relay = std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => return None,
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            let notice = relay_notify::read_notice(&stream).unwrap();
-            let block_sleep_ran = marker.exists();
-            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
-            Some((notice, block_sleep_ran))
-        });
+        let relay = accept_relay_notice(listener, move || marker.exists());
 
         let out = run_child(NAME, Some(dir.path()));
         let stdout = String::from_utf8_lossy(&out.stdout);
