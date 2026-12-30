@@ -53,41 +53,6 @@ jobs:
           echo "::notice title=Swap wipe on a loop device::$(tail -n 25 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
           grep -q '^test result: ok\. 1 passed' "$log"
 
-      - name: Diagnose the loop device (temporary)
-        if: always()
-        run: |
-          set +e
-          img="$RUNNER_TEMP/diag.img"
-          log="$RUNNER_TEMP/diag.log"
-          truncate -s 3147776 "$img"
-          dev=$(sudo losetup --find --show "$img")
-          sudo udevadm settle
-          sudo chown "$(id -u)" "$dev"
-          {
-            echo "kernel $(uname -r); $(losetup --version); $(dd --version | head -1)"
-            echo "bsz $(sudo blockdev --getbsz "$dev") ss $(sudo blockdev --getss "$dev") size $(sudo blockdev --getsize64 "$dev")"
-            losetup -l -O NAME,DIO,LOG-SEC "$dev"
-            ( dd if=/dev/urandom bs=1048576 count=3 iflag=fullblock conv=fsync
-              dd if=/dev/urandom bs=2048 count=1 iflag=fullblock conv=fsync ) 1<>"$dev"
-            echo "device tail after two runs on one fd:"
-            dd if="$dev" bs=2048 skip=1536 count=1 2>/dev/null | od -An -tx1 | head -2
-            echo "device head:"
-            dd if="$dev" bs=16 count=1 2>/dev/null | od -An -tx1
-            sudo losetup -d "$dev"
-            echo "backing file tail after detach:"
-            dd if="$img" bs=2048 skip=1536 count=1 2>/dev/null | od -An -tx1 | head -2
-            dev=$(sudo losetup --find --show "$img")
-            sudo udevadm settle
-            sudo chown "$(id -u)" "$dev"
-            dd if=/dev/zero of="$dev" bs=2048 seek=1536 count=1 conv=notrunc,fsync
-            dd if=/dev/urandom of="$dev" bs=2048 seek=1536 count=1 conv=notrunc,fsync
-            echo "device tail after a seek= write:"
-            dd if="$dev" bs=2048 skip=1536 count=1 2>/dev/null | od -An -tx1 | head -2
-            sudo losetup -d "$dev"
-          } > "$log" 2>&1
-          cat "$log"
-          echo "::notice title=Diagnose the loop device::$(sed 's/%/%25/g' "$log" | awk '{printf "%s%%0A", $0}')"
-
   msrv:
     name: Minimum supported Rust (1.88)
     runs-on: ubuntu-latest
@@ -121,22 +86,11 @@ jobs:
             # The only job that compiles the FreeBSD-only blocks: the flake
             # builds Linux alone. dead_code is denied in the workspace lints,
             # so this build fails on an item those blocks stopped reaching.
-            echo "::notice title=FreeBSD toolchain (temporary)::$(rustc --version 2>&1) / $(uname -r)"
-            cargo build > /tmp/build.log 2>&1 || {
-              cat /tmp/build.log
-              echo "::error title=cargo build (temporary)::$(grep -E -A6 '^(error|warning)' /tmp/build.log | head -n 40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-              exit 101
-            }
-            cat /tmp/build.log
+            cargo build
             # The two --list-devices tests need real sysfs and don't apply here.
             cargo test -- \
               --skip=test_list_devices_no_root \
-              --skip=test_generate_whitelist_no_root > /tmp/test.log 2>&1 || {
-              cat /tmp/test.log
-              echo "::error title=cargo test (temporary)::$(grep -E -A3 'panicked|FAILED|^---- ' /tmp/test.log | head -n 40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
-              exit 101
-            }
-            cat /tmp/test.log
+              --skip=test_generate_whitelist_no_root
             # The swap wipe on a memory disk, as on the loop device in check.
             truncate -s 3147776 /tmp/swapdev.img
             md=$(mdconfig -a -t vnode -f /tmp/swapdev.img)
