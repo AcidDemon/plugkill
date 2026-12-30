@@ -6278,8 +6278,9 @@ mod tests {
 
     /// A start with a loaded PCI allowance and no saved PCI baseline hands the
     /// enumerator that function as an exact selector. Taken without it, the
-    /// allowed function would sit in the baseline and stay accepted after a
-    /// revoke. With a saved baseline the bus is not read at all.
+    /// allowed function sits in the baseline, and the first poll, which leaves
+    /// it out, reports it removed: a kill with `[pci] policy = "kill"`. With a
+    /// saved baseline the bus is not read at all.
     #[test]
     fn test_a_start_hands_the_pci_enumerator_its_loaded_allowances_exactly() {
         let mut cfg = config::Config::default();
