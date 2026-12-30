@@ -8,8 +8,9 @@
    from the classic names here. */
 @define-color window_bg_color @theme_bg_color;
 @define-color window_fg_color @theme_fg_color;
-@define-color view_bg_color @theme_base_color;
 @define-color accent_color @theme_selected_bg_color;
+@define-color accent_bg_color @theme_selected_bg_color;
+@define-color accent_fg_color @theme_selected_fg_color;
 /* Every theme checked defines these three. The literals are for one that does not. */
 @define-color success_color #2ec27e;
 @define-color warning_color #e5a50a;

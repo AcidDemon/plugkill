@@ -6,7 +6,6 @@ description = "Shared types and client library for plugkill"
 license = "GPL-3.0-or-later"
 authors = ["AcidDemon"]
 repository = "https://github.com/AcidDemon/plugkill"
-homepage = "https://github.com/AcidDemon/plugkill"
 readme = "../../README.md"
 keywords = ["security", "kill-switch", "usb", "hardware", "sysfs"]
 categories = ["os::unix-apis", "hardware-support"]

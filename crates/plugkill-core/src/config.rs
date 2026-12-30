@@ -906,11 +906,20 @@ require_auth = false
 devices = []
 
 [destruction]
-# Files to securely delete on kill
+# Files to overwrite with random data and then remove on a kill. The old data
+# can stay on the disk on copy-on-write filesystems such as ZFS and btrfs, on
+# flash storage, and in the other cases the README lists under
+# "Configuration".
 files_to_remove = []
-# Folders to securely delete on kill
+# Folders to shred the same way on a kill: every file in them and in their
+# subfolders is overwritten and removed, then the folders are removed. The
+# same limits apply.
 folders_to_remove = []
-# Remove plugkill binary, config directory and log directory after kill
+# On a kill, also remove the plugkill binary, /var/log/plugkill and the
+# directory holding this config, if the config path is absolute, has no ".."
+# and that directory is named plugkill. The systemd journal and a syslog copy
+# of plugkill's output stay: see "What the journal keeps after a kill" in the
+# README.
 melt_self = false
 # Sync filesystems before shutdown
 do_sync = true
@@ -1287,11 +1296,11 @@ kill_commands = [
         std::fs::create_dir_all(block.join("8:3/holders")).unwrap();
         std::fs::create_dir_all(block.join("8:4")).unwrap();
         // Holders are symlinks in sysfs; these lead nowhere, and only the names count.
-        for name in ["dm-1", "dm-0"] {
+        for name in ["dm-1", "dm-2", "dm-0"] {
             std::os::unix::fs::symlink(format!("../../{name}"), held.join(name)).unwrap();
         }
 
-        assert_eq!(sysfs_holders(sysfs.path(), 8, 2), ["dm-0", "dm-1"]);
+        assert_eq!(sysfs_holders(sysfs.path(), 8, 2), ["dm-0", "dm-1", "dm-2"]);
         assert!(sysfs_holders(sysfs.path(), 8, 3).is_empty());
         assert!(sysfs_holders(sysfs.path(), 8, 4).is_empty());
     }

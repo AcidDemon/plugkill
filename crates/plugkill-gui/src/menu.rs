@@ -70,7 +70,7 @@ const BUS_ICONS: [(&str, &str); 8] = [
 /// command works. It never changes the state above it: a refused disarm leaves
 /// the menu saying armed, because the daemon still is.
 pub fn build(state: &TrayState, status: Option<&Status>, notice: Option<&str>) -> Vec<Entry> {
-    let (title, detail) = state.title_and_detail(status);
+    let (title, detail) = state.title_and_detail();
     let header_icon = state_icon(state);
     let notice = notice.map(|n| Entry::Info(n.to_string()));
     let status = match (state, status) {
@@ -233,7 +233,11 @@ fn disarm_presets(label: &str, add: u64, icon: &'static str) -> Entry {
 fn state_icon(state: &TrayState) -> &'static str {
     match state {
         TrayState::Armed => "armed",
-        TrayState::Learning | TrayState::DryRun => "learning",
+        TrayState::Learning
+        | TrayState::DryRun
+        | TrayState::Pairing { .. }
+        | TrayState::Degraded { .. }
+        | TrayState::Starting => "learning",
         TrayState::Disarmed { .. } => "disarmed",
         TrayState::KillPending { .. } => "pending",
         TrayState::Down { .. } => "down",
@@ -514,6 +518,50 @@ mod tests {
             checked: true,
             icon: "display-on"
         }));
+    }
+
+    /// A bus the config switches on but the daemon does not kill for reads
+    /// its `bus_states` value, unchecked, and the header says why.
+    #[test]
+    fn test_a_monitor_only_bus_is_not_counted_as_watched() {
+        let s = status(serde_json::json!({
+            "last_poll_ms_ago": 180, "usb_watching": true, "usb_devices": 4,
+            "power_watching": true, "power_state": "ac", "pci_watching": true,
+            "bus_states": {"usb": "watching", "power": "monitor_only", "pci": "no_baseline"}
+        }));
+        let state = TrayState::from_status(Some(&s));
+        let entries = build(&state, Some(&s), None);
+        assert_eq!(
+            entries[0],
+            Entry::Header {
+                text: "Degraded, changes on Power supply are only logged, no baseline for PCI"
+                    .into(),
+                icon: "learning"
+            }
+        );
+        let (label, children) = entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Submenu {
+                    label, children, ..
+                } if label.starts_with("Watching") => Some((label, children)),
+                _ => None,
+            })
+            .expect("watching submenu");
+        assert_eq!(label, "Watching 1 of 8");
+        for (text, icon) in [
+            ("Power supply: monitor only", "power-off"),
+            ("PCI: no baseline", "pci-off"),
+        ] {
+            assert!(
+                children.contains(&Entry::Check {
+                    label: text.into(),
+                    checked: false,
+                    icon
+                }),
+                "{children:?}"
+            );
+        }
     }
 
     #[test]

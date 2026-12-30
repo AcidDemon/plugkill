@@ -41,10 +41,13 @@ let
   destructionPathsInTmp = lib.filter (
     p: lib.any (dir: p == dir || lib.hasPrefix "${dir}/" p) [ "/tmp" "/var/tmp" ]
   ) destructionPaths;
+  # The kill deadline, 30 s when unset as in plugkill-core's config, 0 when off.
+  deadlineSecs = destruction.deadline_secs or 30;
+  # A kill blocks SIGTERM, so a shutdown during one waits TimeoutStopSec and
+  # then sends SIGKILL. The wait has to outlast the deadline.
+  timeoutStopSec = lib.max 120 (deadlineSecs + 30);
 
   watchLid = cfg.settings.general.watch_lid or false;
-  # The daemon's own default when the setting is absent.
-  deadlineSecs = destruction.deadline_secs or 30;
 in
 {
   options.services.plugkill = {
@@ -108,13 +111,15 @@ in
 
     requireAuth = lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = true;
       description = ''
         Ask the caller for their own password before disarm, learn, reload and
         allowing a device, so that someone at an unlocked machine cannot simply
         turn plugkill off. Needs `security.polkit.enable` and a polkit agent in
         the session: with no agent to ask, every non-root caller is refused.
         root is always allowed, so `sudo plugkill --disarm` keeps working.
+        Set it to false to let every member of `services.plugkill.socketGroup`
+        run those commands without a password.
       '';
     };
 
@@ -186,7 +191,7 @@ in
       }
       {
         assertion = !cfg.requireAuth || config.security.polkit.enable;
-        message = "services.plugkill.requireAuth needs security.polkit.enable; without it every non-root disarm, learn, reload and allowance is refused.";
+        message = "services.plugkill.requireAuth is on by default and needs security.polkit.enable; without polkit every non-root disarm, learn, reload and allowance is refused. Either set security.polkit.enable = true, or set services.plugkill.requireAuth = false, which lets every member of services.plugkill.socketGroup run those commands without a password.";
       }
       {
         assertion = destructionPathsInTmp == [ ];
@@ -256,7 +261,7 @@ in
         WatchdogSignal = "SIGKILL";
         # Nor may any other crash write one; systemd-coredump honours this.
         LimitCORE = 0;
-        TimeoutStopSec = 120;
+        TimeoutStopSec = timeoutStopSec;
         # The OOM killer must not take the daemon before the machine it guards.
         OOMScoreAdjust = -1000;
         LimitNOFILE = 4096;

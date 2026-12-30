@@ -1,7 +1,7 @@
 //! The settings window: a sidebar of panels over the daemon's own data.
 //!
 //! An ordinary resizable window, not the dashboard's layer-shell popover,
-//! because it is a place to sit and work (A1). It shares the dashboard's
+//! because it is a place to sit and work. It shares the dashboard's
 //! stylesheet, so the card and the wells look the same in both.
 //!
 //! Nothing here writes a file. The editor panel shows the TOML and the Nix it
@@ -15,6 +15,7 @@ mod diagnostics;
 mod violations;
 
 use crate::commands::Command;
+use crate::dashboard;
 use crate::poll::Update;
 use crate::status::{Devices, Status, TrayState, Violations};
 use gtk::glib;
@@ -26,7 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The size it opens at, and the smallest that still keeps the sidebar and one
-/// column of content readable (A4).
+/// column of content readable.
 const WIDTH: i32 = 960;
 const HEIGHT: i32 = 640;
 const MIN_WIDTH: i32 = 700;
@@ -64,7 +65,7 @@ pub trait Panel {
 /// The panels, in sidebar order.
 fn build_panels(commands: &async_channel::Sender<Command>, socket: &Path) -> Vec<Rc<dyn Panel>> {
     // Built first and kept concrete: the devices and violations panels call
-    // its `add_whitelist_entry` (D2, E3), and the diagnostics panel asks it
+    // its `add_whitelist_entry`, and the diagnostics panel asks it
     // for `require_auth` rather than reading the config file again.
     let editor = editor::EditorPanel::new(commands.clone());
     vec![
@@ -156,6 +157,7 @@ impl Settings {
     /// From the tray menu or the dashboard footer. A second open is the same
     /// window brought forward, never another one.
     pub fn open(&self) {
+        dashboard::follow_theme(&self.window);
         self.window.present();
     }
 
@@ -175,6 +177,7 @@ impl Settings {
         if !self.window.is_visible() {
             return;
         }
+        dashboard::follow_theme(&self.window);
         let data = PanelData {
             state: &update.state,
             status: update.status.as_ref(),

@@ -59,8 +59,13 @@ pub enum Request {
     Disarm { timeout_secs: u64 },
     #[serde(rename = "arm")]
     Arm,
+    /// Switch to learn mode for `timeout_secs`, at most an hour. None asks
+    /// for the whole hour.
     #[serde(rename = "learn")]
-    Learn,
+    Learn {
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     #[serde(rename = "enforce")]
     Enforce,
     #[serde(rename = "reload")]
@@ -243,6 +248,21 @@ impl BusState {
             BusState::Off => "off",
         }
     }
+
+    /// The state a `status` reply's `bus_states` gives the bus at
+    /// `watching_key`. None when there is no `bus_states`, which is a daemon
+    /// that predates it, or when the value is one this client does not know.
+    pub fn of(bus_states: Option<&serde_json::Value>, watching_key: &str) -> Option<BusState> {
+        let value = bus_states?.get(bus_state_key(watching_key))?.as_str()?;
+        [
+            BusState::Watching,
+            BusState::MonitorOnly,
+            BusState::NoBaseline,
+            BusState::Off,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == value)
+    }
 }
 
 /// The key a bus has in `bus_states`: its `BUSES` key without `_watching`.
@@ -265,11 +285,223 @@ pub fn format_duration(secs: u64) -> String {
     }
 }
 
+/// A poll loop this far behind is treated as stuck: longer than the largest
+/// allowed `sleep_ms` (10 s) plus a slow detection pass.
+pub const STALL_MS: u64 = 30_000;
+
+/// The fields of a `status` reply that decide its `Protection`. `--status`
+/// reads them out of the JSON, the tray out of the reply it has parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusFacts<'a> {
+    pub armed: bool,
+    pub disarm_remaining_secs: Option<u64>,
+    /// None until the first poll has finished.
+    pub last_poll_ms_ago: Option<u64>,
+    pub mode: &'a str,
+    pub dry_run: bool,
+    /// The grace period that is running: bus, reason and seconds left.
+    pub pending: Option<(&'a str, &'a str, u64)>,
+    pub pairing_window_secs_left: Option<u64>,
+    /// None from a daemon that predates `bus_states`.
+    pub bus_states: Option<&'a serde_json::Value>,
+}
+
+impl<'a> From<&'a serde_json::Value> for StatusFacts<'a> {
+    fn from(data: &'a serde_json::Value) -> Self {
+        let u64_of = |key: &str| data.get(key).and_then(|v| v.as_u64());
+        let pending = data.get("pending_violation").and_then(|p| {
+            Some((
+                p.get("bus")?.as_str()?,
+                p.get("reason")?.as_str()?,
+                p.get("secs_left")?.as_u64()?,
+            ))
+        });
+        Self {
+            armed: data.get("armed").and_then(|v| v.as_bool()) == Some(true),
+            disarm_remaining_secs: u64_of("disarm_remaining_secs"),
+            last_poll_ms_ago: u64_of("last_poll_ms_ago"),
+            mode: data.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
+            dry_run: data.get("dry_run").and_then(|v| v.as_bool()) == Some(true),
+            pending,
+            pairing_window_secs_left: u64_of("pairing_window_secs_left"),
+            bus_states: data.get("bus_states"),
+        }
+    }
+}
+
+/// The one state a client shows for the daemon: armed, or the first reason it
+/// would not kill for a change right now. The tray icon, its menu, the
+/// dashboard and `--status` all show this, so they cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Protection {
+    /// No answer on the socket, or (`stalled`) the poll loop has stopped.
+    Down {
+        stalled: bool,
+    },
+    Disarmed {
+        secs_left: u64,
+    },
+    /// Enforce mode, not a dry run, and a grace period is running: the machine
+    /// goes down when it ends.
+    KillPending {
+        bus: String,
+        reason: String,
+        secs_left: u64,
+    },
+    DryRun,
+    Learning,
+    /// The next new device is allowed instead of killed for.
+    Pairing {
+        secs_left: u64,
+    },
+    /// Some buses that are switched on are not compared, or are never killed
+    /// for: each with its label and state, in `BUSES` order.
+    Degraded {
+        buses: Vec<(&'static str, BusState)>,
+    },
+    /// The daemon answers but has not finished its first poll.
+    Starting,
+    Armed,
+}
+
+impl Protection {
+    /// The order is: down, disarmed, stalled, kill pending, dry run, learning,
+    /// pairing, degraded, starting, armed. Disarmed comes before stalled
+    /// because the daemon stops updating `last_poll` while disarmed. A reply
+    /// without `bus_states` is never degraded, as before the daemon sent it.
+    pub fn from_status<'a>(status: Option<impl Into<StatusFacts<'a>>>) -> Protection {
+        let Some(s) = status.map(Into::into) else {
+            return Protection::Down { stalled: false };
+        };
+        if !s.armed {
+            return Protection::Disarmed {
+                secs_left: s.disarm_remaining_secs.unwrap_or(0),
+            };
+        }
+        if s.last_poll_ms_ago.is_some_and(|ms| ms > STALL_MS) {
+            return Protection::Down { stalled: true };
+        }
+        if s.mode == "enforce"
+            && !s.dry_run
+            && let Some((bus, reason, secs_left)) = s.pending
+        {
+            return Protection::KillPending {
+                bus: bus.to_string(),
+                reason: reason.to_string(),
+                secs_left,
+            };
+        }
+        if s.dry_run {
+            return Protection::DryRun;
+        }
+        if s.mode == "learn" {
+            return Protection::Learning;
+        }
+        if let Some(secs_left) = s.pairing_window_secs_left {
+            return Protection::Pairing { secs_left };
+        }
+        let buses: Vec<_> = BUSES
+            .iter()
+            .filter_map(|&(key, label)| match BusState::of(s.bus_states, key)? {
+                state @ (BusState::MonitorOnly | BusState::NoBaseline) => Some((label, state)),
+                BusState::Watching | BusState::Off => None,
+            })
+            .collect();
+        if !buses.is_empty() {
+            return Protection::Degraded { buses };
+        }
+        if s.last_poll_ms_ago.is_none() {
+            return Protection::Starting;
+        }
+        Protection::Armed
+    }
+
+    /// A short title and one line of detail, shared by the menu header, the
+    /// tooltip, the dashboard header and `--status`. For every state but
+    /// armed, the detail says why the machine is not fully protected.
+    pub fn title_and_detail(&self) -> (String, String) {
+        match self {
+            Protection::Down { stalled: false } => (
+                "Daemon not running".into(),
+                "no answer on the control socket".into(),
+            ),
+            Protection::Down { stalled: true } => (
+                "Daemon not polling".into(),
+                "the socket answers but the poll loop has stopped".into(),
+            ),
+            Protection::Disarmed { secs_left } => (
+                "Disarmed".into(),
+                format!("re-arms in {}", format_duration(*secs_left)),
+            ),
+            Protection::KillPending {
+                reason, secs_left, ..
+            } => (format!("Kill in {secs_left} s"), reason.clone()),
+            Protection::DryRun => (
+                "Dry run".into(),
+                "violations are logged, nothing is killed".into(),
+            ),
+            Protection::Learning => (
+                "Learning".into(),
+                "violations are logged, nothing is killed".into(),
+            ),
+            Protection::Pairing { secs_left } => (
+                "Pairing".into(),
+                format!(
+                    "the next new device is allowed, {} left",
+                    format_duration(*secs_left)
+                ),
+            ),
+            Protection::Degraded { buses } => ("Degraded".into(), degraded_detail(buses)),
+            Protection::Starting => ("Starting".into(), "the first poll has not finished".into()),
+            Protection::Armed => ("Armed".into(), "enforce mode".into()),
+        }
+    }
+
+    /// Every state but armed: a change on some bus would not kill the machine
+    /// right now, or it is about to go down.
+    pub fn needs_attention(&self) -> bool {
+        *self != Protection::Armed
+    }
+}
+
+/// Why a degraded daemon is degraded, naming the buses in each state.
+fn degraded_detail(buses: &[(&str, BusState)]) -> String {
+    let named = |wanted: BusState| -> Vec<&str> {
+        buses
+            .iter()
+            .filter(|(_, state)| *state == wanted)
+            .map(|(label, _)| *label)
+            .collect()
+    };
+    let mut parts = Vec::new();
+    let logged = named(BusState::MonitorOnly);
+    if !logged.is_empty() {
+        parts.push(format!("changes on {} are only logged", and_list(&logged)));
+    }
+    let blind = named(BusState::NoBaseline);
+    if !blind.is_empty() {
+        parts.push(format!("no baseline for {}", and_list(&blind)));
+    }
+    parts.join(", ")
+}
+
+/// `a`, `a and b`, `a, b and c`.
+fn and_list(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 /// A status response's `data` as the lines `--status` prints. Kept apart from
 /// the printing so the wording is testable.
 fn format_status(data: &serde_json::Value) -> String {
     let u64_of = |key: &str| data.get(key).and_then(|v| v.as_u64());
     let mut out = Vec::new();
+
+    let (title, detail) = Protection::from_status(Some(data)).title_and_detail();
+    out.push(format!("Protection: {title}, {detail}"));
 
     let armed = data.get("armed").and_then(|v| v.as_bool()).unwrap_or(false);
     let mode = data
@@ -317,39 +549,36 @@ fn format_status(data: &serde_json::Value) -> String {
         "Devices:    {usb} USB IDs, {tb} Thunderbolt, {sd} SD card, {pci} PCI"
     ));
 
+    // The tray counts the same buses. Without `bus_states` the config flag is
+    // all there is to go by.
     let watching: Vec<&str> = BUSES
         .iter()
-        .filter(|(key, _)| data.get(*key).and_then(|v| v.as_bool()) == Some(true))
+        .filter(|(key, _)| match BusState::of(data.get("bus_states"), key) {
+            Some(state) => state == BusState::Watching,
+            None => data.get(*key).and_then(|v| v.as_bool()) == Some(true),
+        })
         .map(|(_, label)| *label)
         .collect();
     if !watching.is_empty() {
         out.push(format!("Watching:   {}", watching.join(", ")));
     }
-    let in_state = |state: BusState| -> Vec<&str> {
-        BUSES
-            .iter()
-            .filter(|(key, _)| {
-                data.get("bus_states")
-                    .and_then(|s| s.get(bus_state_key(key)))
-                    .and_then(|v| v.as_str())
-                    == Some(state.as_str())
-            })
-            .map(|(_, label)| *label)
-            .collect()
-    };
-    let monitor_only = in_state(BusState::MonitorOnly);
-    if !monitor_only.is_empty() {
-        out.push(format!(
-            "Log only:   {} (policy monitor, never killed for)",
-            monitor_only.join(", ")
-        ));
-    }
-    let no_baseline = in_state(BusState::NoBaseline);
-    if !no_baseline.is_empty() {
-        out.push(format!(
-            "Unwatched:  {} (no baseline, retried every poll)",
-            no_baseline.join(", ")
-        ));
+    // Printed as the daemon spells them, so a state this client does not know
+    // still shows. A daemon older than `bus_states` gets no Buses block.
+    let states: Vec<(&str, &str)> = BUSES
+        .iter()
+        .filter_map(|&(key, label)| {
+            let state = data.get("bus_states")?.get(bus_state_key(key))?.as_str()?;
+            Some((label, state))
+        })
+        .collect();
+    let width = states
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0);
+    for (i, (label, state)) in states.iter().enumerate() {
+        let head = if i == 0 { "Buses:" } else { "" };
+        out.push(format!("{head:<12}{label:<width$}  {state}"));
     }
     if let Some(secs) = u64_of("pairing_window_secs_left") {
         out.push(format!(
@@ -688,6 +917,25 @@ mod tests {
         assert!(err.to_string().contains("reason"));
     }
 
+    /// The tray sends `learn` with no duration, `--learn` alone sends a null
+    /// one and `--learn 600` sends 600.
+    #[test]
+    fn test_learn_request_deserializes_with_and_without_a_duration() {
+        let plain: Request = serde_json::from_str(r#"{"command":"learn"}"#).unwrap();
+        assert!(matches!(plain, Request::Learn { timeout_secs: None }));
+        let null: Request =
+            serde_json::from_str(r#"{"command":"learn","timeout_secs":null}"#).unwrap();
+        assert!(matches!(null, Request::Learn { timeout_secs: None }));
+        let timed: Request =
+            serde_json::from_str(r#"{"command":"learn","timeout_secs":600}"#).unwrap();
+        assert!(matches!(
+            timed,
+            Request::Learn {
+                timeout_secs: Some(600)
+            }
+        ));
+    }
+
     /// Serve exactly one request on a fresh socket and answer with `response`.
     /// The TempDir is returned so the caller keeps the socket alive.
     fn serve_once(response: &'static str) -> (TempDir, std::path::PathBuf) {
@@ -767,7 +1015,8 @@ mod tests {
 
         assert_eq!(
             format_status(&data),
-            "Status:     armed (enforce mode)\n\
+            "Protection: Armed, enforce mode\n\
+             Status:     armed (enforce mode)\n\
              Uptime:     1m 5s\n\
              Devices:    3 USB IDs, 0 Thunderbolt, 0 SD card, 12 PCI\n\
              Watching:   USB\n\
@@ -777,12 +1026,13 @@ mod tests {
     }
 
     /// A bus the config switches on is not necessarily compared against
-    /// anything, so `--status` names the ones that only log and the ones
-    /// with no baseline.
+    /// anything, so `--status` gives every bus its `bus_states` value, says
+    /// in the first line which ones are not enforced and leaves them out of
+    /// the Watching line.
     #[test]
-    fn test_format_status_names_buses_that_are_not_enforced() {
+    fn test_format_status_lists_every_bus_with_its_state() {
         let data = serde_json::json!({
-            "armed": true, "mode": "enforce",
+            "armed": true, "mode": "enforce", "last_poll_ms_ago": 120,
             "usb_watching": true, "pci_watching": true, "display_watching": true,
             "bus_states": {
                 "usb": "no_baseline", "thunderbolt": "off", "sdcard": "off", "power": "off",
@@ -792,15 +1042,50 @@ mod tests {
 
         let out = format_status(&data);
 
-        assert!(out.contains("Watching:   USB, PCI, Display"), "{out}");
         assert!(
-            out.contains("Log only:   PCI (policy monitor, never killed for)"),
+            out.starts_with(
+                "Protection: Degraded, changes on PCI are only logged, no baseline for USB\n"
+            ),
             "{out}"
         );
-        assert!(
-            out.contains("Unwatched:  USB (no baseline, retried every poll)"),
+        assert!(out.contains("Watching:   Display\n"), "{out}");
+        let buses: Vec<&str> = out
+            .lines()
+            .skip_while(|l| !l.starts_with("Buses:"))
+            .collect();
+        assert_eq!(
+            buses[..8],
+            [
+                "Buses:      USB           no_baseline",
+                "            Thunderbolt   off",
+                "            SD card       off",
+                "            Power supply  off",
+                "            Network       off",
+                "            Lid           off",
+                "            PCI           monitor_only",
+                "            Display       watching",
+            ],
             "{out}"
         );
+    }
+
+    /// An older daemon sends no `bus_states`: the output is what it was
+    /// before, with the state on top, and nothing reads as degraded.
+    #[test]
+    fn test_format_status_without_bus_states_still_prints() {
+        let data = serde_json::json!({
+            "armed": true, "mode": "enforce", "last_poll_ms_ago": 120,
+            "usb_watching": true, "pci_watching": true
+        });
+
+        let out = format_status(&data);
+
+        assert!(
+            out.starts_with("Protection: Armed, enforce mode\n"),
+            "{out}"
+        );
+        assert!(out.contains("Watching:   USB, PCI"), "{out}");
+        assert!(!out.contains("Buses:"), "{out}");
     }
 
     #[test]
@@ -1035,5 +1320,289 @@ mod tests {
 
         assert!(out.contains("Pairing:    window closes in 42s"), "{out}");
         assert!(out.contains("Allowances: usb:1d6b:0002"), "{out}");
+    }
+
+    /// A reply from an armed daemon in enforce mode that has polled and
+    /// watches USB, with `extra` laid over it.
+    fn reply(extra: serde_json::Value) -> serde_json::Value {
+        let mut data = serde_json::json!({
+            "armed": true, "mode": "enforce", "last_poll_ms_ago": 180, "usb_watching": true,
+            "bus_states": {
+                "usb": "watching", "thunderbolt": "off", "sdcard": "off", "power": "off",
+                "network": "off", "lid": "off", "pci": "off", "display": "off"
+            }
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        data
+    }
+
+    fn protection(extra: serde_json::Value) -> Protection {
+        Protection::from_status(Some(&reply(extra)))
+    }
+
+    #[test]
+    fn test_protection_without_an_answer_is_down() {
+        assert_eq!(
+            Protection::from_status(None::<&serde_json::Value>),
+            Protection::Down { stalled: false }
+        );
+    }
+
+    #[test]
+    fn test_protection_disarmed() {
+        assert_eq!(
+            protection(serde_json::json!({"armed": false, "disarm_remaining_secs": 252})),
+            Protection::Disarmed { secs_left: 252 }
+        );
+    }
+
+    #[test]
+    fn test_protection_stale_poll_is_down_stalled() {
+        assert_eq!(
+            protection(serde_json::json!({"last_poll_ms_ago": 45000})),
+            Protection::Down { stalled: true }
+        );
+    }
+
+    #[test]
+    fn test_protection_enforce_with_a_grace_is_kill_pending() {
+        assert_eq!(
+            protection(serde_json::json!({
+                "pending_violation": {"bus": "power", "reason": "AC power removed", "secs_left": 23}
+            })),
+            Protection::KillPending {
+                bus: "power".into(),
+                reason: "AC power removed".into(),
+                secs_left: 23
+            }
+        );
+    }
+
+    #[test]
+    fn test_protection_dry_run() {
+        assert_eq!(
+            protection(serde_json::json!({"dry_run": true})),
+            Protection::DryRun
+        );
+    }
+
+    #[test]
+    fn test_protection_learning() {
+        assert_eq!(
+            protection(serde_json::json!({"mode": "learn"})),
+            Protection::Learning
+        );
+    }
+
+    #[test]
+    fn test_protection_pairing_window_open() {
+        assert_eq!(
+            protection(serde_json::json!({"pairing_window_secs_left": 42})),
+            Protection::Pairing { secs_left: 42 }
+        );
+    }
+
+    #[test]
+    fn test_protection_degraded_by_a_monitor_only_or_a_baseline_less_bus() {
+        assert_eq!(
+            protection(
+                serde_json::json!({"bus_states": {"usb": "watching", "pci": "monitor_only"}})
+            ),
+            Protection::Degraded {
+                buses: vec![("PCI", BusState::MonitorOnly)]
+            }
+        );
+        assert_eq!(
+            protection(serde_json::json!({"bus_states": {"usb": "no_baseline", "lid": "off"}})),
+            Protection::Degraded {
+                buses: vec![("USB", BusState::NoBaseline)]
+            }
+        );
+    }
+
+    #[test]
+    fn test_protection_starting_before_the_first_poll() {
+        assert_eq!(
+            protection(serde_json::json!({"last_poll_ms_ago": null})),
+            Protection::Starting
+        );
+    }
+
+    #[test]
+    fn test_protection_armed() {
+        assert_eq!(protection(serde_json::json!({})), Protection::Armed);
+    }
+
+    /// Two states that apply at once, for each step down the order: the one
+    /// listed first wins.
+    #[test]
+    fn test_protection_precedence_between_two_states() {
+        let pending = serde_json::json!({"bus": "lid", "reason": "lid closed", "secs_left": 4});
+        let cases = [
+            (
+                "disarmed over stalled: the daemon stops polling while disarmed",
+                serde_json::json!({"armed": false, "disarm_remaining_secs": 252, "last_poll_ms_ago": 90000}),
+                Protection::Disarmed { secs_left: 252 },
+            ),
+            (
+                "stalled over a frozen grace countdown",
+                serde_json::json!({"last_poll_ms_ago": 90000, "pending_violation": pending}),
+                Protection::Down { stalled: true },
+            ),
+            (
+                "a grace in a dry run is not a kill",
+                serde_json::json!({"dry_run": true, "pending_violation": pending}),
+                Protection::DryRun,
+            ),
+            (
+                "a grace in learn mode is not a kill",
+                serde_json::json!({"mode": "learn", "pending_violation": pending}),
+                Protection::Learning,
+            ),
+            (
+                "kill pending over an open pairing window",
+                serde_json::json!({"pending_violation": pending, "pairing_window_secs_left": 42}),
+                Protection::KillPending {
+                    bus: "lid".into(),
+                    reason: "lid closed".into(),
+                    secs_left: 4,
+                },
+            ),
+            (
+                "dry run over learning",
+                serde_json::json!({"dry_run": true, "mode": "learn"}),
+                Protection::DryRun,
+            ),
+            (
+                "learning over pairing",
+                serde_json::json!({"mode": "learn", "pairing_window_secs_left": 42}),
+                Protection::Learning,
+            ),
+            (
+                "pairing over degraded",
+                serde_json::json!({"pairing_window_secs_left": 42, "bus_states": {"pci": "monitor_only"}}),
+                Protection::Pairing { secs_left: 42 },
+            ),
+            (
+                "degraded over starting",
+                serde_json::json!({"last_poll_ms_ago": null, "bus_states": {"usb": "no_baseline"}}),
+                Protection::Degraded {
+                    buses: vec![("USB", BusState::NoBaseline)],
+                },
+            ),
+        ];
+        for (why, extra, expected) in cases {
+            assert_eq!(protection(extra), expected, "{why}");
+        }
+    }
+
+    /// An older daemon sends no `bus_states`. Nothing it sends says a bus is
+    /// not enforced, so it reads as it did before; the other states still show.
+    #[test]
+    fn test_protection_without_bus_states_is_never_degraded() {
+        let older = |extra: serde_json::Value| {
+            let mut data = reply(extra);
+            data.as_object_mut().unwrap().remove("bus_states");
+            Protection::from_status(Some(&data))
+        };
+        assert_eq!(
+            older(serde_json::json!({"pci_watching": true})),
+            Protection::Armed
+        );
+        assert_eq!(
+            older(serde_json::json!({"mode": "learn"})),
+            Protection::Learning
+        );
+        assert_eq!(
+            older(serde_json::json!({"last_poll_ms_ago": null})),
+            Protection::Starting
+        );
+    }
+
+    #[test]
+    fn test_bus_state_of_reads_the_reply() {
+        let states = serde_json::json!({"usb": "monitor_only", "pci": "paused"});
+        assert_eq!(
+            BusState::of(Some(&states), "usb_watching"),
+            Some(BusState::MonitorOnly)
+        );
+        assert_eq!(
+            BusState::of(Some(&states), "pci_watching"),
+            None,
+            "a state this client does not know"
+        );
+        assert_eq!(BusState::of(Some(&states), "lid_watching"), None);
+        assert_eq!(BusState::of(None, "usb_watching"), None);
+    }
+
+    #[test]
+    fn test_protection_title_and_detail_wording() {
+        let wording = |p: Protection| {
+            let (title, detail) = p.title_and_detail();
+            format!("{title}, {detail}")
+        };
+        assert_eq!(
+            wording(Protection::Disarmed { secs_left: 252 }),
+            "Disarmed, re-arms in 4m 12s"
+        );
+        assert_eq!(
+            wording(Protection::KillPending {
+                bus: "power".into(),
+                reason: "AC power removed".into(),
+                secs_left: 23,
+            }),
+            "Kill in 23 s, AC power removed"
+        );
+        assert_eq!(
+            wording(Protection::Learning),
+            "Learning, violations are logged, nothing is killed"
+        );
+        assert_eq!(
+            wording(Protection::Pairing { secs_left: 42 }),
+            "Pairing, the next new device is allowed, 42s left"
+        );
+        assert_eq!(
+            wording(Protection::Degraded {
+                buses: vec![
+                    ("USB", BusState::NoBaseline),
+                    ("Power supply", BusState::MonitorOnly),
+                    ("Lid", BusState::MonitorOnly),
+                    ("PCI", BusState::MonitorOnly),
+                ],
+            }),
+            "Degraded, changes on Power supply, Lid and PCI are only logged, no baseline for USB"
+        );
+        assert_eq!(
+            wording(Protection::Starting),
+            "Starting, the first poll has not finished"
+        );
+        assert_eq!(wording(Protection::Armed), "Armed, enforce mode");
+    }
+
+    #[test]
+    fn test_only_armed_needs_no_attention() {
+        let states = [
+            Protection::Down { stalled: false },
+            Protection::Down { stalled: true },
+            Protection::Disarmed { secs_left: 1 },
+            Protection::KillPending {
+                bus: "power".into(),
+                reason: "AC power removed".into(),
+                secs_left: 5,
+            },
+            Protection::DryRun,
+            Protection::Learning,
+            Protection::Pairing { secs_left: 42 },
+            Protection::Degraded {
+                buses: vec![("PCI", BusState::MonitorOnly)],
+            },
+            Protection::Starting,
+        ];
+        for state in states {
+            assert!(state.needs_attention(), "{state:?}");
+        }
+        assert!(!Protection::Armed.needs_attention());
     }
 }

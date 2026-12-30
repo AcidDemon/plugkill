@@ -9,7 +9,7 @@ use crate::settings::Settings;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use model::Body;
+use model::{Body, Lamp};
 use placement::Rect;
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -19,7 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const WIDTH: i32 = 352;
 
-type TileWidgets = (gtk::Box, gtk::Box, gtk::Image, gtk::Label, gtk::Label);
+type TileWidgets = (
+    gtk::Box,
+    gtk::Box,
+    gtk::Image,
+    gtk::Label,
+    gtk::Label,
+    gtk::Label,
+);
 
 pub struct Dashboard {
     window: gtk::Window,
@@ -139,11 +146,13 @@ impl Dashboard {
         notice.set_visible(false);
         root.append(&notice);
 
-        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        mode_row.add_css_class("linked");
+        let mode_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        mode_row.add_css_class("segm");
         mode_row.set_homogeneous(true);
         let enforce = gtk::ToggleButton::with_label("Enforce");
         let learn = gtk::ToggleButton::with_label("Learn");
+        enforce.add_css_class("seg");
+        learn.add_css_class("seg");
         enforce.set_hexpand(true);
         learn.set_hexpand(true);
         learn.set_group(Some(&enforce));
@@ -263,15 +272,23 @@ impl Dashboard {
             icon.set_pixel_size(14);
             icon.add_css_class("tile-icon");
             let name = label(&["tile-name"]);
-            name.set_hexpand(true);
             name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            // An amber tile's state goes under its name: beside it, "monitor
+            // only" leaves no room for "Power", let alone "Thunderbolt".
+            let note = label(&["tile-value"]);
+            note.set_visible(false);
+            let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            names.set_hexpand(true);
+            names.set_valign(gtk::Align::Center);
+            names.append(&name);
+            names.append(&note);
             let value = label(&["tile-value"]);
             tile.append(&lamp);
             tile.append(&icon);
-            tile.append(&name);
+            tile.append(&names);
             tile.append(&value);
             grid.attach(&tile, (i % 2) as i32, (i / 2) as i32, 1, 1);
-            tiles.push((tile, lamp, icon, name, value));
+            tiles.push((tile, lamp, icon, name, note, value));
         }
         root.append(&grid);
 
@@ -357,6 +374,7 @@ impl Dashboard {
     }
 
     pub fn update(&self, update: &Update) {
+        follow_theme(&self.window);
         let m = model::build(&update.state, update.status.as_ref());
 
         self.icon.set_icon_name(Some(m.icon));
@@ -420,19 +438,35 @@ impl Dashboard {
         self.watching.set_label(&m.watching.to_uppercase());
         self.watching.set_visible(!m.tiles.is_empty());
         self.grid.set_visible(!m.tiles.is_empty());
-        for (i, (tile, lamp, icon, name, value)) in self.tiles.iter().enumerate() {
+        for (i, (tile, lamp, icon, name, note, value)) in self.tiles.iter().enumerate() {
             match m.tiles.get(i) {
                 Some(t) => {
                     tile.set_visible(true);
                     icon.set_icon_name(Some(t.icon));
                     name.set_label(t.name);
-                    value.set_label(&t.value);
-                    if t.watched {
-                        tile.remove_css_class("off");
-                        lamp.add_css_class("on");
-                    } else {
+                    let (shown, hidden) = match t.lamp {
+                        Lamp::Warn => (note, value),
+                        Lamp::On | Lamp::Off => (value, note),
+                    };
+                    shown.set_label(&t.value);
+                    shown.set_visible(true);
+                    hidden.set_visible(false);
+                    let (off, lit) = match t.lamp {
+                        Lamp::On => (false, Some("on")),
+                        Lamp::Warn => (false, Some("warn")),
+                        Lamp::Off => (true, None),
+                    };
+                    if off {
                         tile.add_css_class("off");
-                        lamp.remove_css_class("on");
+                    } else {
+                        tile.remove_css_class("off");
+                    }
+                    for class in ["on", "warn"] {
+                        if lit == Some(class) {
+                            lamp.add_css_class(class);
+                        } else {
+                            lamp.remove_css_class(class);
+                        }
                     }
                 }
                 None => tile.set_visible(false),
@@ -482,6 +516,7 @@ impl Dashboard {
         if self.layer_shell {
             self.place(x, y);
         }
+        follow_theme(&self.window);
         // Set before showing: GTK only picks the first focusable widget (the
         // Enforce toggle) when the window has no focus widget, and a click on
         // another button while open moves the focus there.
@@ -528,6 +563,31 @@ impl Dashboard {
     }
 }
 
+/// Sets the class `light` on the window under a light theme and takes it off
+/// under a dark one. The class picks no colour: the stylesheet reads it for
+/// how strong the shadows are and which way the accent keys' face moves. The
+/// window keeps the theme's text colour, and dark text means a light theme.
+/// GTK's `prefers-color-scheme` was light here on a dark desktop, so it is not
+/// used. Both windows call this when they open and on every update, so a
+/// theme change reaches a window that is open, and the class only changes
+/// when the theme does.
+pub fn follow_theme(window: &gtk::Window) {
+    let light = light_theme(WidgetExt::color(window));
+    if light != window.has_css_class("light") {
+        if light {
+            window.add_css_class("light");
+        } else {
+            window.remove_css_class("light");
+        }
+    }
+}
+
+/// Whether a theme with this text colour is a light one. Alpha is left out,
+/// so libadwaita's black at 80% counts as dark text.
+fn light_theme(text: gdk::RGBA) -> bool {
+    0.2126 * text.red() + 0.7152 * text.green() + 0.0722 * text.blue() <= 0.5
+}
+
 /// The disarm countdown: a faint full track, and the remaining time over it,
 /// both in the area's CSS colour, which is the theme's warning colour.
 fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i32, fraction: f64) {
@@ -546,6 +606,8 @@ fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i3
 
 #[cfg(test)]
 mod tests {
+    use super::light_theme;
+    use gtk::gdk::RGBA;
     use std::collections::BTreeSet;
 
     const STYLE: &str = include_str!("style.css");
@@ -716,5 +778,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// GTK's own light theme has dark text, and libadwaita's text is black at
+    /// 80%: both are light themes. Catppuccin Mocha's light text is a dark one.
+    #[test]
+    fn test_dark_text_means_a_light_theme() {
+        assert!(light_theme(RGBA::new(0.180, 0.204, 0.212, 1.0)));
+        assert!(light_theme(RGBA::new(0.0, 0.0, 0.0, 0.8)));
+        assert!(!light_theme(RGBA::new(0.937, 0.945, 0.961, 1.0)));
     }
 }

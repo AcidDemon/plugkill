@@ -82,11 +82,17 @@ Context=Status
 
 /// The icon for `state`. A pending kill alternates between two icons; every
 /// other state ignores `blink_on`. A dry run shares the learning icon because
-/// both mean the same thing for the machine: watched, never killed.
+/// both mean the same thing for the machine: watched, never killed. An open
+/// pairing window, a degraded bus and a daemon still starting share it too:
+/// running, but a change is not killed for on every bus.
 pub fn icon_name(state: &TrayState, blink_on: bool) -> &'static str {
     match state {
         TrayState::Armed => "plugkill-armed-symbolic",
-        TrayState::Learning | TrayState::DryRun => "plugkill-learning-symbolic",
+        TrayState::Learning
+        | TrayState::DryRun
+        | TrayState::Pairing { .. }
+        | TrayState::Degraded { .. }
+        | TrayState::Starting => "plugkill-learning-symbolic",
         TrayState::Disarmed { .. } => "plugkill-disarmed-symbolic",
         TrayState::KillPending { .. } if blink_on => "plugkill-pending-blink-symbolic",
         TrayState::KillPending { .. } => "plugkill-pending-symbolic",
@@ -132,6 +138,11 @@ mod tests {
             },
             TrayState::DryRun,
             TrayState::Learning,
+            TrayState::Pairing { secs_left: 42 },
+            TrayState::Degraded {
+                buses: vec![("PCI", plugkill_core::ipc::BusState::MonitorOnly)],
+            },
+            TrayState::Starting,
             TrayState::Armed,
         ]
     }
