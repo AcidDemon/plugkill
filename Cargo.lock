@@ -1413,11 +1413,13 @@ dependencies = [
 name = "plugkill-relay"
 version = "0.2.0"
 dependencies = [
+ "assert_cmd",
  "base64",
  "clap",
  "ed25519-dalek",
  "env_logger",
  "hex",
+ "libc",
  "log",
  "plugkill-core",
  "rand",

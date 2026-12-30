@@ -331,6 +331,9 @@ window.plugkill-dashboard {
   background-color: #b9c1c9;
 }
 /* Same tie as above: .light .lamp would otherwise grey out every lit lamp. */
+.light .lamp.on {
+  background-color: #2ecc40;
+}
 /* The tree stem, and the rows it connects. Rows touch, so the row highlight
    carries the hover rather than a gap between cards. */
 .stem {
@@ -353,9 +356,6 @@ window.plugkill-dashboard {
 }
 .light .treerow:hover {
   background-color: rgba(16, 22, 28, 0.06);
-}
-.light .lamp.on {
-  background-color: #2ecc40;
 }
 .light .tile.off,
 .light .tile.off .tile-value {

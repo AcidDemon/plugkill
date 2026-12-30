@@ -191,6 +191,7 @@ mod tests {
                 watch_pci: true,
                 watch_display: true,
                 require_auth: true,
+                relay_socket: Some(PathBuf::from("/run/plugkill-relay/notify.sock")),
             },
             whitelist: WhitelistConfig {
                 devices: vec![

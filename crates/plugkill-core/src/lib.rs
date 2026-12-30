@@ -10,6 +10,7 @@ pub mod lid;
 pub mod network;
 pub mod pci;
 pub mod power;
+pub mod relay_notify;
 pub mod sdcard;
 pub mod state;
 pub mod sysfs;

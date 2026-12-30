@@ -1,13 +1,21 @@
 use log::{debug, error, info, warn};
+use nix::NixPath;
+use nix::dir::{Dir, OwningIter};
+use nix::errno::Errno;
+use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::signal::{SigSet, SigmaskHow};
+use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use plugkill_core::config::Config;
 use plugkill_core::error::Error;
-use std::ffi::OsStr;
+use plugkill_core::relay_notify;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path};
-use std::process::Command;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -27,12 +35,25 @@ const SHRED_BUF_SIZE: usize = 8192;
 /// Number of overwrite passes for file shredding.
 const SHRED_PASSES: u32 = 3;
 
+/// How many directory levels below a configured folder the shredder enters.
+/// The walk keeps one descriptor open per level, and a service may open 1024
+/// files by default.
+const MAX_SHRED_DEPTH: usize = 256;
+
 /// How long the power-off command may run before the escalation moves on.
 const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a killed child to exit before moving on.
+const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Set once a real (not dry-run) kill sequence has started. The panic hook
 /// reads it to choose between powering off and aborting.
 static KILL_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a real kill sequence has started. `status` reports it.
+pub(crate) fn kill_started() -> bool {
+    KILL_STARTED.load(Ordering::SeqCst)
+}
 
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
@@ -63,6 +84,8 @@ pub(crate) fn execute_kill_sequence(
 
         block_sleep();
     }
+
+    notify_relay(config, reason);
 
     info!("KILL SEQUENCE INITIATED: {reason}");
 
@@ -136,6 +159,27 @@ pub(crate) fn block_sleep_in_background<T: 'static>(
     }
 }
 
+/// Tell plugkill-relay that a kill is starting, so the peers hear of it before
+/// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
+/// on whatever the relay answers.
+fn notify_relay(config: &Config, reason: &str) {
+    let Some(socket) = &config.general.relay_socket else {
+        return;
+    };
+    match relay_notify::notify_kill(
+        socket,
+        reason,
+        config.general.dry_run,
+        relay_notify::NOTIFY_BUDGET,
+    ) {
+        Ok(answer @ relay_notify::Answer::NotSent) => {
+            error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
+        }
+        Ok(answer) => info!("plugkill-relay answered the kill notice: {answer}"),
+        Err(e) => error!("could not tell plugkill-relay about the kill, going on without it: {e}"),
+    }
+}
+
 /// Write kill event to log file.
 fn log_kill_event(config: &Config, reason: &str) {
     let log_path = &config.general.log_file;
@@ -174,11 +218,33 @@ fn chrono_free_timestamp() -> String {
     "[unknown time]".to_string()
 }
 
+/// Device and inode number: which file a stat call saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: libc::dev_t,
+    ino: libc::ino_t,
+}
+
+impl FileId {
+    fn of(st: &FileStat) -> Self {
+        FileId {
+            dev: st.st_dev,
+            ino: st.st_ino,
+        }
+    }
+}
+
+/// The `S_IFMT` bits of `st`: `libc::S_IFREG`, `libc::S_IFDIR`, ...
+fn file_type(st: &FileStat) -> libc::mode_t {
+    st.st_mode & libc::S_IFMT
+}
+
 /// Overwrite a file with random data, fsync, then unlink.
 ///
 /// Security notes:
-/// - Refuses to follow symlinks (uses symlink_metadata + O_NOFOLLOW equivalent)
-/// - Warns on hardlinked files (nlink > 1) but proceeds
+/// - Refuses to follow symlinks (lstat, then O_NOFOLLOW)
+/// - Overwrites only the file the lstat saw, see [`overwrite_open_file`]
+/// - Does not overwrite files with more than one hard link (nlink > 1)
 /// - Opens file once and reuses fd across passes to prevent TOCTOU
 /// - Not effective against COW/journaling filesystems; use full disk encryption
 fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
@@ -205,12 +271,17 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     debug!("shredding file: {}", path.display());
 
+    let st = lstat(path).map_err(|e| {
+        Error::Kill(format!(
+            "cannot stat file {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
+
     // A symlink is removed, never followed: the target is not what the config
     // named for destruction.
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|e| Error::Kill(format!("cannot stat file {}: {e}", path.display())))?;
-
-    if metadata.file_type().is_symlink() {
+    if file_type(&st) == libc::S_IFLNK {
         warn!(
             "refusing to shred symlink {} (would follow to target)",
             path.display()
@@ -223,46 +294,93 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
 
     // Opening a FIFO blocks until a reader appears, and writing to a device
     // node overwrites the device. Only regular files are overwritten.
-    let file_type = metadata.file_type();
-    if !file_type.is_file() && !file_type.is_dir() {
+    if !matches!(file_type(&st), libc::S_IFREG | libc::S_IFDIR) {
         fs::remove_file(path)
             .map_err(|e| Error::Kill(format!("cannot remove {}: {e}", path.display())))?;
         return Ok(());
     }
 
-    // Warn on hardlinked files
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            warn!(
-                "file {} has {} hardlinks, data may remain accessible via other links",
-                path.display(),
-                metadata.nlink()
-            );
-        }
-    }
-
-    let file_size = metadata.len() as usize;
-
-    if file_size == 0 {
-        fs::remove_file(path)
-            .map_err(|e| Error::Kill(format!("cannot remove file {}: {e}", path.display())))?;
-        return Ok(());
-    }
-
-    let mut urandom = File::open("/dev/urandom")
-        .map_err(|e| Error::Kill(format!("cannot open /dev/urandom: {e}")))?;
-
-    // One fd for every pass: reopening between passes would let the path be
-    // swapped for another file under us.
-    // If the path was swapped for a symlink or a FIFO since the stat above,
-    // fail instead of following it or blocking.
-    let mut file = open_for_shredding(path).map_err(|e| {
+    let mut file = open_for_shredding(None, path).map_err(|e| {
         Error::Kill(format!(
             "cannot open file for shredding {}: {e}",
             path.display()
         ))
     })?;
+    overwrite_open_file(&mut file, path, FileId::of(&st))?;
+    drop(file);
+
+    fs::remove_file(path)
+        .map_err(|e| Error::Kill(format!("cannot remove file {}: {e}", path.display())))?;
+
+    debug!("shredded and removed: {}", path.display());
+    Ok(())
+}
+
+/// Open `path`, relative to the directory `dir` if given, for writing without
+/// following a symlink or blocking on a FIFO.
+///
+/// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
+/// is being broken, where a blocking open would wait for the break. Retry
+/// until the lease is gone or `LEASE_BREAK_TIMEOUT` has passed.
+fn open_for_shredding<P: ?Sized + NixPath>(dir: Option<RawFd>, path: &P) -> io::Result<File> {
+    let flags = OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let deadline = Instant::now() + LEASE_BREAK_TIMEOUT;
+    loop {
+        match openat(dir, path, flags, Mode::empty()) {
+            // SAFETY: openat returned a new descriptor that nothing else owns.
+            Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
+            Err(Errno::EWOULDBLOCK) if Instant::now() < deadline => {
+                std::thread::sleep(LEASE_RETRY_INTERVAL);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Overwrite the open file `file` (`path`) with random data, `SHRED_PASSES`
+/// times with an fsync after each, up to the size it has now.
+///
+/// `expected` is the file the caller looked at before it opened `path`. The
+/// name can be pointed at another file between the look and the open, for
+/// example a hard link to a file outside the folder. If `file` is not
+/// `expected`, or not a regular file, nothing is written. A regular file with
+/// more than one hard link is not written either.
+fn overwrite_open_file(file: &mut File, path: &Path, expected: FileId) -> Result<(), Error> {
+    let st = fstat(file.as_raw_fd()).map_err(|e| {
+        Error::Kill(format!(
+            "cannot stat file {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
+
+    if FileId::of(&st) != expected {
+        error!(
+            "{} was replaced by another file before it was opened, removing it without overwriting",
+            path.display()
+        );
+        return Ok(());
+    }
+    if file_type(&st) != libc::S_IFREG {
+        return Ok(());
+    }
+
+    if st.st_nlink > 1 {
+        error!(
+            "{} has {} hard links, removing the name without overwriting because the data is reachable under another name",
+            path.display(),
+            st.st_nlink
+        );
+        return Ok(());
+    }
+
+    let file_size = usize::try_from(st.st_size).unwrap_or(0);
+    if file_size == 0 {
+        return Ok(());
+    }
+
+    let mut urandom = File::open("/dev/urandom")
+        .map_err(|e| Error::Kill(format!("cannot open /dev/urandom: {e}")))?;
 
     let mut buf = vec![0u8; SHRED_BUF_SIZE];
 
@@ -292,34 +410,7 @@ fn shred_file(path: &Path, dry_run: bool) -> Result<(), Error> {
             .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
     }
 
-    drop(file);
-
-    fs::remove_file(path)
-        .map_err(|e| Error::Kill(format!("cannot remove file {}: {e}", path.display())))?;
-
-    debug!("shredded and removed: {}", path.display());
     Ok(())
-}
-
-/// Open `path` for writing without following a symlink or blocking on a FIFO.
-///
-/// With O_NONBLOCK the open fails with EWOULDBLOCK while a lease on the file
-/// is being broken, where a blocking open would wait for the break. Retry
-/// until the lease is gone or `LEASE_BREAK_TIMEOUT` has passed.
-fn open_for_shredding(path: &Path) -> std::io::Result<File> {
-    let deadline = Instant::now() + LEASE_BREAK_TIMEOUT;
-    loop {
-        match OpenOptions::new()
-            .write(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-        {
-            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(LEASE_RETRY_INTERVAL);
-            }
-            result => return result,
-        }
-    }
 }
 
 /// Recursively shred all files in a directory, then remove the directory tree.
@@ -356,34 +447,229 @@ fn shred_directory(path: &Path, dry_run: bool) -> Result<(), Error> {
     }
 }
 
-/// Shred everything below the directory `path`, then remove it.
-/// `DirEntry::file_type` does not follow symlinks, so a link is handed to
-/// `shred_file`, which removes it without touching the target.
-fn shred_tree(path: &Path) -> Result<(), Error> {
-    let entries = fs::read_dir(path)
-        .map_err(|e| Error::Kill(format!("cannot read directory {}: {e}", path.display())))?;
+/// One open directory of the walk below a configured folder.
+struct Level {
+    entries: OwningIter,
+    /// Name in the directory one level up. Empty for the configured folder.
+    name: CString,
+    /// For log messages only. No call takes it.
+    path: PathBuf,
+}
 
-    for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                warn!("error reading directory entry in {}: {e}", path.display());
+/// Open the configured folder `path` as the first level of the walk.
+fn open_folder(path: &Path) -> Result<Level, Error> {
+    let dir =
+        Dir::open(path, OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, Mode::empty()).map_err(|e| {
+            Error::Kill(format!(
+                "cannot read directory {}: {}",
+                path.display(),
+                io::Error::from(e)
+            ))
+        })?;
+    Ok(Level {
+        entries: dir.into_iter(),
+        name: CString::default(),
+        path: path.to_path_buf(),
+    })
+}
+
+/// Shred everything below the directory `path`, then remove it.
+///
+/// Below `path` every step goes through the descriptor of the parent
+/// directory and the entry name, so an entry that is replaced by a symlink
+/// while the walk runs cannot lead it out of the folder.
+fn shred_tree(path: &Path) -> Result<(), Error> {
+    let mut levels = vec![open_folder(path)?];
+    walk(&mut levels);
+    fs::remove_dir(path)
+        .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
+}
+
+/// Shred everything below the bottom level of `levels`. A directory below it
+/// is pushed as a new level and removed when its entries are done. The bottom
+/// level is closed but not removed.
+fn walk(levels: &mut Vec<Level>) {
+    while let Some(level) = levels.last_mut() {
+        let entry = match level.entries.next() {
+            Some(Ok(entry)) => entry,
+            Some(Err(e)) => {
+                warn!(
+                    "error reading directory entry in {}: {}",
+                    level.path.display(),
+                    io::Error::from(e)
+                );
+                leave_level(levels);
+                continue;
+            }
+            None => {
+                leave_level(levels);
                 continue;
             }
         };
-
-        let entry_path = entry.path();
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if let Err(e) = shred_tree(&entry_path) {
-                error!("failed to shred subdirectory {}: {e}", entry_path.display());
-            }
-        } else if let Err(e) = shred_file(&entry_path, false) {
-            error!("failed to shred file {}: {e}", entry_path.display());
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            shred_entry(levels, name.to_owned());
         }
     }
+}
 
-    fs::remove_dir(path)
-        .map_err(|e| Error::Kill(format!("cannot remove directory {}: {e}", path.display())))
+/// Close the top level and remove its directory from the level below.
+fn leave_level(levels: &mut Vec<Level>) {
+    let Some(done) = levels.pop() else {
+        return;
+    };
+    drop(done.entries);
+    if let Some(parent) = levels.last()
+        && let Err(e) = unlinkat(
+            Some(parent.entries.as_raw_fd()),
+            done.name.as_c_str(),
+            UnlinkatFlags::RemoveDir,
+        )
+    {
+        error!(
+            "failed to shred subdirectory {}: cannot remove directory {}: {}",
+            done.path.display(),
+            done.path.display(),
+            io::Error::from(e)
+        );
+    }
+}
+
+/// Shred the entry `name` of the top level, or push it as a new level if it
+/// is a directory.
+fn shred_entry(levels: &mut Vec<Level>, name: CString) {
+    let Some(parent) = levels.last() else {
+        return;
+    };
+    let dir = parent.entries.as_raw_fd();
+    let path = parent.path.join(OsStr::from_bytes(name.to_bytes()));
+
+    let st = match fstatat(Some(dir), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(e) => {
+            error!(
+                "failed to shred file {}: cannot stat file {}: {}",
+                path.display(),
+                path.display(),
+                io::Error::from(e)
+            );
+            return;
+        }
+    };
+
+    let result = match file_type(&st) {
+        libc::S_IFDIR => {
+            enter_subdirectory(levels, name, path);
+            return;
+        }
+        libc::S_IFREG => shred_file_at(dir, &name, &path, FileId::of(&st)),
+        _ => remove_unopened(dir, &name, &path, &st),
+    };
+    if let Err(e) = result {
+        error!("failed to shred file {}: {e}", path.display());
+    }
+}
+
+/// Open the subdirectory `name` of the top level and push it as a new level.
+/// If it is no longer a directory, remove it without opening it.
+fn enter_subdirectory(levels: &mut Vec<Level>, name: CString, path: PathBuf) {
+    let Some(parent) = levels.last() else {
+        return;
+    };
+    let dir = parent.entries.as_raw_fd();
+
+    let depth = levels.len();
+    if depth > MAX_SHRED_DEPTH {
+        error!(
+            "not shredding directory {}: it is {depth} levels below the configured folder, the limit is {MAX_SHRED_DEPTH}",
+            path.display()
+        );
+        return;
+    }
+
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let error = match Dir::openat(Some(dir), name.as_c_str(), flags, Mode::empty()) {
+        Ok(subdir) => {
+            levels.push(Level {
+                entries: subdir.into_iter(),
+                name,
+                path,
+            });
+            return;
+        }
+        Err(e) => e,
+    };
+
+    match fstatat(Some(dir), name.as_c_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(st) if file_type(&st) != libc::S_IFDIR => {
+            if let Err(e) = remove_unopened(dir, &name, &path, &st) {
+                error!("failed to shred file {}: {e}", path.display());
+            }
+        }
+        _ => error!(
+            "failed to shred subdirectory {}: cannot read directory {}: {}",
+            path.display(),
+            path.display(),
+            io::Error::from(error)
+        ),
+    }
+}
+
+/// Shred the regular file `name` in the directory `dir`. `expected` is the
+/// file the fstatat on `name` saw.
+fn shred_file_at(dir: RawFd, name: &CStr, path: &Path, expected: FileId) -> Result<(), Error> {
+    debug!("shredding file: {}", path.display());
+
+    let mut file = match open_for_shredding(Some(dir), name) {
+        Ok(file) => file,
+        Err(e) => {
+            // Replaced by a symlink, FIFO, socket or device node since the
+            // fstatat: remove it without opening it.
+            return match fstatat(Some(dir), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                Ok(st) if !matches!(file_type(&st), libc::S_IFREG | libc::S_IFDIR) => {
+                    remove_unopened(dir, name, path, &st)
+                }
+                _ => Err(Error::Kill(format!(
+                    "cannot open file for shredding {}: {e}",
+                    path.display()
+                ))),
+            };
+        }
+    };
+    overwrite_open_file(&mut file, path, expected)?;
+    drop(file);
+
+    unlinkat(Some(dir), name, UnlinkatFlags::NoRemoveDir).map_err(|e| {
+        Error::Kill(format!(
+            "cannot remove file {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
+
+    debug!("shredded and removed: {}", path.display());
+    Ok(())
+}
+
+/// Remove the entry `name` of the directory `dir` without opening it. `st` is
+/// what fstatat saw there.
+fn remove_unopened(dir: RawFd, name: &CStr, path: &Path, st: &FileStat) -> Result<(), Error> {
+    let what = if file_type(st) == libc::S_IFLNK {
+        warn!(
+            "refusing to shred symlink {} (would follow to target)",
+            path.display()
+        );
+        "symlink "
+    } else {
+        ""
+    };
+    unlinkat(Some(dir), name, UnlinkatFlags::NoRemoveDir).map_err(|e| {
+        Error::Kill(format!(
+            "cannot remove {what}{}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })
 }
 
 /// Execute a command safely without shell interpolation.
@@ -418,7 +704,7 @@ fn execute_command(argv: &[String], dry_run: bool) -> Result<(), Error> {
                 argv[0]
             );
             let _ = child.kill();
-            let _ = child.wait();
+            reap_killed_child(&mut child);
             Ok(())
         }
         Err(e) => {
@@ -670,7 +956,7 @@ fn poweroff_command() -> Result<(), String> {
         Ok(Some(status)) => Err(format!("{cmd} exited with status: {status}")),
         Ok(None) => {
             let _ = child.kill();
-            let _ = child.wait();
+            reap_killed_child(&mut child);
             Err(format!(
                 "{cmd} timed out after {POWEROFF_COMMAND_TIMEOUT:?}"
             ))
@@ -750,6 +1036,12 @@ impl Drop for SignalsBlocked {
             error!("cannot restore the signal mask: {e}");
         }
     }
+}
+
+/// Wait a bounded time for a killed child; a child stuck in uninterruptible
+/// sleep would otherwise block the rest of the escalation.
+fn reap_killed_child(child: &mut Child) {
+    let _ = child.wait_timeout(REAP_TIMEOUT);
 }
 
 /// Trait extension for Child to add wait_timeout.
@@ -958,6 +1250,155 @@ mod tests {
         assert!(fs::symlink_metadata(&target).is_err());
     }
 
+    #[test]
+    fn test_entering_a_subdirectory_swapped_for_a_symlink_does_not_follow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        let link = folder.join("sub");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // The fstatat in the walk saw a directory "sub", which was replaced by
+        // the link before the walk entered it.
+        let mut levels = vec![open_folder(&folder).unwrap()];
+        enter_subdirectory(&mut levels, c"sub".to_owned(), link.clone());
+        walk(&mut levels);
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn test_shred_file_at_removes_a_symlink_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_file = dir.path().join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        let link = folder.join("entry");
+        std::os::unix::fs::symlink(&outside_file, &link).unwrap();
+        let folder_fd = File::open(&folder).unwrap();
+
+        // As if the fstatat had seen the outside file under this name, so
+        // only O_NOFOLLOW keeps it from being overwritten.
+        let expected = FileId::of(&lstat(&outside_file).unwrap());
+        shred_file_at(folder_fd.as_raw_fd(), c"entry", &link, expected).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn test_shred_file_at_removes_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let expected = FileId::of(&lstat(&fifo).unwrap());
+        let folder_fd = File::open(dir.path()).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shred_path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(shred_file_at(
+                folder_fd.as_raw_fd(),
+                c"fifo",
+                &shred_path,
+                expected,
+            ));
+        });
+
+        rx.recv_timeout(Duration::from_secs(1))
+            .expect("shred_file_at did not return within one second")
+            .unwrap();
+        assert!(fs::symlink_metadata(&fifo).is_err());
+    }
+
+    #[test]
+    fn test_overwrite_open_file_writes_nothing_to_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opened.txt");
+        fs::write(&path, "content before").unwrap();
+        let other = dir.path().join("other.txt");
+        fs::write(&other, "x").unwrap();
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let other_id = FileId::of(&lstat(&other).unwrap());
+        overwrite_open_file(&mut file, &path, other_id).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "content before");
+
+        let own_id = FileId::of(&lstat(&path).unwrap());
+        overwrite_open_file(&mut file, &path, own_id).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), b"content before");
+    }
+
+    #[test]
+    fn test_overwrite_open_file_leaves_file_with_second_hard_link_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.txt");
+        let other = dir.path().join("other-name.txt");
+        fs::write(&path, "content before").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let own_id = FileId::of(&lstat(&path).unwrap());
+        overwrite_open_file(&mut file, &path, own_id).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"content before");
+        assert_eq!(fs::read(&other).unwrap(), b"content before");
+    }
+
+    #[test]
+    fn test_overwrite_open_file_rewrites_second_hard_link_after_first_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.txt");
+        let other = dir.path().join("other-name.txt");
+        fs::write(&path, "content before").unwrap();
+        fs::hard_link(&path, &other).unwrap();
+        fs::remove_file(&path).unwrap();
+
+        let mut file = OpenOptions::new().write(true).open(&other).unwrap();
+        let own_id = FileId::of(&lstat(&other).unwrap());
+        overwrite_open_file(&mut file, &other, own_id).unwrap();
+
+        assert_ne!(fs::read(&other).unwrap(), b"content before");
+    }
+
+    #[test]
+    fn test_shred_directory_stops_at_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // The configured folder and 257 levels below it.
+        let mut levels = vec![dir.path().join("deep")];
+        for _ in 0..=MAX_SHRED_DEPTH {
+            let below = levels.last().unwrap().join("d");
+            levels.push(below);
+        }
+        assert_eq!(levels.len(), 258);
+        fs::create_dir_all(levels.last().unwrap()).unwrap();
+        for level in &levels {
+            fs::write(level.join("f"), "").unwrap();
+        }
+
+        // The folders above the one at the limit are not empty.
+        assert!(shred_directory(&levels[0], false).is_err());
+
+        for level in &levels[..=MAX_SHRED_DEPTH] {
+            assert!(fs::symlink_metadata(level.join("f")).is_err());
+        }
+        assert!(levels[MAX_SHRED_DEPTH + 1].join("f").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_shred_file_waits_for_lease_break() {
@@ -1025,6 +1466,25 @@ mod tests {
     }
 
     #[test]
+    fn test_reap_killed_child_stops_at_timeout() {
+        let mut running = Command::new("sleep").arg("30").spawn().unwrap();
+        let start = Instant::now();
+        reap_killed_child(&mut running);
+        let elapsed = start.elapsed();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(elapsed < REAP_TIMEOUT + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn test_reap_killed_child_reaps_exited_child() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let _ = child.kill();
+        reap_killed_child(&mut child);
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
     fn test_shred_directory_rejects_relative() {
         let err = shred_directory(Path::new("relative/dir"), false);
         assert!(err.is_err());
@@ -1074,6 +1534,79 @@ mod tests {
         );
     }
 
+    /// The relay hears of the kill before the sequence writes or destroys
+    /// anything, and in dry run the notice says so.
+    #[test]
+    fn test_kill_sequence_notifies_the_relay_first() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let log_file = dir.path().join("log").join("plugkill.log");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let log_seen = log_file.clone();
+        let relay = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let notice = relay_notify::read_notice(&stream).unwrap();
+            let log_written_yet = log_seen.exists();
+            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
+            Some((notice, log_written_yet))
+        });
+
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = log_file.clone();
+        config.general.relay_socket = Some(socket);
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+        );
+
+        let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
+        assert_eq!(notice.event, "kill");
+        assert_eq!(notice.reason, "usb");
+        assert!(notice.dry_run);
+        assert!(
+            !log_written_yet,
+            "the kill log was written before the notice"
+        );
+        assert!(log_file.exists());
+    }
+
+    /// No relay listening: the sequence carries on.
+    #[test]
+    fn test_kill_sequence_goes_on_without_a_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = dir.path().join("plugkill.log");
+        config.general.relay_socket = Some(dir.path().join("missing.sock"));
+
+        let start = std::time::Instant::now();
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+        );
+
+        assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
+        assert!(config.general.log_file.exists());
+    }
+
     #[test]
     fn test_melt_self_dry_run_removes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1086,6 +1619,15 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    /// For a dry-run kill, which never powers off.
+    struct NeverPowerOff;
+
+    impl PowerOff for NeverPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            panic!("a dry-run kill tried to power off: {method:?}");
+        }
     }
 
     /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
