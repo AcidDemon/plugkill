@@ -1,6 +1,6 @@
 use base64::prelude::*;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -132,25 +132,19 @@ impl FakePlugkill {
         let connections = Arc::new(AtomicUsize::new(0));
         let accepted = connections.clone();
         let handle = thread::spawn(move || {
+            let answer = serde_json::json!({
+                "ok": true,
+                "data": {"kill_started": true, "dry_run": false},
+            });
             while !stopped.load(Ordering::Relaxed) {
                 let Ok((stream, _)) = listener.accept() else {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
                 accepted.fetch_add(1, Ordering::SeqCst);
-                stream.set_nonblocking(false).unwrap();
+                let _ = stream.set_nonblocking(false);
                 let mut line = String::new();
-                BufReader::new(&stream).read_line(&mut line).unwrap();
-                let answer = match serde_json::from_str::<serde_json::Value>(&line).ok() {
-                    Some(req) if req["command"] == "kill" => {
-                        serde_json::json!({"ok": true, "data": {}})
-                    }
-                    Some(req) if req["command"] == "status" => serde_json::json!({
-                        "ok": true,
-                        "data": {"kill_started": true, "dry_run": false},
-                    }),
-                    _ => serde_json::json!({"ok": false, "error": "unknown"}),
-                };
+                let _ = BufReader::new(&stream).read_line(&mut line);
                 let _ = writeln!(&stream, "{answer}");
             }
         });
@@ -173,6 +167,33 @@ impl Drop for FakePlugkill {
             let _ = handle.join();
         }
     }
+}
+
+#[test]
+fn fake_plugkill_answers_any_request_and_keeps_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("plugkill.sock");
+    let fake = FakePlugkill::start(&socket);
+    let expected = serde_json::json!({
+        "ok": true,
+        "data": {"kill_started": true, "dry_run": false},
+    });
+    let ask = |bytes: &[u8]| {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream.write_all(bytes).unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        BufReader::new(&stream).read_line(&mut answer).unwrap();
+        serde_json::from_str::<serde_json::Value>(&answer).unwrap()
+    };
+
+    assert_eq!(ask(b"\xff\xfe not utf8 or json\n"), expected);
+    assert_eq!(ask(b"not json\n"), expected);
+    assert_eq!(
+        ask(b"{\"command\":\"kill\",\"reason\":\"test\"}\n"),
+        expected
+    );
+    assert_eq!(fake.connections(), 3);
 }
 
 fn peer_at(addr: std::net::SocketAddr) -> String {
