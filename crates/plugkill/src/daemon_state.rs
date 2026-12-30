@@ -594,6 +594,18 @@ impl Persist {
         if let Err(e) = persist::check_dir(dir, owner) {
             let why = format!("the state directory {} is not used: {e}", dir.display());
             error!("{why}; nothing is loaded or saved, a crash starts with a fresh baseline");
+            // Our own directory with only its mode wrong: a later start, once
+            // the mode is set back, must not load a state from before this run.
+            if matches!(e, persist::PersistError::OpenToOthers { .. }) {
+                for removed in [
+                    persist::remove_state(dir),
+                    persist::remove_start_record(dir),
+                ] {
+                    if let Err(e) = removed {
+                        error!("cannot remove the saved state in {}: {e}", dir.display());
+                    }
+                }
+            }
             return Self::off(why);
         }
         let boot_id = match boot_id {
@@ -1543,6 +1555,29 @@ mod tests {
             assert!(why.starts_with(NOT_SAVED), "{what}: {why}");
         }
         assert!(files_in(&real).is_empty(), "something was written");
+    }
+
+    /// A run that finds its directory loosened to 0755 removes the saved
+    /// state, so a start after the mode is set back loads nothing older.
+    #[test]
+    fn test_a_start_that_finds_the_directory_open_to_others_removes_the_saved_state() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        drop(parts);
+        assert_eq!(files_in(dir.path()), [START_FILE_NAME, STATE_FILE_NAME]);
+
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        let p = Persist::begin(dir.path(), uid, this_boot());
+        assert!(p.not_saved().is_some());
+        assert!(files_in(dir.path()).is_empty(), "the old state stayed");
+
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let mut next = Persist::begin(dir.path(), uid, this_boot());
+        assert!(next.load(BootInstant::now()).is_none());
+        assert_eq!(next.start, StartLoad::Fresh("no saved state".to_string()));
     }
 
     #[test]
