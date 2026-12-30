@@ -119,6 +119,9 @@ jobs:
       - name: Tests
         run: nix develop -c cargo test -p plugkill-gui
 
+      - name: NixOS module check
+        run: nix build .#checks.x86_64-linux.module
+
       # The devShell build exercises the crate; this one exercises the
       # packaging: wrapGAppsHook4, the sandboxed checkPhase, and the desktop
       # entry and icon that postInstall lays down.

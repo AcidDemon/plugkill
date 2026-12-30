@@ -80,6 +80,52 @@ impl NetworkSnapshot {
         }
         None
     }
+
+    /// The first interface that was up in the baseline and now reads Unknown
+    /// (`dormant`, `lowerlayerdown`, a failed read). It is not a link down,
+    /// but it is no proof the link came back either.
+    pub fn detect_link_unknown(&self, baseline: &NetworkSnapshot) -> Option<NetworkChange> {
+        baseline
+            .interfaces
+            .iter()
+            .filter(|&(_, &state)| state == LinkState::Up)
+            .find(|&(iface, _)| self.interfaces.get(iface) == Some(&LinkState::Unknown))
+            .map(|(iface, _)| NetworkChange {
+                interface: iface.clone(),
+                from: LinkState::Up,
+                to: LinkState::Unknown,
+            })
+    }
+
+    /// Mark as up, in this baseline, every interface that `current` reads up
+    /// and this baseline does not, so a later up to down is caught. Returns
+    /// their names, sorted.
+    pub fn adopt_links_up(&mut self, current: &NetworkSnapshot) -> Vec<String> {
+        let mut adopted: Vec<String> = current
+            .interfaces
+            .iter()
+            .filter(|&(iface, &state)| {
+                state == LinkState::Up && self.interfaces.get(iface) != Some(&LinkState::Up)
+            })
+            .map(|(iface, _)| iface.clone())
+            .collect();
+        adopted.sort();
+        for iface in &adopted {
+            self.interfaces.insert(iface.clone(), LinkState::Up);
+        }
+        adopted
+    }
+
+    /// Each configured interface that this snapshot does not show as up,
+    /// with its state, or `None` when it is missing (absent, misspelt, or not
+    /// a physical NIC). In config order.
+    pub fn configured_not_up(&self, configured: &[String]) -> Vec<(String, Option<LinkState>)> {
+        configured
+            .iter()
+            .map(|iface| (iface.clone(), self.interfaces.get(iface).copied()))
+            .filter(|(_, state)| *state != Some(LinkState::Up))
+            .collect()
+    }
 }
 
 /// Enumerate physical network interfaces and their link state.
@@ -349,6 +395,77 @@ mod tests {
 
         // Down → Down is not a violation (only Up → Down triggers)
         assert!(current.detect_link_down(&baseline).is_none());
+    }
+
+    #[test]
+    fn test_configured_not_up_names_missing_and_down_interfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        create_interface(dir.path(), "eth0", "up", true);
+        create_interface(dir.path(), "eth1", "down", true);
+        create_interface(dir.path(), "wlan0", "dormant", true);
+        let configured: Vec<String> = ["eth0", "eth1", "wlan0", "etho0"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let snapshot = enumerate_interfaces_from(dir.path(), &configured);
+
+        assert_eq!(
+            snapshot.configured_not_up(&configured),
+            vec![
+                ("eth1".to_string(), Some(LinkState::Down)),
+                ("wlan0".to_string(), Some(LinkState::Unknown)),
+                ("etho0".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_link_that_comes_up_after_the_baseline_is_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        create_interface(dir.path(), "eth0", "down", true);
+        let mut baseline = enumerate_interfaces_from(dir.path(), &[]);
+
+        fs::write(dir.path().join("eth0/operstate"), "up\n").unwrap();
+        create_interface(dir.path(), "eth1", "up", true);
+        let current = enumerate_interfaces_from(dir.path(), &[]);
+        assert_eq!(
+            baseline.adopt_links_up(&current),
+            vec!["eth0".to_string(), "eth1".to_string()]
+        );
+        assert!(
+            baseline.adopt_links_up(&current).is_empty(),
+            "a link already watched is not adopted again"
+        );
+
+        fs::write(dir.path().join("eth1/operstate"), "down\n").unwrap();
+        let current = enumerate_interfaces_from(dir.path(), &[]);
+        let change = current.detect_link_down(&baseline).expect("eth1 went down");
+        assert_eq!(change.interface, "eth1");
+    }
+
+    #[test]
+    fn test_detect_link_unknown() {
+        let baseline = NetworkSnapshot {
+            interfaces: HashMap::from([
+                ("eth0".to_string(), LinkState::Up),
+                ("eth1".to_string(), LinkState::Unknown),
+            ]),
+        };
+        let current = NetworkSnapshot {
+            interfaces: HashMap::from([
+                ("eth0".to_string(), LinkState::Unknown),
+                ("eth1".to_string(), LinkState::Unknown),
+            ]),
+        };
+
+        assert!(current.detect_link_down(&baseline).is_none());
+        let change = current
+            .detect_link_unknown(&baseline)
+            .expect("eth0 unknown");
+        assert_eq!(change.interface, "eth0");
+        assert_eq!(change.to, LinkState::Unknown);
+        assert!(baseline.detect_link_unknown(&baseline).is_none());
     }
 
     #[test]

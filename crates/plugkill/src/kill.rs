@@ -8,6 +8,7 @@ use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use plugkill_core::config::{Config, swap_target};
 use plugkill_core::error::Error;
+use plugkill_core::relay_notify;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -50,18 +51,26 @@ const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 /// reads it to choose between powering off and aborting.
 static KILL_STARTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether a real kill sequence has started. `status` reports it.
+pub(crate) fn kill_started() -> bool {
+    KILL_STARTED.load(Ordering::SeqCst)
+}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.
 ///
 /// `config_path` is the `--config` path this config was loaded from; `melt_self`
 /// removes that directory rather than a hardcoded one. `power` is
-/// [`SystemPowerOff`] everywhere but in tests.
+/// [`SystemPowerOff`] everywhere but in tests. `block_sleep` asks for a
+/// logind block inhibitor and must return at once; outside tests it is
+/// [`block_sleep_in_background`].
 pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
     reason: &str,
     power: &dyn PowerOff,
+    block_sleep: &dyn Fn(),
 ) {
     let dry_run = config.general.dry_run;
 
@@ -73,7 +82,11 @@ pub(crate) fn execute_kill_sequence(
         if let Err(e) = block_all_signals() {
             error!("cannot block signals for the kill sequence: {e}");
         }
+
+        block_sleep();
     }
+
+    notify_relay(config, reason);
 
     info!("KILL SEQUENCE INITIATED: {reason}");
 
@@ -123,6 +136,49 @@ pub(crate) fn execute_kill_sequence(
 
     info!("shutting down system");
     power_off(power)
+}
+
+/// Run `acquire` on a helper thread and return at once, so the kill sequence
+/// never waits on logind. A failure is logged and the sequence goes on
+/// without the inhibitor. One that is granted is never released: the
+/// sequence ends in power-off.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn block_sleep_in_background<T: 'static>(
+    acquire: impl FnOnce() -> Result<T, String> + Send + 'static,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("plugkill-block-sleep".into())
+        .spawn(move || match acquire() {
+            Ok(inhibitor) => {
+                info!("sleep is blocked until the kill sequence ends");
+                std::mem::forget(inhibitor);
+            }
+            Err(e) => warn!("cannot block sleep for the kill sequence: {e}"),
+        });
+    if let Err(e) = spawned {
+        warn!("cannot start a thread to block sleep for the kill sequence: {e}");
+    }
+}
+
+/// Tell plugkill-relay that a kill is starting, so the peers hear of it before
+/// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
+/// on whatever the relay answers.
+fn notify_relay(config: &Config, reason: &str) {
+    let Some(socket) = &config.general.relay_socket else {
+        return;
+    };
+    match relay_notify::notify_kill(
+        socket,
+        reason,
+        config.general.dry_run,
+        relay_notify::NOTIFY_BUDGET,
+    ) {
+        Ok(answer @ relay_notify::Answer::NotSent) => {
+            error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
+        }
+        Ok(answer) => info!("plugkill-relay answered the kill notice: {answer}"),
+        Err(e) => error!("could not tell plugkill-relay about the kill, going on without it: {e}"),
+    }
 }
 
 /// Write kill event to log file.
@@ -1068,22 +1124,27 @@ impl SignalsBlocked {
         }
     }
 
-    /// Sleep with the mask this guard replaced, then block every signal
-    /// again. A thread holding the guard takes signals only while it sleeps
-    /// here, and any thread it starts, a library's included, gets the full
-    /// mask.
+    #[cfg(test)]
     pub(crate) fn sleep_unblocked(&self, duration: Duration) {
+        self.unblocked(|| std::thread::sleep(duration));
+    }
+
+    /// Run `wait` with the mask this guard replaced, then block every signal
+    /// again. A thread holding the guard takes signals only while it waits
+    /// here, and any thread it starts, a library's included, gets the full
+    /// mask. `wait` must only wait: a thread it started would not.
+    pub(crate) fn unblocked<R>(&self, wait: impl FnOnce() -> R) -> R {
         let Some(old) = self.0 else {
-            std::thread::sleep(duration);
-            return;
+            return wait();
         };
         if let Err(e) = old.thread_set_mask() {
             error!("cannot restore the signal mask: {e}");
         }
-        std::thread::sleep(duration);
+        let out = wait();
         if let Err(e) = block_all_signals() {
             error!("cannot block signals again after sleeping: {e}");
         }
+        out
     }
 }
 
@@ -1884,6 +1945,81 @@ mod tests {
         );
     }
 
+    /// The relay hears of the kill before the sequence writes or destroys
+    /// anything, and in dry run the notice says so.
+    #[test]
+    fn test_kill_sequence_notifies_the_relay_first() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("notify.sock");
+        let log_file = dir.path().join("log").join("plugkill.log");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let log_seen = log_file.clone();
+        let relay = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if start.elapsed() < Duration::from_secs(2) => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let notice = relay_notify::read_notice(&stream).unwrap();
+            let log_written_yet = log_seen.exists();
+            relay_notify::write_reply(&stream, relay_notify::Answer::Logged).unwrap();
+            Some((notice, log_written_yet))
+        });
+
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = log_file.clone();
+        config.general.relay_socket = Some(socket);
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+            &|| (),
+        );
+
+        let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
+        assert_eq!(notice.event, "kill");
+        assert_eq!(notice.reason, "usb");
+        assert!(notice.dry_run);
+        assert!(
+            !log_written_yet,
+            "the kill log was written before the notice"
+        );
+        assert!(log_file.exists());
+    }
+
+    /// No relay listening: the sequence carries on.
+    #[test]
+    fn test_kill_sequence_goes_on_without_a_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = dir.path().join("plugkill.log");
+        config.general.relay_socket = Some(dir.path().join("missing.sock"));
+
+        let start = std::time::Instant::now();
+        execute_kill_sequence(
+            &config,
+            Path::new("/etc/plugkill/config.toml"),
+            "usb",
+            &NeverPowerOff,
+            &|| (),
+        );
+
+        assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
+        assert!(config.general.log_file.exists());
+    }
+
     #[test]
     fn test_melt_self_dry_run_removes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1896,6 +2032,15 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    /// For a dry-run kill, which never powers off.
+    struct NeverPowerOff;
+
+    impl PowerOff for NeverPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            panic!("a dry-run kill tried to power off: {method:?}");
+        }
     }
 
     /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
@@ -2031,6 +2176,7 @@ mod tests {
                 &dir.join("config.toml"),
                 "test violation",
                 &CheckingPowerOff,
+                &|| (),
             );
             unreachable!();
         }
@@ -2045,6 +2191,126 @@ mod tests {
         );
         let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
         assert!(log.contains("KILL: test violation"), "{log}");
+    }
+
+    /// Stands in for logind in the kill sequence: says what the sequence had
+    /// done when it asked, then starts one request that fails and one that
+    /// never returns.
+    fn checking_sleep_block(key: &Path) {
+        use nix::sys::signal::Signal;
+        let mask = SigSet::thread_get_mask().unwrap();
+        println!(
+            "sleep block asked: kill started: {}, SIGTERM blocked: {}, key present: {}",
+            KILL_STARTED.load(Ordering::SeqCst),
+            mask.contains(Signal::SIGTERM),
+            key.exists(),
+        );
+        block_sleep_in_background(|| Err::<(), _>("logind refused".to_string()));
+        let (never, hang) = std::sync::mpsc::channel::<()>();
+        std::mem::forget(never);
+        block_sleep_in_background(move || {
+            let _ = hang.recv();
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_the_kill_sequence_asks_for_a_sleep_block_before_destroying_anything() {
+        const NAME: &str =
+            "kill::tests::test_the_kill_sequence_asks_for_a_sleep_block_before_destroying_anything";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let key = dir.join("key");
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.do_sync = false;
+            config.destruction.files_to_remove = vec![key.clone()];
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &CheckingPowerOff,
+                &|| checking_sleep_block(&key),
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        fs::write(&key, b"secret").unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains(
+                "sleep block asked: kill started: true, SIGTERM blocked: true, key present: true"
+            ),
+            "{stdout}"
+        );
+        // A request that failed and one that never returned held nothing up.
+        assert!(!key.exists(), "the key was not shredded");
+        assert!(
+            stdout.contains("kill started: true, SIGHUP blocked: true"),
+            "{stdout}"
+        );
+    }
+
+    struct NoPowerOff;
+
+    impl PowerOff for NoPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            panic!("a dry run tried {method:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_dry_run_takes_no_sleep_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.dry_run = true;
+        config.general.log_file = dir.path().join("plugkill.log");
+        let asked = std::cell::Cell::new(0);
+        execute_kill_sequence(
+            &config,
+            &dir.path().join("config.toml"),
+            "test violation",
+            &NoPowerOff,
+            &|| asked.set(asked.get() + 1),
+        );
+        assert_eq!(asked.get(), 0);
+    }
+
+    /// The sequence goes on while logind keeps the request waiting.
+    #[test]
+    fn test_block_sleep_in_background_returns_while_the_request_hangs() {
+        let (started_tx, started) = std::sync::mpsc::channel::<()>();
+        let (release, hang) = std::sync::mpsc::channel::<()>();
+        block_sleep_in_background(move || {
+            started_tx.send(()).unwrap();
+            let _ = hang.recv();
+            Ok(())
+        });
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the request was never made");
+        drop(release);
+    }
+
+    #[test]
+    fn test_block_sleep_in_background_returns_when_the_request_fails() {
+        let (asked_tx, asked) = std::sync::mpsc::channel::<()>();
+        block_sleep_in_background(move || {
+            asked_tx.send(()).unwrap();
+            Err::<(), _>("logind refused".to_string())
+        });
+        asked
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the request was never made");
     }
 
     #[cfg(target_os = "linux")]

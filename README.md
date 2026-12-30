@@ -127,13 +127,13 @@ A reload applies:
 - The `watch_*` switches. A bus you turn off stops being checked and drops its baseline, and a bus you turn on gets a fresh baseline captured during the reload. If that capture fails, the daemon warns and leaves the bus unmonitored instead of exiting
 - The `[power]`, `[network]`, `[lid]`, `[pci]` and `[display]` sections, from the next poll onward
 - The `[destruction]` and `[commands]` sections, read when a kill fires
+- Lid monitoring switched on by a reload takes the logind sleep inhibitor, as the startup does, if the daemon does not hold one yet
 
 A reload does not:
 
 - Re-capture baselines for buses that were already being watched. Use `--arm` for that
 - Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Follow such a change with `--arm`
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
-- Acquire the logind sleep inhibitor. Lid monitoring switched on by a reload still sees the lid close, but plugkill only takes the inhibitor at startup, so restart the daemon if you need it to act before suspend
 - Change the control socket path, which comes from `--socket` and has no config key
 
 ## Tray and dashboard
@@ -386,6 +386,10 @@ The module runs plugkill as a hardened systemd service: restricted capabilities,
 
 It always passes `--socket-group`, set from `services.plugkill.socketGroup` (default `plugkill`). plugkill then chowns the socket to that group and sets it mode 0660, so the group is the intended way to reach the socket without root. The module ships `/run/plugkill` at mode 0755, so group members can traverse it and connect. The socket's own 0660 mode and group ownership are what restrict access.
 
+The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff`, `swapon` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon 120 s to stop.
+
+Each destruction path goes into `ReadWritePaths` with a `-` prefix, so a missing file does not stop the unit from starting. The parent directories stay read-only, so under this unit a shredded file is overwritten but its directory entry may remain, and a shredded folder is emptied but not removed. The unit runs with `PrivateTmp`, so a destruction path under `/tmp` or `/var/tmp` would name the daemon's own empty copy; the module refuses such a path at evaluation.
+
 Under the module, `melt_self` removes only the contents of the log directory: plugkill refuses to remove the config directory because the module passes a `/nix/store` config path, and it cannot remove its own binary because that is a read-only store path too.
 
 ### systemd on other distributions
@@ -413,18 +417,26 @@ After=multi-user.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/plugkill --config /etc/plugkill/config.toml --socket-group plugkill
-Restart=on-failure
+Restart=always
 RestartSec=5
 WatchdogSec=30
 NotifyAccess=main
 WatchdogSignal=SIGKILL
 LimitCORE=0
+TimeoutStopSec=120
+OOMScoreAdjust=-1000
+LimitNOFILE=4096
+LimitMEMLOCK=infinity
 RuntimeDirectory=plugkill
 RuntimeDirectoryMode=0755
 Environment=RUST_LOG=info
 
 ProtectSystem=strict
 ReadWritePaths=/var/log/plugkill /run/plugkill
+# One line per entry in files_to_remove, folders_to_remove and swap_device.
+# Keep the "-": without it the unit does not start once one of them is gone.
+# No paths under /tmp or /var/tmp: PrivateTmp gives the daemon its own empty copy.
+#ReadWritePaths=-/home/user/secrets.tar.gpg
 PrivateTmp=true
 NoNewPrivileges=true
 ProtectKernelTunables=true
@@ -508,6 +520,24 @@ Once a bus has a baseline, plugkill treats USB, Thunderbolt or SD card enumerati
 
 Power monitoring tracks AC and battery transitions, with a grace period and optional session lock detection through logind. Network monitoring watches operstate on physical NICs for link-down. Lid monitoring takes a sleep inhibitor so it has a window to act before the machine suspends.
 
+On Linux the daemon also listens for logind's suspend signal. A power, network or lid grace period that is counting down when the machine goes to sleep ends there and fires, because nothing can be checked while the machine sleeps. A suspend that no check saw before the machine slept still ends a pending grace period, at the first check after the resume. A lid that is first seen closed on the check after the signal fires too, because that lid close is what puts the machine to sleep. A power or network grace period that starts after the signal counts down as usual, because network managers take links down before a suspend. So with `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly ends in a kill at the resume: the network manager takes the link down before the machine sleeps, the grace period runs out during the sleep, and the check at the resume comes before the link is back. After a resume the daemon checks at once instead of waiting for the next poll. Once a kill has started, plugkill asks logind to block suspend, hibernate and logind's handling of the lid switch and the sleep keys, without waiting for the answer. The inhibitor is held until the machine is off. A dry run asks for none.
+
+With `watch_lid` on, plugkill holds its delay inhibitor the whole time, so every suspend of the machine waits the full `InhibitDelayMaxSec` before it sleeps. That is also all the time a kill gets that starts on the check before a suspend: logind waits for a delay inhibitor at most `InhibitDelayMaxSec`, 5 seconds by default, and then the machine sleeps. What is left of the kill sequence runs after the resume, and until then the keys stay in memory. If you need the whole sequence to run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`.
+
+## Relay
+
+`plugkill-relay` passes a kill on to other machines. When plugkill starts a kill, it tells the relay on `general.notify_socket`, and the relay sends a signed KILL over UDP to every peer in its config. A relay that gets a KILL from a peer starts the local kill and passes the KILL on. `plugkill-relay --default-config` prints a commented config. Set plugkill's `general.relay_socket` to the relay's `general.notify_socket`. The default is `/run/plugkill-relay/notify.sock` on Linux and `/var/run/plugkill-relay/notify.sock` on FreeBSD.
+
+The relay refuses to start unless at least one peer has an address, or `general.listen_only = true` allows a config without one. A peer that has an address still gets KILLs with `listen_only` set. An address is `host:port` with a port from 1 to 65535. IPv6 addresses are not supported yet. The relay looks up hostnames when it starts and again every minute, and a kill uses the last answer it got. Until a hostname has an answer, for example while the network comes up at boot, the relay tries again after 1 second and doubles the wait up to 5 seconds. It logs a hostname that does not resolve once a minute at most.
+
+Each peer has to reach this node's `listen_port` (UDP, default 7654). On NixOS set `services.plugkill-relay.openFirewall = true`, or open the port some other way. Without that, the default firewall drops every KILL. `ss -ulnp | grep 7654` on a peer shows whether its relay listens. `plugkill-relay --trigger test` sends a real KILL to every peer in the config and also starts the kill on the machine it runs on. A relay that is not in dry-run mode starts the full kill on its machine and passes the KILL on to all of its own peers, and they do the same. The KILL can come back to this node too. One relay left out of dry-run mode can therefore start the kill on every machine in the mesh. To check that the KILLs get through, first put every relay in the mesh in dry-run mode, this node's included: stop its relay service and run `plugkill-relay --dry-run` instead, or set `services.plugkill-relay.dryRun = true` on NixOS. A relay in dry-run mode answers a KILL but neither acts on it nor passes it on. Then run `plugkill-relay --trigger test --peers-only` on this node. It lists each peer as `ACKed` or `timed out`.
+
+`plugkill-relay --trigger REASON` sends the KILL to every peer and then starts the kill on the machine it runs on. It asks plugkill over `plugkill_socket`. If plugkill is not running, refuses the kill (as in learn mode), runs in dry run or does not start the kill in time, the command powers the machine off directly, without the kill sequence. A relay service in dry-run mode on the same machine does not change that. Before it sends, the command waits up to 1 second until the hostnames of its peers have an answer. A peer whose hostname has no answer by then gets the KILL on a retry, once there is an answer. When the command powers the machine off directly, there is no retry, and that peer gets no KILL. A peer that does not answer gets the KILL again until it does or until `retry_deadline_secs` (default 30) have passed. The command waits that long, and then exits non-zero. It also exits non-zero when no peer has an address.
+
+`plugkill-relay --trigger REASON --peers-only` sends the KILL to the peers and does not ask plugkill. In a mesh of three or more a peer can still pass the KILL back to this machine, and its relay then starts the kill. Only a relay that is stopped or in dry-run mode keeps this machine up for certain.
+
+`plugkill-relay --trigger REASON --dry-run` sends nothing and starts nothing.
+
 ## Platform support
 
 | Platform | Architecture | Status |
@@ -518,7 +548,7 @@ Power monitoring tracks AC and battery transitions, with a grace period and opti
 
 One codebase, hardware backend picked at compile time. Linux reads sysfs, asks logind about session lock and lid state, and shuts down through `reboot(2)`. FreeBSD reads USB through libusb, AC through `hw.acpi.acline`, link state through the `SIOCGIFMEDIA` ioctl, PCI through `pciconf -l`, lid and display through devd events, and shuts down through `reboot(RB_POWEROFF)`.
 
-Three things are missing on FreeBSD. Thunderbolt monitoring is unavailable, because there is no per-device `unique_id` to enumerate; the bus reports nothing, warns once, and `watch_thunderbolt` does nothing. `require_locked` depends on logind, so lock state always reads as unknown. And display monitoring has no connector identity: FreeBSD reports DRM hotplug through devd without naming the connector, so plugkill can tell that the display topology changed but not which connector moved or which monitor is attached.
+Four things are missing on FreeBSD. Thunderbolt monitoring is unavailable, because there is no per-device `unique_id` to enumerate; the bus reports nothing, warns once, and `watch_thunderbolt` does nothing. `require_locked` depends on logind, so lock state always reads as unknown. Display monitoring has no connector identity: FreeBSD reports DRM hotplug through devd without naming the connector, so plugkill can tell that the display topology changed but not which connector moved or which monitor is attached. And there is no logind, so plugkill takes no sleep inhibitor, does not see a suspend coming and cannot block one during a kill. `hw.acpi.lid_switch_state=NONE` keeps a lid close from suspending the machine, but a suspend started any other way freezes the daemon, a running kill included.
 
 plugkill does not talk to polkit on FreeBSD, whatever the ports tree has installed: the authorization check is compiled Linux-only, and the FreeBSD peer-credentials sockopt carries no pid to identify the caller with. So with `require_auth` on, every non-root disarm, learn, reload and allowance is refused there. That is the documented fallback rather than a bug. Run those as root on FreeBSD, or leave `require_auth` off.
 
