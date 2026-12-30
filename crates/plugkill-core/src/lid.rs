@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "linux", test))]
 use log::warn;
+#[cfg(target_os = "linux")]
+use log::{debug, info};
 use std::fmt;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
@@ -51,16 +53,33 @@ pub fn read_lid_state() -> LidState {
 #[cfg(target_os = "linux")]
 pub(crate) const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How often a read that keeps timing out is logged.
+/// How often a read that keeps timing out, or another warning that keeps
+/// coming, is logged.
 #[cfg(any(target_os = "linux", test))]
 const TIMEOUT_WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether a warning limited to one per `TIMEOUT_WARN_EVERY` may be logged
+/// at `now`. If so, `last` is set to `now`.
+#[cfg(any(target_os = "linux", test))]
+fn warn_due(last: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY);
+    if due {
+        *last = Some(now);
+    }
+    due
+}
 
 /// A system bus connection whose method calls fail after `LOGIND_TIMEOUT`.
 /// zbus waits for a reply forever unless told otherwise.
 #[cfg(target_os = "linux")]
 pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
+    logind_connection_within(LOGIND_TIMEOUT)
+}
+
+#[cfg(target_os = "linux")]
+fn logind_connection_within(timeout: Duration) -> zbus::Result<zbus::blocking::Connection> {
     zbus::blocking::connection::Builder::system()?
-        .method_timeout(LOGIND_TIMEOUT)
+        .method_timeout(timeout)
         .build()
 }
 
@@ -79,6 +98,8 @@ pub(crate) fn logind_connection() -> zbus::Result<zbus::blocking::Connection> {
 #[cfg(any(target_os = "linux", test))]
 pub(crate) struct BoundedRead {
     what: &'static str,
+    /// What the caller does without an answer, for the warning.
+    fallback: &'static str,
     timeout: Duration,
     /// The `finished` flags of reads that timed out and may still be running.
     stuck: Mutex<Vec<Arc<AtomicBool>>>,
@@ -88,8 +109,17 @@ pub(crate) struct BoundedRead {
 #[cfg(any(target_os = "linux", test))]
 impl BoundedRead {
     pub(crate) const fn new(what: &'static str, timeout: Duration) -> Self {
+        Self::with_fallback(what, "reading it as unknown", timeout)
+    }
+
+    pub(crate) const fn with_fallback(
+        what: &'static str,
+        fallback: &'static str,
+        timeout: Duration,
+    ) -> Self {
         Self {
             what,
+            fallback,
             timeout,
             stuck: Mutex::new(Vec::new()),
             last_warn: Mutex::new(None),
@@ -148,10 +178,8 @@ impl BoundedRead {
             .last_warn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        if last.is_none_or(|t| now.duration_since(t) >= TIMEOUT_WARN_EVERY) {
-            *last = Some(now);
-            warn!("{}: {why}, reading it as unknown", self.what);
+        if warn_due(&mut last, Instant::now()) {
+            warn!("{}: {why}, {}", self.what, self.fallback);
         }
     }
 }
@@ -250,12 +278,14 @@ pub(crate) fn read_lid_state_from_proc(path: &Path) -> LidState {
 /// Acquire a sleep inhibitor so plugkill gets a window to act before suspend.
 ///
 /// The returned `OwnedFd` holds the inhibitor; dropping it releases the lock.
+/// The whole request, connecting to the bus included, gets `LOGIND_TIMEOUT`;
+/// without an answer by then the caller goes on without the inhibitor.
 /// FreeBSD has no logind inhibitor, so it returns `None` and relies on
 /// `hw.acpi.lid_switch_state=NONE` keeping the machine awake instead.
 pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
     #[cfg(target_os = "linux")]
     {
-        acquire_sleep_inhibitor_linux()
+        acquire_within(&INHIBITOR_DBUS, acquire_sleep_inhibitor_linux)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -264,49 +294,335 @@ pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
 }
 
 #[cfg(target_os = "linux")]
+static INHIBITOR_DBUS: BoundedRead = BoundedRead::with_fallback(
+    "sleep inhibitor from logind",
+    "going on without it",
+    LOGIND_TIMEOUT,
+);
+
+/// The acquisition's result if it comes within the bound's timeout. One that
+/// comes later is dropped on the worker thread, which releases it.
+#[cfg(any(target_os = "linux", test))]
+fn acquire_within<T: Send + 'static>(
+    bound: &BoundedRead,
+    acquire: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    bound.run(acquire).flatten()
+}
+
+#[cfg(target_os = "linux")]
 fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::OwnedFd;
-    use zbus::zvariant::OwnedFd as ZbusFd;
-
-    let conn = match logind_connection() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("failed to connect to system D-Bus for sleep inhibitor: {e}");
-            return None;
-        }
-    };
-
-    // Inhibit sleep so plugkill gets a window to act before lid-triggered suspend.
     // "delay" mode is only valid for "shutdown" and "sleep", not "handle-lid-switch".
-    let reply = conn.call_method(
-        Some("org.freedesktop.login1"),
-        "/org/freedesktop/login1",
-        Some("org.freedesktop.login1.Manager"),
-        "Inhibit",
-        &(
-            "sleep",
-            "plugkill",
-            "hardware kill-switch monitoring before suspend",
-            "delay",
-        ),
-    );
-
-    match reply {
-        Ok(r) => match r.body().deserialize::<ZbusFd>() {
-            Ok(fd) => {
-                let owned: OwnedFd = fd.into();
-                Some(owned)
-            }
-            Err(e) => {
-                warn!("failed to deserialize sleep inhibitor fd: {e}");
-                None
-            }
-        },
+    match inhibit(
+        LOGIND_TIMEOUT,
+        "sleep",
+        "hardware kill-switch monitoring before suspend",
+        "delay",
+    ) {
+        Ok(fd) => Some(fd),
         Err(e) => {
             warn!("failed to acquire sleep inhibitor: {e}");
             None
         }
     }
+}
+
+/// What the kill sequence blocks: suspend and hibernate, and logind acting
+/// on the lid switch and the sleep keys. Not shutdown, which the sequence
+/// ends in.
+#[cfg(target_os = "linux")]
+const KILL_BLOCKS: &str = "sleep:handle-lid-switch:handle-suspend-key:handle-hibernate-key";
+
+/// How long logind may take to answer the kill sequence's request.
+#[cfg(target_os = "linux")]
+const BLOCK_SLEEP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Take a logind `block` inhibitor for the kill sequence, so the machine
+/// cannot be put to sleep with the sequence halfway. Waits for logind's
+/// answer, so call it from a thread the sequence does not wait on.
+#[cfg(target_os = "linux")]
+pub fn block_sleep() -> Result<std::os::fd::OwnedFd, String> {
+    inhibit(
+        BLOCK_SLEEP_TIMEOUT,
+        KILL_BLOCKS,
+        "kill sequence running",
+        "block",
+    )
+}
+
+/// logind's `Inhibit` call. Each method call fails after `timeout`.
+#[cfg(target_os = "linux")]
+fn inhibit(
+    timeout: Duration,
+    what: &str,
+    why: &str,
+    mode: &str,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use zbus::zvariant::OwnedFd as ZbusFd;
+
+    let conn = logind_connection_within(timeout)
+        .map_err(|e| format!("cannot connect to the system D-Bus: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "Inhibit",
+            &(what, "plugkill", why, mode),
+        )
+        .map_err(|e| e.to_string())?;
+    let fd: ZbusFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("cannot read the inhibitor fd: {e}"))?;
+    Ok(fd.into())
+}
+
+/// How long the suspend watch waits before it connects again.
+#[cfg(target_os = "linux")]
+const SLEEP_WATCH_RETRY: Duration = Duration::from_secs(10);
+
+/// Start a thread that calls `on_event` for each logind `PrepareForSleep`
+/// signal: `true` just before the machine sleeps, `false` once it has
+/// resumed. The thread connects again when the bus goes away. FreeBSD has no
+/// logind, so nothing is started there.
+pub fn watch_sleep(on_event: impl Fn(bool) + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    {
+        let spawned = std::thread::Builder::new()
+            .name("plugkill-sleep".into())
+            .spawn(move || {
+                let warned = std::cell::Cell::new(false);
+                // Any local user can send spoofed signals in a loop.
+                let last_spoof_warn = std::cell::Cell::new(None);
+                let seen = |seen: Seen<'_>| match seen {
+                    Seen::Subscribed {
+                        signals,
+                        owners,
+                        logind,
+                    } => {
+                        info!("watching logind ({logind}) for suspend and resume");
+                        debug!("suspend watch: signals on {signals}, owner changes on {owners}");
+                        warned.set(false);
+                    }
+                    Seen::Ignored => {
+                        let mut last = last_spoof_warn.get();
+                        if warn_due(&mut last, Instant::now()) {
+                            warn!(
+                                "ignored a PrepareForSleep signal that logind did not send; more are logged at most once a minute"
+                            );
+                        }
+                        last_spoof_warn.set(last);
+                    }
+                };
+                loop {
+                    if let Err(e) = watch_sleep_on(&logind_connection, &on_event, &seen)
+                        && !warned.replace(true)
+                    {
+                        warn!("cannot watch logind for suspend and resume: {e}");
+                    }
+                    std::thread::sleep(SLEEP_WATCH_RETRY);
+                }
+            });
+        if let Err(e) = spawned {
+            warn!("cannot start the suspend watch thread: {e}");
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = on_event;
+}
+
+/// What the suspend watch reports besides the signals it believes.
+#[cfg(target_os = "linux")]
+enum Seen<'a> {
+    /// Subscribed to the `PrepareForSleep` signals of `logind`, the unique
+    /// name that owns org.freedesktop.login1. `signals` and `owners` are the
+    /// unique names of the watch's two connections.
+    Subscribed {
+        signals: &'a str,
+        owners: &'a str,
+        logind: &'a str,
+    },
+    /// A message on the signal subscription that `prepare_for_sleep` did not
+    /// believe.
+    Ignored,
+}
+
+#[cfg(target_os = "linux")]
+const LOGIND_NAME: &str = "org.freedesktop.login1";
+
+/// Changes of the owner of logind's name. zbus takes org.freedesktop.DBus
+/// for a unique name, so it drops a signal from any other sender before the
+/// queue. `logind_owner_change` checks the sender again.
+#[cfg(target_os = "linux")]
+const LOGIND_OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
+     path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',\
+     member='NameOwnerChanged',arg0='org.freedesktop.login1'";
+
+/// Pass each `PrepareForSleep` signal of logind on until a connection ends.
+///
+/// The subscription to the signal names logind's unique name as its sender,
+/// so zbus drops a signal from any other client before it reaches the queue.
+/// When logind's name changes owner, the watch subscribes again for the new
+/// owner. No method call is made while signals come in: zbus reads each
+/// connection on one thread, and a reply could wait behind a full queue.
+#[cfg(target_os = "linux")]
+fn watch_sleep_on(
+    connect: &dyn Fn() -> zbus::Result<zbus::blocking::Connection>,
+    on_event: &dyn Fn(bool),
+    seen: &dyn Fn(Seen<'_>),
+) -> zbus::Result<()> {
+    // Subscribed before the lookup, so no change between the two is missed.
+    let owners_conn = connect()?;
+    let mut owners =
+        zbus::blocking::MessageIterator::for_match_rule(LOGIND_OWNER_RULE, &owners_conn, None)?
+            .into_inner();
+    let mut logind = logind_owner(&connect()?)?;
+    loop {
+        let mut signals = match &logind {
+            Some(name) => {
+                let conn = connect()?;
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(name.as_str())?
+                    .path("/org/freedesktop/login1")?
+                    .interface("org.freedesktop.login1.Manager")?
+                    .member("PrepareForSleep")?
+                    .build();
+                let stream = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, None)?
+                    .into_inner();
+                let unique = |c: &zbus::blocking::Connection| {
+                    c.unique_name().map(|n| n.to_string()).unwrap_or_default()
+                };
+                seen(Seen::Subscribed {
+                    signals: &unique(&conn),
+                    owners: &unique(&owners_conn),
+                    logind: name,
+                });
+                Some(stream)
+            }
+            None => None,
+        };
+        loop {
+            match next_message(&mut owners, signals.as_mut()) {
+                Next::Owner(None) | Next::Signal(None) => return Ok(()),
+                Next::Owner(Some(msg)) => {
+                    if let Some(owner) = logind_owner_change(&msg?)
+                        && owner != logind
+                    {
+                        logind = owner;
+                        break;
+                    }
+                }
+                Next::Signal(Some(msg)) => {
+                    let logind = logind.as_deref().unwrap_or_default();
+                    match prepare_for_sleep(&msg?, logind) {
+                        Some(going) => on_event(going),
+                        None => seen(Seen::Ignored),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The unique name that owns logind's name, or `None` while nobody does.
+#[cfg(target_os = "linux")]
+fn logind_owner(conn: &zbus::blocking::Connection) -> zbus::Result<Option<String>> {
+    let reply = conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetNameOwner",
+        &(LOGIND_NAME,),
+    );
+    match reply {
+        Ok(reply) => Ok(Some(reply.body().deserialize()?)),
+        Err(zbus::Error::MethodError(name, _, _))
+            if name.as_str() == "org.freedesktop.DBus.Error.NameHasNoOwner" =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The new owner of logind's name if `msg` is a `NameOwnerChanged` for it
+/// that the bus itself sent: `Some(None)` when nobody owns it now. Only the
+/// bus daemon can send under the name org.freedesktop.DBus.
+#[cfg(target_os = "linux")]
+fn logind_owner_change(msg: &zbus::message::Message) -> Option<Option<String>> {
+    let header = msg.header();
+    if header.sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
+        || header.interface().map(|i| i.as_str()) != Some("org.freedesktop.DBus")
+        || header.member().map(|m| m.as_str()) != Some("NameOwnerChanged")
+    {
+        return None;
+    }
+    let (name, _old, new): (String, String, String) = msg.body().deserialize().ok()?;
+    (name == LOGIND_NAME).then(|| Some(new).filter(|n| !n.is_empty()))
+}
+
+#[cfg(target_os = "linux")]
+enum Next {
+    Owner(Option<zbus::Result<zbus::message::Message>>),
+    Signal(Option<zbus::Result<zbus::message::Message>>),
+}
+
+/// The next message on either stream, the sleep signals first. `None` in
+/// either means its connection has ended.
+#[cfg(target_os = "linux")]
+fn next_message(
+    owners: &mut zbus::MessageStream,
+    mut signals: Option<&mut zbus::MessageStream>,
+) -> Next {
+    use std::pin::Pin;
+    use std::task::Poll;
+    use zbus::export::futures_core::Stream;
+
+    block_on(std::future::poll_fn(|cx| {
+        if let Some(signals) = signals.as_deref_mut()
+            && let Poll::Ready(msg) = Pin::new(signals).poll_next(cx)
+        {
+            return Poll::Ready(Next::Signal(msg));
+        }
+        Pin::new(&mut *owners).poll_next(cx).map(Next::Owner)
+    }))
+}
+
+/// Runs `fut` on this thread until it is ready. zbus reads the socket on a
+/// thread of its own, so the waits here are only for its queues.
+#[cfg(target_os = "linux")]
+fn block_on<T>(fut: impl std::future::Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        if let std::task::Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+            return value;
+        }
+        std::thread::park();
+    }
+}
+
+/// The argument of a `PrepareForSleep` signal sent by `logind`, the unique
+/// bus name that owns org.freedesktop.login1. `None` for any other message.
+#[cfg(target_os = "linux")]
+fn prepare_for_sleep(msg: &zbus::message::Message, logind: &str) -> Option<bool> {
+    let header = msg.header();
+    if header.sender().map(|s| s.as_str()) != Some(logind)
+        || header.interface().map(|i| i.as_str()) != Some("org.freedesktop.login1.Manager")
+        || header.member().map(|m| m.as_str()) != Some("PrepareForSleep")
+    {
+        return None;
+    }
+    msg.body().deserialize::<bool>().ok()
 }
 
 /// Parse a devd event line for an ACPI lid notification.
@@ -570,6 +886,17 @@ mod tests {
         assert_eq!(BOUND.run(|| 7), Some(7));
     }
 
+    /// A flood of spoofed `PrepareForSleep` signals logs once a minute.
+    #[test]
+    fn test_a_repeated_warning_is_due_once_a_minute() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert!(warn_due(&mut last, t0));
+        assert!(!warn_due(&mut last, t0 + Duration::from_secs(59)));
+        assert!(warn_due(&mut last, t0 + TIMEOUT_WARN_EVERY));
+        assert!(!warn_due(&mut last, t0 + TIMEOUT_WARN_EVERY));
+    }
+
     #[test]
     fn test_parse_lid_devd_line() {
         assert_eq!(
@@ -586,5 +913,418 @@ mod tests {
             None
         );
         assert_eq!(parse_lid_devd_line("+uhub0 at ..."), None);
+    }
+
+    /// A logind that never answers the inhibitor request costs the caller
+    /// one timeout, and the caller goes on without an inhibitor.
+    #[test]
+    fn test_an_acquisition_that_never_returns_gives_none_within_the_timeout() {
+        static BOUND: BoundedRead =
+            BoundedRead::with_fallback("test inhibitor", "going on", Duration::from_millis(200));
+        let (release, blocked) = mpsc::channel::<()>();
+
+        let start = Instant::now();
+        let got = acquire_within(&BOUND, move || {
+            let _ = blocked.recv();
+            Some(7)
+        });
+        assert_eq!(got, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "gave up after {:?}",
+            start.elapsed()
+        );
+        drop(release);
+    }
+
+    /// Counts its drops, standing in for the inhibitor's fd.
+    struct Inhibitor(mpsc::Sender<()>);
+
+    impl Drop for Inhibitor {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    /// An inhibitor that logind hands over after the caller gave up is
+    /// released at once, not kept by a thread nobody waits for.
+    #[test]
+    fn test_an_inhibitor_that_comes_after_the_timeout_is_dropped() {
+        static BOUND: BoundedRead = BoundedRead::with_fallback(
+            "test late inhibitor",
+            "going on",
+            Duration::from_millis(200),
+        );
+        let (release, blocked) = mpsc::channel::<()>();
+        let (dropped_tx, dropped) = mpsc::channel::<()>();
+
+        let got = acquire_within(&BOUND, move || {
+            let _ = blocked.recv();
+            Some(Inhibitor(dropped_tx))
+        });
+        assert!(got.is_none());
+        assert!(dropped.try_recv().is_err(), "dropped before it was made");
+
+        drop(release);
+        dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the late inhibitor was kept");
+        assert!(
+            dropped.recv_timeout(Duration::from_secs(5)).is_err(),
+            "dropped twice"
+        );
+    }
+
+    #[test]
+    fn test_an_inhibitor_that_comes_in_time_is_handed_over() {
+        static BOUND: BoundedRead =
+            BoundedRead::with_fallback("test prompt inhibitor", "going on", Duration::from_secs(2));
+        let (dropped_tx, dropped) = mpsc::channel::<()>();
+        let got = acquire_within(&BOUND, move || Some(Inhibitor(dropped_tx)));
+        assert!(got.is_some());
+        assert!(
+            dropped.try_recv().is_err(),
+            "the caller's inhibitor was dropped"
+        );
+        drop(got);
+        assert!(dropped.try_recv().is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn sleep_signal(sender: &str, member: &str, going: bool) -> zbus::message::Message {
+        zbus::message::Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            member,
+        )
+        .unwrap()
+        .sender(sender)
+        .unwrap()
+        .build(&(going,))
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_prepare_for_sleep_is_believed_only_from_logind() {
+        let logind = ":1.4";
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForSleep", true), logind),
+            Some(true)
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForSleep", false), logind),
+            Some(false)
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(":1.99", "PrepareForSleep", true), logind),
+            None,
+            "another client sent it"
+        );
+        assert_eq!(
+            prepare_for_sleep(&sleep_signal(logind, "PrepareForShutdown", true), logind),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner_change(sender: &str, member: &str, name: &str, new: &str) -> zbus::message::Message {
+        zbus::message::Message::signal("/org/freedesktop/DBus", "org.freedesktop.DBus", member)
+            .unwrap()
+            .sender(sender)
+            .unwrap()
+            .build(&(name, ":1.4", new))
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_an_owner_change_is_believed_only_from_the_bus() {
+        let bus = "org.freedesktop.DBus";
+        assert_eq!(
+            logind_owner_change(&owner_change(bus, "NameOwnerChanged", LOGIND_NAME, ":1.9")),
+            Some(Some(":1.9".to_string()))
+        );
+        assert_eq!(
+            logind_owner_change(&owner_change(bus, "NameOwnerChanged", LOGIND_NAME, "")),
+            Some(None),
+            "nobody owns the name now"
+        );
+        assert_eq!(
+            logind_owner_change(&owner_change(
+                ":1.99",
+                "NameOwnerChanged",
+                LOGIND_NAME,
+                ":1.99"
+            )),
+            None,
+            "another client sent it"
+        );
+        assert_eq!(
+            logind_owner_change(&owner_change(
+                bus,
+                "NameOwnerChanged",
+                "org.example",
+                ":1.9"
+            )),
+            None
+        );
+        assert_eq!(
+            logind_owner_change(&owner_change(bus, "NameAcquired", LOGIND_NAME, ":1.9")),
+            None
+        );
+    }
+
+    /// A `dbus-daemon` of the test's own, on a socket in a temp directory.
+    /// It never touches the system bus or the session bus of the machine,
+    /// and it is stopped when the test drops it.
+    #[cfg(target_os = "linux")]
+    struct TestBus {
+        daemon: std::process::Child,
+        address: String,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestBus {
+        fn start() -> Self {
+            use std::io::BufRead;
+            use std::process::{Command, Stdio};
+
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+                    dir.path().join("bus").display()
+                ),
+            )
+            .unwrap();
+            let mut daemon = Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("the suspend watch tests need dbus-daemon on the PATH");
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            let address = address.trim().to_string();
+            assert!(!address.is_empty(), "dbus-daemon printed no address");
+            Self {
+                daemon,
+                address,
+                _dir: dir,
+            }
+        }
+
+        fn connect(&self) -> zbus::Result<zbus::blocking::Connection> {
+            connect_to(&self.address)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connect_to(address: &str) -> zbus::Result<zbus::blocking::Connection> {
+        zbus::blocking::connection::Builder::address(address)?
+            .method_timeout(LOGIND_TIMEOUT)
+            .build()
+    }
+
+    /// The suspend watch running on a thread against a `TestBus`, with what
+    /// it reports.
+    #[cfg(target_os = "linux")]
+    struct TestWatch {
+        events: mpsc::Receiver<bool>,
+        /// `(signals, owners, logind)` of each subscription.
+        subscribed: mpsc::Receiver<(String, String, String)>,
+        ignored: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl TestWatch {
+        /// Ends when the bus goes away.
+        fn start(bus: &TestBus) -> Self {
+            let address = bus.address.clone();
+            let (events_tx, events) = mpsc::channel();
+            let (subscribed_tx, subscribed) = mpsc::channel();
+            let ignored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = Arc::clone(&ignored);
+            std::thread::spawn(move || {
+                let _ = watch_sleep_on(
+                    &|| connect_to(&address),
+                    &|going| {
+                        let _ = events_tx.send(going);
+                    },
+                    &|seen| match seen {
+                        Seen::Subscribed {
+                            signals,
+                            owners,
+                            logind,
+                        } => {
+                            let _ = subscribed_tx.send((
+                                signals.to_string(),
+                                owners.to_string(),
+                                logind.to_string(),
+                            ));
+                        }
+                        Seen::Ignored => {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                    },
+                );
+            });
+            Self {
+                events,
+                subscribed,
+                ignored,
+            }
+        }
+
+        fn next_subscription(&self) -> (String, String, String) {
+            self.subscribed
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the watch did not subscribe")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unique_name(conn: &zbus::blocking::Connection) -> String {
+        conn.unique_name().unwrap().to_string()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_sleep_signal(conn: &zbus::blocking::Connection, to: Option<&str>, going: bool) {
+        conn.emit_signal(
+            to,
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "PrepareForSleep",
+            &(going,),
+        )
+        .unwrap();
+    }
+
+    /// Returns once the bus has handled every message `conn` sent before.
+    /// The bus handles the messages of one connection in order.
+    #[cfg(target_os = "linux")]
+    fn round_trip(conn: &zbus::blocking::Connection) {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetId",
+            &(),
+        )
+        .unwrap();
+    }
+
+    /// 200 fake `PrepareForSleep` signals sent straight to the watch do not
+    /// reach its queue, and 200 fake owner changes for logind's name do not
+    /// move it to another owner. The real signal comes through at once.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_flood_of_fake_sleep_signals_does_not_stop_the_watch() {
+        let bus = TestBus::start();
+        let logind = bus.connect().unwrap();
+        logind.request_name(LOGIND_NAME).unwrap();
+        let watch = TestWatch::start(&bus);
+        let (signals, owners, owner) = watch.next_subscription();
+        assert_eq!(owner, unique_name(&logind));
+
+        let fake = bus.connect().unwrap();
+        for _ in 0..200 {
+            send_sleep_signal(&fake, Some(&signals), true);
+            fake.emit_signal(
+                Some(owners.as_str()),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameOwnerChanged",
+                &(LOGIND_NAME, owner.as_str(), unique_name(&fake)),
+            )
+            .unwrap();
+        }
+        round_trip(&fake);
+
+        let sent = Instant::now();
+        send_sleep_signal(&logind, None, false);
+        let got = watch
+            .events
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the real signal did not come within 1 s");
+        assert!(sent.elapsed() < Duration::from_secs(1));
+        assert!(!got, "a fake signal came through");
+
+        assert_eq!(
+            watch.events.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "a fake signal came through"
+        );
+        assert_eq!(
+            watch.ignored.load(Ordering::SeqCst),
+            0,
+            "fake signals reached the queue"
+        );
+        assert_eq!(
+            watch.subscribed.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "the watch subscribed again"
+        );
+    }
+
+    /// logind's name changes owner. The watch follows the new owner, and a
+    /// signal sent under the old owner's unique name does not come through.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_watch_follows_a_new_owner_of_loginds_name() {
+        let bus = TestBus::start();
+        let old = bus.connect().unwrap();
+        old.request_name(LOGIND_NAME).unwrap();
+        let watch = TestWatch::start(&bus);
+        let (old_signals, _, owner) = watch.next_subscription();
+        assert_eq!(owner, unique_name(&old));
+
+        let new = bus.connect().unwrap();
+        assert!(old.release_name(LOGIND_NAME).unwrap());
+        new.request_name(LOGIND_NAME).unwrap();
+        let (signals, _, owner) = watch.next_subscription();
+        assert_eq!(owner, unique_name(&new));
+
+        send_sleep_signal(&old, None, true);
+        send_sleep_signal(&old, Some(&signals), true);
+        send_sleep_signal(&old, Some(&old_signals), true);
+        round_trip(&old);
+        send_sleep_signal(&new, None, false);
+        assert_eq!(
+            watch.events.recv_timeout(Duration::from_secs(1)),
+            Ok(false),
+            "the new owner's signal must come, and nothing before it"
+        );
+        assert_eq!(
+            watch.events.recv_timeout(Duration::from_millis(300)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
     }
 }
