@@ -1253,7 +1253,8 @@ impl ChildExt for std::process::Child {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
+    use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
     #[test]
@@ -1499,6 +1500,41 @@ mod tests {
             "not named in the config"
         );
         assert!(fs::symlink_metadata(&link).is_err());
+    }
+
+    #[test]
+    fn test_shred_file_at_removes_a_swapped_hard_link_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_file = dir.path().join("keep.txt");
+        fs::write(&outside_file, "not named in the config").unwrap();
+
+        let folder = dir.path().join("secrets");
+        fs::create_dir(&folder).unwrap();
+        let entry = folder.join("entry");
+        fs::hard_link(&outside_file, &entry).unwrap();
+        let folder_fd = File::open(&folder).unwrap();
+
+        let other = dir.path().join("other.txt");
+        fs::write(&other, "the file the look saw").unwrap();
+        let expected = FileId::of(&lstat(&other).unwrap());
+
+        // As if the fstatat had seen another regular file under this name,
+        // and the name was swapped for a hard link to the outside file.
+        shred_file_at(
+            folder_fd.as_raw_fd(),
+            c"entry",
+            &entry,
+            expected,
+            &mut LeaseBudget::new(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            "not named in the config"
+        );
+        assert_eq!(fs::metadata(&outside_file).unwrap().nlink(), 1);
+        assert!(fs::symlink_metadata(&entry).is_err());
     }
 
     #[test]
@@ -1759,9 +1795,15 @@ mod tests {
         fs::write(&other, "secret2").unwrap();
 
         let paused = Cell::new(Duration::ZERO);
+        let first = RefCell::new(None::<CString>);
         let mut budget = budget_with(
             |dir, path| {
-                if path == c"leased.txt" {
+                if first
+                    .borrow_mut()
+                    .get_or_insert_with(|| path.to_owned())
+                    .as_c_str()
+                    == path
+                {
                     Err(io::ErrorKind::WouldBlock.into())
                 } else {
                     open_for_shredding(dir, path)
@@ -1773,8 +1815,16 @@ mod tests {
         // The folder cannot be removed while the skipped file is in it.
         assert!(shred_directory(&folder, false, &mut budget).is_err());
 
-        assert_eq!(fs::read_to_string(&leased).unwrap(), "secret1");
-        assert!(fs::symlink_metadata(&other).is_err());
+        let skipped = folder.join(OsStr::from_bytes(
+            first.borrow().as_ref().unwrap().to_bytes(),
+        ));
+        let (walked_on, content) = if skipped == leased {
+            (&other, "secret1")
+        } else {
+            (&leased, "secret2")
+        };
+        assert_eq!(fs::read_to_string(&skipped).unwrap(), content);
+        assert!(fs::symlink_metadata(walked_on).is_err());
         assert_eq!(budget.left, Duration::ZERO);
     }
 
