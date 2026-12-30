@@ -3316,6 +3316,29 @@ mod tests {
         assert!(s.enforce_if_learn_expired(secs_from(BootInstant::now(), 600)));
     }
 
+    /// The new deadline replaces the old one whether it is later or earlier,
+    /// as for a second `disarm`.
+    #[test]
+    fn test_a_second_learn_sets_a_new_deadline() {
+        let st = state();
+        assert!(handle_learn(&st, Some(60), Some(1000)).ok);
+        assert!(handle_learn(&st, Some(600), Some(1000)).ok);
+        assert!(
+            !st.lock()
+                .unwrap()
+                .enforce_if_learn_expired(secs_from(BootInstant::now(), 61)),
+            "the longer learn kept the first deadline"
+        );
+
+        assert!(handle_learn(&st, Some(60), Some(1000)).ok);
+        assert!(
+            st.lock()
+                .unwrap()
+                .enforce_if_learn_expired(secs_from(BootInstant::now(), 60)),
+            "the shorter learn kept the longer deadline"
+        );
+    }
+
     /// The same suspend as for disarm: the hour runs on the boot clock.
     #[test]
     fn test_a_learn_mode_runs_out_across_a_suspend() {

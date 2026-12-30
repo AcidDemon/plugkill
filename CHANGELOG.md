@@ -19,17 +19,25 @@ change between minor versions, and any such change is listed here.
   `learn` takes an optional `timeout_secs` and `plugkill --learn` an
   optional number of seconds, both 3600 when left out, and a longer time is
   refused. When the time is up plugkill switches back to enforce mode and
-  logs a warning, and the next violation kills. The baselines do not change,
-  so a device plugged in during learning mode and still connected then is
-  such a violation. On Linux the time also runs out while the machine is
-  suspended. `status` reports the time left as `learn_remaining_secs`.
-  Learning mode started with `--learn-mode` has no limit, as before, and a
-  `learn` sent to it changes nothing.
+  logs a warning. The baselines do not change, so anything that still
+  differs from them then is a violation on the next poll, and kills: a
+  device plugged in or unplugged during learning mode, and on a bus
+  switched on with a policy other than `monitor`, AC power still unplugged,
+  a watched network link still down, the lid still closed, or a PCI or
+  display change. To change hardware, use disarm instead, which
+  re-captures the baselines when it ends. On Linux the time also runs out
+  while the machine is suspended. `status` reports the time left as
+  `learn_remaining_secs`. Learning mode started with `--learn-mode` has no
+  limit, as before, and a `learn` sent to it changes nothing.
 - NixOS module: `services.plugkill.requireAuth` is on by default. Every
   install that does not set it asks for a password for disarm, learn,
-  reload and allowing a device after its next rebuild. The module asserts
-  `security.polkit.enable` for it, so a system without polkit stops
-  building until it either sets `security.polkit.enable = true` or sets
+  reload and allowing a device after its next rebuild. With no polkit agent
+  in the session, from an ssh login that keeps its own session, or on a
+  kernel older than 6.5, a non-root caller is refused without a prompt;
+  root is never asked, so `sudo plugkill --disarm` keeps working. The
+  module asserts `security.polkit.enable` for it, so a system without
+  polkit stops building until it either sets
+  `security.polkit.enable = true` or sets
   `services.plugkill.requireAuth = false`, and the assertion message names
   both. The default in the config file, `require_auth = false`, has not
   changed, so a config file written by hand keeps its meaning.

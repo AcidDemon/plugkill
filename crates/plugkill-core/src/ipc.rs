@@ -693,11 +693,15 @@ mod tests {
         assert!(err.to_string().contains("reason"));
     }
 
-    /// The tray sends `learn` with no duration, `--learn 600` sends one.
+    /// The tray sends `learn` with no duration, `--learn` alone sends a null
+    /// one and `--learn 600` sends 600.
     #[test]
     fn test_learn_request_deserializes_with_and_without_a_duration() {
         let plain: Request = serde_json::from_str(r#"{"command":"learn"}"#).unwrap();
         assert!(matches!(plain, Request::Learn { timeout_secs: None }));
+        let null: Request =
+            serde_json::from_str(r#"{"command":"learn","timeout_secs":null}"#).unwrap();
+        assert!(matches!(null, Request::Learn { timeout_secs: None }));
         let timed: Request =
             serde_json::from_str(r#"{"command":"learn","timeout_secs":600}"#).unwrap();
         assert!(matches!(
