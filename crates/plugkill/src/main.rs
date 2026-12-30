@@ -2487,6 +2487,9 @@ fn protection_lowered(old: &config::Config, new: &config::Config) -> Vec<String>
             ));
         }
     }
+    if was.deadline_secs > 0 && now.deadline_secs == 0 {
+        lowered.push("reload switched the kill deadline off".to_string());
+    }
     if old.general.require_auth && !new.general.require_auth {
         lowered.push("reload switched require_auth off".to_string());
     }
@@ -4246,12 +4249,14 @@ mod tests {
         old.destruction.files_to_remove =
             vec![PathBuf::from("/srv/key"), PathBuf::from("/srv/log")];
         old.destruction.folders_to_remove = vec![PathBuf::from("/srv/vault")];
+        old.destruction.deadline_secs = 30;
         let mut new = old.clone();
         new.general.dry_run = true;
         new.general.watch_usb = false;
         new.power.policy = PowerPolicy::Monitor;
         new.destruction.files_to_remove.remove(0);
         new.destruction.folders_to_remove.clear();
+        new.destruction.deadline_secs = 0;
         new.general.require_auth = false;
 
         assert_eq!(
@@ -4262,12 +4267,28 @@ mod tests {
                 "reload changed the Power supply policy to monitor",
                 "reload removed /srv/key from destruction.files_to_remove",
                 "reload removed /srv/vault from destruction.folders_to_remove",
+                "reload switched the kill deadline off",
                 "reload switched require_auth off",
             ]
         );
         assert_eq!(protection_lowered(&old, &old.clone()), Vec::<String>::new());
         assert_eq!(protection_lowered(&new, &new.clone()), Vec::<String>::new());
         assert_eq!(protection_lowered(&new, &old), Vec::<String>::new());
+
+        let mut longer = old.clone();
+        longer.destruction.deadline_secs = 60;
+        assert_eq!(
+            protection_lowered(&old, &longer),
+            Vec::<String>::new(),
+            "a longer deadline is not a lowering"
+        );
+        let mut switched_on = new.clone();
+        switched_on.destruction.deadline_secs = 30;
+        assert_eq!(
+            protection_lowered(&new, &switched_on),
+            Vec::<String>::new(),
+            "switching the deadline on is not a lowering"
+        );
     }
 
     /// A drained kill has to reach the kill sequence, and it has to carry the

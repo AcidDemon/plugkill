@@ -185,8 +185,11 @@ pub(crate) fn execute_kill_sequence(
 ///
 /// On its way to the power-off it waits for no other thread, takes no lock
 /// and does not log, since a thread stuck in a log write holds the lock on
-/// standard error. It does not call sync() either, see [`escalate`]. It reads
-/// the boot clock, so on Linux a suspend during the kill counts towards the
+/// standard error. It tries [`DEADLINE_METHODS`] rather than the main thread's
+/// [`METHODS`], putting the command last so a `spawn` that blocks on a
+/// filesystem that has stopped answering cannot keep it from sysrq and
+/// reboot(2). It does not call sync() either, see [`escalate`]. It reads the
+/// boot clock, so on Linux a suspend during the kill counts towards the
 /// deadline.
 pub(crate) struct Deadline {
     due: Arc<OnceLock<BootInstant>>,
@@ -233,7 +236,7 @@ fn wait_for_deadline(due: &OnceLock<BootInstant>, power: &dyn PowerOff) -> ! {
         };
         let left = at.saturating_duration_since(BootInstant::now());
         if left.is_zero() {
-            escalate(power, false);
+            escalate(power, false, DEADLINE_METHODS);
         }
         std::thread::park_timeout(left.min(DEADLINE_CHECK_INTERVAL));
     }
@@ -1154,8 +1157,10 @@ fn melt_self(dry_run: bool, config_path: &Path) {
     }
 }
 
-/// One way of taking the machine down. [`METHODS`] lists them in the order
-/// [`power_off`] tries them.
+/// One way of taking the machine down. [`METHODS`] is the order [`power_off`]
+/// tries on the main thread; [`DEADLINE_METHODS`] is the order the deadline
+/// thread tries, with the command last because its `spawn` can block on a hung
+/// filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PowerOffMethod {
     /// reboot(2) asking for power-off.
@@ -1170,6 +1175,9 @@ pub(crate) enum PowerOffMethod {
     RebootAutoboot,
 }
 
+/// The order [`power_off`] tries methods on the main thread. The deadline
+/// thread uses [`DEADLINE_METHODS`] instead, with the command last so a
+/// `spawn` stuck on a hung filesystem hides no other method.
 #[cfg(target_os = "linux")]
 pub(crate) const METHODS: &[PowerOffMethod] = &[
     PowerOffMethod::RebootPowerOff,
@@ -1185,12 +1193,32 @@ pub(crate) const METHODS: &[PowerOffMethod] = &[
     PowerOffMethod::RebootAutoboot,
 ];
 
-/// What [`power_off`] calls into, so tests can stand in for reboot(2).
+/// The order the deadline thread tries methods. The methods that run no
+/// program come first and the command last, because `Command::spawn` waits
+/// for the child's `execve`: a lookup of the binary on a filesystem that has
+/// stopped answering blocks it for good.
+#[cfg(target_os = "linux")]
+pub(crate) const DEADLINE_METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::Sysrq,
+    PowerOffMethod::RebootAutoboot,
+    PowerOffMethod::Command,
+];
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) const DEADLINE_METHODS: &[PowerOffMethod] = &[
+    PowerOffMethod::RebootPowerOff,
+    PowerOffMethod::RebootAutoboot,
+    PowerOffMethod::Command,
+];
+
+/// What [`power_off`] and the deadline thread call into, so tests can stand in
+/// for reboot(2).
 pub(crate) trait PowerOff: Sync {
     /// Try one method. Any return means the machine is still running.
     fn attempt(&self, method: PowerOffMethod) -> Result<(), String>;
 
-    /// Wait between two rounds of [`METHODS`].
+    /// Wait between two rounds of the method list.
     fn pause(&self) {
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -1214,14 +1242,18 @@ impl PowerOff for SystemPowerOff {
 /// Take the machine down. Tries every method in [`METHODS`] in order, pauses,
 /// and starts again, for as long as the machine keeps running.
 pub(crate) fn power_off(power: &dyn PowerOff) -> ! {
-    escalate(power, true)
+    escalate(power, true, METHODS)
 }
 
-/// [`power_off`], logging each method when `log` is set. Never calls sync():
-/// a filesystem whose server has stopped answering would block it.
-fn escalate(power: &dyn PowerOff, log: bool) -> ! {
+/// Tries `methods` in order, pauses, and starts again, for as long as the
+/// machine keeps running, logging each method when `log` is set.
+/// [`power_off`] passes [`METHODS`] from the main thread; the deadline thread
+/// passes [`DEADLINE_METHODS`] without logging, where the command comes last
+/// so a `spawn` stuck on a hung filesystem hides no other method. Never calls
+/// sync(): a filesystem whose server has stopped answering would block it.
+fn escalate(power: &dyn PowerOff, log: bool, methods: &[PowerOffMethod]) -> ! {
     loop {
-        for &method in METHODS {
+        for &method in methods {
             if log {
                 info!("power-off: trying {method:?}");
             }
@@ -2536,6 +2568,114 @@ mod tests {
                 PowerOffMethod::RebootAutoboot,
             ]
         );
+    }
+
+    /// Every method fails. Records the calls and stops the loop after `rounds`
+    /// rounds.
+    struct AllFailingPowerOff {
+        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
+        pauses: std::sync::atomic::AtomicUsize,
+        rounds: usize,
+    }
+
+    impl PowerOff for AllFailingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            self.calls.lock().unwrap().push(method);
+            Err("refused".to_string())
+        }
+
+        fn pause(&self) {
+            if self.pauses.fetch_add(1, Ordering::SeqCst) + 1 == self.rounds {
+                std::panic::resume_unwind(Box::new(StopEscalation));
+            }
+        }
+    }
+
+    /// Runs the deadline thread's body with the deadline already due, and
+    /// returns the unwind its fake uses to stop it.
+    fn run_due_deadline(power: &dyn PowerOff) -> std::thread::Result<()> {
+        let due = OnceLock::new();
+        due.set(BootInstant::now()).unwrap();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wait_for_deadline(&due, power)
+        }))
+    }
+
+    #[test]
+    fn test_the_deadline_tries_every_method_in_its_own_order() {
+        let fake = AllFailingPowerOff {
+            calls: std::sync::Mutex::new(Vec::new()),
+            pauses: std::sync::atomic::AtomicUsize::new(0),
+            rounds: 3,
+        };
+        let out = run_due_deadline(&fake);
+        assert!(out.unwrap_err().downcast::<StopEscalation>().is_ok());
+
+        let expected: Vec<_> = DEADLINE_METHODS
+            .iter()
+            .copied()
+            .cycle()
+            .take(3 * DEADLINE_METHODS.len())
+            .collect();
+        assert_eq!(*fake.calls.lock().unwrap(), expected);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            DEADLINE_METHODS,
+            [
+                PowerOffMethod::RebootPowerOff,
+                PowerOffMethod::Sysrq,
+                PowerOffMethod::RebootAutoboot,
+                PowerOffMethod::Command,
+            ]
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(
+            DEADLINE_METHODS,
+            [
+                PowerOffMethod::RebootPowerOff,
+                PowerOffMethod::RebootAutoboot,
+                PowerOffMethod::Command,
+            ]
+        );
+    }
+
+    /// Every method fails; the command never returns.
+    struct HangingCommandPowerOff {
+        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
+    }
+
+    impl PowerOff for HangingCommandPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            self.calls.lock().unwrap().push(method);
+            if method == PowerOffMethod::Command {
+                std::panic::resume_unwind(Box::new(StopEscalation));
+            }
+            Err("refused".to_string())
+        }
+    }
+
+    #[test]
+    fn test_a_command_that_never_returns_hides_no_other_deadline_method() {
+        let fake = HangingCommandPowerOff {
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let out = run_due_deadline(&fake);
+        assert!(out.unwrap_err().downcast::<StopEscalation>().is_ok());
+
+        #[cfg(target_os = "linux")]
+        let expected = [
+            PowerOffMethod::RebootPowerOff,
+            PowerOffMethod::Sysrq,
+            PowerOffMethod::RebootAutoboot,
+            PowerOffMethod::Command,
+        ];
+        #[cfg(not(target_os = "linux"))]
+        let expected = [
+            PowerOffMethod::RebootPowerOff,
+            PowerOffMethod::RebootAutoboot,
+            PowerOffMethod::Command,
+        ];
+        assert_eq!(*fake.calls.lock().unwrap(), expected);
     }
 
     /// Environment variable naming the test a re-run of this binary is for.
