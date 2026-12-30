@@ -30,6 +30,26 @@ let
       ];
     };
 
+  # logind's InhibitDelayMaxSec as the module sets it, null when unset.
+  inhibitDelay =
+    extra: (evalWith extra).config.services.logind.settings.Login.InhibitDelayMaxSec or null;
+  lidOn = {
+    services.plugkill.settings.general.watch_lid = true;
+  };
+  lidOnSystem = evalWith lidOn;
+  delayLidOn = inhibitDelay lidOn;
+  delayLidOnDeadline60 = inhibitDelay {
+    imports = [ lidOn ];
+    services.plugkill.settings.destruction.deadline_secs = 60;
+  };
+  delayAdmin = inhibitDelay {
+    imports = [ lidOn ];
+    services.logind.settings.Login.InhibitDelayMaxSec = 120;
+  };
+  delayLidOff = inhibitDelay {
+    services.plugkill.settings.general.watch_lid = false;
+  };
+
   # Polkit on, because requireAuth is on by default and needs it.
   withDestruction =
     destruction:
@@ -96,6 +116,13 @@ let
     (expect (!(builtins.tryEval inTmp.config.system.build.toplevel.drvPath).success)
       "a system with a destruction path under /tmp still evaluates"
     )
+    (expect (delayLidOn == 35) "InhibitDelayMaxSec with watch_lid is ${toString delayLidOn}, not 35")
+    (expect (delayLidOnDeadline60 == 65) "InhibitDelayMaxSec with deadline_secs = 60 is ${toString delayLidOnDeadline60}, not 65")
+    (expect (delayAdmin == 120) "the admin's InhibitDelayMaxSec is replaced by ${toString delayAdmin}")
+    (expect (delayLidOff == null) "InhibitDelayMaxSec is set without watch_lid: ${toString delayLidOff}")
+    (expect (lib.hasInfix "InhibitDelayMaxSec=35"
+      (lidOnSystem.config.environment.etc."systemd/logind.conf".text)
+    ) "logind.conf lacks InhibitDelayMaxSec=35")
     (expect (failedAssertions authDefault == [ ])
       "requireAuth on its default fails with polkit on: ${toString (failedAssertions authDefault)}"
     )

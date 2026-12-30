@@ -327,6 +327,44 @@ fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
     }
 }
 
+/// logind's `InhibitDelayMaxUSec`, in microseconds: how long a suspend waits
+/// for a delay inhibitor to be given back. The whole read gets
+/// `LOGIND_TIMEOUT`. `None` when there is no answer by then, `Some(Err)`
+/// when logind answered with an error.
+#[cfg(target_os = "linux")]
+pub fn inhibit_delay_max_usec() -> Option<Result<u64, String>> {
+    INHIBIT_DELAY_DBUS.run(read_inhibit_delay_max_usec)
+}
+
+#[cfg(target_os = "linux")]
+static INHIBIT_DELAY_DBUS: BoundedRead = BoundedRead::with_fallback(
+    "InhibitDelayMaxUSec from logind",
+    "not comparing it with the kill deadline",
+    LOGIND_TIMEOUT,
+);
+
+#[cfg(target_os = "linux")]
+fn read_inhibit_delay_max_usec() -> Result<u64, String> {
+    use zbus::zvariant::OwnedValue;
+
+    let conn =
+        logind_connection().map_err(|e| format!("cannot connect to the system D-Bus: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.Manager", "InhibitDelayMaxUSec"),
+        )
+        .map_err(|e| e.to_string())?;
+    let value: OwnedValue = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("cannot read the reply: {e}"))?;
+    u64::try_from(value).map_err(|e| format!("not a number of microseconds: {e}"))
+}
+
 /// What the kill sequence blocks: suspend and hibernate, and logind acting
 /// on the lid switch and the sleep keys. Not shutdown, which the sequence
 /// ends in.
