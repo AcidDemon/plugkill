@@ -733,11 +733,8 @@ fn main() {
         let now = BootInstant::now();
         let (needs_rebaseline, is_armed, remote_kill) = {
             let mut st = daemon_state.lock().unwrap();
-            if !st.armed && st.is_disarm_expired(now) {
+            if st.rearm_if_expired(now) {
                 info!("disarm timeout expired, re-arming");
-                st.armed = true;
-                st.disarm_until = None;
-                st.rebaseline_pending = true;
             }
             // One warning per allowance as its deadline comes up, so the
             // journal says why the device is about to turn into a violation
