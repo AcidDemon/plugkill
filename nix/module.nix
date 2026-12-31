@@ -249,9 +249,11 @@ in
           ++ lib.optional cfg.dryRun "--dry-run");
         Restart = "always";
         RestartSec = 5;
-        # The daemon pings after every poll; a poll loop stuck for 30s is
-        # restarted instead of looking alive with nothing watching.
-        WatchdogSec = 30;
+        # The daemon pings after every poll; a poll loop stuck for the
+        # watchdog window is restarted instead of looking alive with nothing
+        # watching. The watchdog has to outlast the kill deadline, which
+        # counts from the arming after the last ping, so it is deadline + 30.
+        WatchdogSec = deadlineSecs + 30;
         NotifyAccess = "main";
         # The default SIGABRT would core dump the daemon's memory, config and
         # device lists included, to disk where melt_self does not reach.

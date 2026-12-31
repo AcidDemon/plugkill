@@ -1076,9 +1076,10 @@ const WATCHDOG_HOLD_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// hold, and if that is refused `WATCHDOG=1` and then `pause`, until a hold
 /// is accepted. Until then the pings keep the watchdog from running out.
 /// The thread logs, never the caller: the kill deadline is armed only after
-/// this returns, and a log write can block. A dry run sends nothing. Returns
-/// the thread, if one was started; the daemon does not join it, the process
-/// ends with the kill.
+/// this returns, and a log write can block. The thread warns only after its
+/// first resend, right before its first pause, so a hold accepted there logs
+/// only success. A dry run sends nothing. Returns the thread, if one was
+/// started; the daemon does not join it, the process ends with the kill.
 fn hold_watchdog_for_kill<S, P>(
     dry_run: bool,
     send_now: impl FnOnce(&[u8]) -> std::io::Result<()>,
@@ -1092,33 +1093,28 @@ where
     if dry_run {
         return None;
     }
-    let first = match send_now(WATCHDOG_HOLD_FOR_KILL) {
+    let reason = match send_now(WATCHDOG_HOLD_FOR_KILL) {
         Ok(()) => return None,
         Err(e) => e.to_string(),
     };
-    let reason = first.clone();
-    let spawned = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name(kill::WATCHDOG_HOLD_THREAD.into())
         .spawn(move || {
-            warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+            let mut warned = false;
             loop {
                 if send_waiting(WATCHDOG_HOLD_FOR_KILL).is_ok() {
                     info!("the systemd watchdog is extended for the kill");
                     return;
                 }
                 let _ = send_waiting(b"WATCHDOG=1");
+                if !warned {
+                    warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+                    warned = true;
+                }
                 pause();
             }
-        });
-    match spawned {
-        Ok(handle) => Some(handle),
-        Err(e) => {
-            warn!(
-                "cannot extend the systemd watchdog for the kill: {first}; no thread to retry: {e}"
-            );
-            None
-        }
-    }
+        })
+        .ok()
 }
 
 /// A core dump would put the config (shred list, kill commands) and device
@@ -2360,7 +2356,10 @@ fn handle_violation(
     let mut st = state.lock().unwrap();
     match st.mode {
         DaemonMode::Enforce => {
-            error!("{description}");
+            if config.general.dry_run {
+                // A real kill logs this after the deadline is armed.
+                error!("{description}");
+            }
             if bus == "power"
                 && config.power.policy == PowerPolicy::TriggerOnce
                 && !config.general.dry_run
@@ -5582,6 +5581,15 @@ mod tests {
             Vec::<String>::new(),
             "switching the deadline on is not a lowering"
         );
+        let mut sixty = old.clone();
+        sixty.destruction.deadline_secs = 60;
+        let mut thirty = old.clone();
+        thirty.destruction.deadline_secs = 30;
+        assert_eq!(
+            protection_lowered(&sixty, &thirty),
+            Vec::<String>::new(),
+            "a shorter deadline that stays on is not the deadline off"
+        );
     }
 
     #[test]
@@ -6854,9 +6862,11 @@ mod tests {
             let path = path.clone();
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let _ = tx.send(sd_notify(Some(path.as_os_str()), b"WATCHDOG=1", wait));
+                let start = Instant::now();
+                let result = sd_notify(Some(path.as_os_str()), b"WATCHDOG=1", wait);
+                let _ = tx.send((result, start.elapsed()));
             });
-            let result = rx
+            let (result, elapsed) = rx
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap_or_else(|_| panic!("sd_notify with a wait of {wait:?} kept waiting"));
             assert_eq!(
@@ -6864,7 +6874,222 @@ mod tests {
                 std::io::ErrorKind::WouldBlock,
                 "wait {wait:?}"
             );
+            if !wait.is_zero() {
+                assert!(
+                    elapsed >= Duration::from_millis(50),
+                    "sd_notify with a wait of {wait:?} returned after {elapsed:?}"
+                );
+            }
         }
+    }
+
+    /// One log record written while the test logger was installed.
+    #[derive(Clone, Debug)]
+    struct RecordedLog {
+        level: log::Level,
+        message: String,
+        armed: Option<bool>,
+    }
+
+    struct RecordingLog {
+        records: Arc<std::sync::Mutex<Vec<RecordedLog>>>,
+        deadline: Option<Arc<kill::Deadline>>,
+    }
+
+    impl log::Log for RecordingLog {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Info
+        }
+
+        fn log(&self, record: &log::Record) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            self.records.lock().unwrap().push(RecordedLog {
+                level: record.level(),
+                message: record.args().to_string(),
+                armed: self.deadline.as_ref().map(|d| d.is_armed()),
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    fn install_recording_log(
+        deadline: Option<Arc<kill::Deadline>>,
+    ) -> Arc<std::sync::Mutex<Vec<RecordedLog>>> {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        log::set_boxed_logger(Box::new(RecordingLog {
+            records: Arc::clone(&records),
+            deadline,
+        }))
+        .expect("no logger was set yet");
+        log::set_max_level(log::LevelFilter::Info);
+        records
+    }
+
+    struct StopUnwind;
+
+    struct UnwindPowerOff;
+
+    impl kill::PowerOff for UnwindPowerOff {
+        fn attempt(&self, _: kill::PowerOffMethod) -> Result<(), String> {
+            std::panic::resume_unwind(Box::new(StopUnwind));
+        }
+    }
+
+    static UNWIND_POWER_OFF: UnwindPowerOff = UnwindPowerOff;
+
+    /// A real kill writes no line after the decision to kill until the
+    /// deadline is armed, then logs the violation once at error.
+    #[test]
+    fn test_a_real_kill_logs_the_violation_only_after_arming_the_deadline() {
+        const NAME: &str =
+            "tests::test_a_real_kill_logs_the_violation_only_after_arming_the_deadline";
+        if let Some(dir) = child_dir(NAME) {
+            let deadline = Arc::new(kill::Deadline::start(&UNWIND_POWER_OFF).unwrap());
+            let records = install_recording_log(Some(Arc::clone(&deadline)));
+            let mut cfg = config::Config::default();
+            cfg.general.log_file = dir.join("plugkill.log");
+            cfg.destruction.do_sync = false;
+            assert!(cfg.destruction.files_to_remove.is_empty());
+            assert!(cfg.destruction.folders_to_remove.is_empty());
+            assert!(cfg.commands.kill_commands.is_empty());
+            assert!(!cfg.destruction.melt_self);
+            assert!(!cfg.destruction.do_wipe_swap);
+            let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+            let description = "USB VIOLATION: test stick removed";
+
+            assert!(handle_violation(&state, "usb", description, &cfg));
+            let before = records.lock().unwrap();
+            assert!(
+                before.is_empty(),
+                "a log line was written before the kill sequence: {before:?}"
+            );
+            drop(before);
+
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                kill::execute_kill_sequence(
+                    &cfg,
+                    &dir.join("config.toml"),
+                    description,
+                    &UNWIND_POWER_OFF,
+                    &|| (),
+                    Some(&deadline),
+                );
+            }));
+            assert!(out.is_err(), "the fake power-off must stop the sequence");
+
+            let records = records.lock().unwrap();
+            assert!(
+                records.iter().all(|r| r.armed == Some(true)),
+                "a log line was written before the deadline was armed: {records:?}"
+            );
+            let violations: Vec<_> = records
+                .iter()
+                .filter(|r| r.message.contains(description))
+                .collect();
+            assert_eq!(violations.len(), 1, "{records:?}");
+            assert_eq!(violations[0].level, log::Level::Error, "{records:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// A hold accepted at the first resend logs only success, with no warning
+    /// before that resend.
+    #[test]
+    fn test_a_hold_accepted_at_the_first_resend_logs_no_warning() {
+        const NAME: &str = "tests::test_a_hold_accepted_at_the_first_resend_logs_no_warning";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let thread = hold_watchdog_for_kill(
+                false,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                |_| Ok(()),
+                || panic!("a hold accepted at the first resend must not pause"),
+            )
+            .expect("a refused first hold must start the retry thread");
+            thread.join().unwrap();
+
+            let records = records.lock().unwrap();
+            let messages: Vec<_> = records
+                .iter()
+                .map(|r| (r.level, r.message.as_str()))
+                .collect();
+            assert_eq!(
+                messages,
+                [(
+                    log::Level::Info,
+                    "the systemd watchdog is extended for the kill"
+                )],
+                "{records:?}"
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// A hold refused at the first resend and accepted at the second logs the
+    /// warning once before the pause, then success.
+    #[test]
+    fn test_a_hold_refused_at_the_first_resend_logs_the_warning_once() {
+        const NAME: &str = "tests::test_a_hold_refused_at_the_first_resend_logs_the_warning_once";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let refused = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
+            let reason = refused().to_string();
+            let mut holds = 0;
+            let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+            let thread = hold_watchdog_for_kill(
+                false,
+                |_| Err(refused()),
+                move |message| {
+                    if message != WATCHDOG_HOLD_FOR_KILL {
+                        return Ok(());
+                    }
+                    holds += 1;
+                    if holds == 1 { Err(refused()) } else { Ok(()) }
+                },
+                move || pause_tx.send(()).unwrap(),
+            )
+            .expect("a refused hold must start the retry thread");
+            thread.join().unwrap();
+
+            let records = records.lock().unwrap();
+            let messages: Vec<_> = records
+                .iter()
+                .map(|r| (r.level, r.message.as_str()))
+                .collect();
+            let warning =
+                format!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+            assert_eq!(
+                messages,
+                [
+                    (log::Level::Warn, warning.as_str()),
+                    (
+                        log::Level::Info,
+                        "the systemd watchdog is extended for the kill"
+                    ),
+                ],
+                "{records:?}"
+            );
+            assert_eq!(pause_rx.iter().count(), 1);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
     }
 
     #[test]

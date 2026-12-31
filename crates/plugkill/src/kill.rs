@@ -133,7 +133,11 @@ pub(crate) fn execute_kill_sequence(
 
     notify_relay(config, reason);
 
-    info!("KILL SEQUENCE INITIATED: {reason}");
+    if dry_run {
+        info!("KILL SEQUENCE INITIATED: {reason}");
+    } else {
+        error!("KILL SEQUENCE INITIATED: {reason}");
+    }
 
     match (dry_run, deadline_secs, armed) {
         (true, 0, _) => info!("[DRY RUN] the kill deadline is off (deadline_secs = 0)"),
@@ -253,7 +257,7 @@ impl Deadline {
     }
 
     #[cfg(test)]
-    fn is_armed(&self) -> bool {
+    pub(crate) fn is_armed(&self) -> bool {
         self.due.get().is_some()
     }
 }
@@ -3609,7 +3613,9 @@ mod tests {
         }
     }
 
-    /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
+    /// Payload a fake unwinds with to stop an escalation: a fake's `pause` to
+    /// get out of [`power_off`], or its `attempt` to get out of
+    /// [`wait_for_deadline`].
     struct StopEscalation;
 
     /// Every method fails, except the command, which "succeeds" without the
@@ -3667,27 +3673,6 @@ mod tests {
         );
     }
 
-    /// Every method fails. Records the calls and stops the loop after `rounds`
-    /// rounds.
-    struct AllFailingPowerOff {
-        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
-        pauses: std::sync::atomic::AtomicUsize,
-        rounds: usize,
-    }
-
-    impl PowerOff for AllFailingPowerOff {
-        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
-            self.calls.lock().unwrap().push(method);
-            Err("refused".to_string())
-        }
-
-        fn pause(&self) {
-            if self.pauses.fetch_add(1, Ordering::SeqCst) + 1 == self.rounds {
-                std::panic::resume_unwind(Box::new(StopEscalation));
-            }
-        }
-    }
-
     /// Runs the deadline thread's body with the deadline already due, and
     /// returns the unwind its fake uses to stop it.
     fn run_due_deadline(power: &dyn PowerOff) -> std::thread::Result<()> {
@@ -3700,7 +3685,7 @@ mod tests {
 
     #[test]
     fn test_the_deadline_tries_every_method_in_its_own_order() {
-        let fake = AllFailingPowerOff {
+        let fake = FailingPowerOff {
             calls: std::sync::Mutex::new(Vec::new()),
             pauses: std::sync::atomic::AtomicUsize::new(0),
             rounds: 3,
