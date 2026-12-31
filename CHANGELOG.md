@@ -28,6 +28,11 @@ change between minor versions, and any such change is listed here.
   baseline of closed with policy `kill`. It comes at start, after new
   baselines, and on each reload while the check waits. A line at info
   says when AC is connected or the lid is opened and the check starts.
+- plugkill warns at startup and on reload when power is watched with
+  `trigger-once` or `ac-required` on a machine where it cannot see the
+  charger come out: a Linux machine with no mains supply, or a FreeBSD
+  machine without `hw.acpi.acline`. The power check never kills on such a
+  machine. That was true before, and nothing said so.
 - A warning at start and on reload when `do_wipe_swap` is on and
   `swap_device` does not exist or is a type of file the swap wipe refuses.
   It says "a kill that finds it like this wipes no swap", and the daemon
