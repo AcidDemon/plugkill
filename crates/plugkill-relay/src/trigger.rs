@@ -582,20 +582,32 @@ mod tests {
         assert!(!warn_if_daemon_dry_run(&live.path, false));
     }
 
-    /// `sleep` stands in for the power-off command, and a failed reboot(2)
-    /// for the real one.
+    /// `sh` running `sleep` stands in for the power-off command, and a failed
+    /// reboot(2) for the real one.
     #[test]
     fn a_power_off_command_that_hangs_is_killed_at_its_limit() {
         assert_eq!(POWEROFF_COMMAND_TIMEOUT, Duration::from_secs(5));
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
         let start = Instant::now();
         force_poweroff_with(
             || std::io::Error::other("fake reboot"),
-            ("sleep", &["30"]),
-            Duration::from_millis(200),
+            ("sh", &["-c", &script]),
+            Duration::from_millis(500),
         );
         let took = start.elapsed();
-        assert!(took >= Duration::from_millis(200), "{took:?}");
+        assert!(took >= Duration::from_millis(500), "{took:?}");
         assert!(took < Duration::from_secs(2), "{took:?}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // kill(0, 0) would ask about the test's own process group.
+        assert!(pid > 0, "{pid}");
+        // Killed and reaped: no process and no zombie has the pid any more.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
     }
 
     #[test]
