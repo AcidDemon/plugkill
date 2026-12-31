@@ -3470,6 +3470,7 @@ mod tests {
         };
         crate::poll_baselines(
             || Ok((undocked.clone(), HashMap::new())),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &st,

@@ -823,269 +823,45 @@ fn main() {
         }
     });
 
+    let readers = DeviceReaders {
+        capture_usb: Box::new(capture_usb_baseline),
+        enumerate_usb: Box::new(usb::enumerate_devices),
+        read_power: Box::new(power::read_power_state),
+        read_lid: Box::new(lid::read_lid_state),
+    };
+    let notify: Arc<NotifyFn> = Arc::new(sd_notify);
+    let kill_sequence = |config: &config::Config, description: &str, _dry_run: bool| {
+        kill::execute_kill_sequence(
+            config,
+            &cli.config,
+            description,
+            &kill::SystemPowerOff,
+            &block_sleep_for_kill,
+            deadline.as_ref(),
+        );
+    };
+
     // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
-        // One lock acquisition for everything this iteration reads off the
-        // shared state: the disarm-expiry re-arm, the learn-mode expiry, the
-        // re-baseline flag, the armed flag, and any kill a relay peer queued.
-        // handle_arm sets armed, disarm_until and rebaseline_pending together,
-        // so reading them in separate acquisitions can see an arm as armed
-        // with its re-baseline still pending and run one detection pass
-        // against the pre-disarm baseline. The learn-mode expiry sets enforce
-        // mode and the re-baseline flag together for the same reason. The
-        // guard drops here: capture_baselines below re-locks daemon_state for
-        // the power, network and lid baselines.
-        let now = BootInstant::now();
-        let (needs_rebaseline, is_armed, remote_kill) = {
-            let mut st = daemon_state.lock().unwrap();
-            if st.rearm_if_expired(now) {
-                info!("disarm timeout expired, re-arming");
-            }
-            if st.enforce_if_learn_expired(now) {
-                warn!("learning mode timeout expired: new baselines, then back to enforce mode");
-            }
-            // One warning per allowance as its deadline comes up, so the
-            // journal says why the device is about to turn into a violation
-            // before it does. Spec C2.
-            for (selector, left) in st.allowances.due_to_warn(now, EXPIRY_WARN_AHEAD) {
-                warn!(
-                    "allowance {selector} expires in {}s, the device will become a violation",
-                    left.as_secs()
-                );
-            }
-            // An expired allowance is dropped here rather than silently: the
-            // device it covered is still plugged in and becomes a violation on
-            // this very poll. Spec C2.
-            for gone in st.allowances.sweep(now) {
-                info!(
-                    "allowance expired: {}{}, no longer accepted",
-                    gone.id,
-                    shown(&gone.name)
-                );
-            }
-            if st.pairing.is_some_and(|w| w.until <= now) {
-                st.pairing = None;
-                info!("pairing window closed with nothing admitted");
-            }
-            (
-                std::mem::take(&mut st.rebaseline_pending),
-                st.armed,
-                st.kill_pending.take(),
-            )
-        };
-
-        poll_baselines(
-            capture_usb_baseline,
-            &config_arc,
-            &baselines,
-            &daemon_state,
-            needs_rebaseline,
-            &mut baseline_failures,
-            now,
+        let sleep_duration = poll_once(
+            BootInstant::now(),
+            Arc::clone(&daemon_state),
+            Arc::clone(&config_arc),
+            Arc::clone(&baselines),
+            &readers,
+            &kill_sequence,
+            PollRuntime {
+                cli: &cli,
+                load_config: load_config.as_ref(),
+                baseline_failures: &mut baseline_failures,
+                sleep_inhibitor: &mut sleep_inhibitor,
+                notify_socket: notify_socket.as_deref(),
+                notify_warned: &mut notify_warned,
+                notify: &notify,
+                wake: wake.as_ref(),
+                take_inhibitor: &take_sleep_inhibitor,
+            },
         );
-
-        // Handle config reload
-        {
-            let mut st = daemon_state.lock().unwrap();
-            if st.reload_pending {
-                st.reload_pending = false;
-                drop(st); // Release lock before doing I/O
-
-                match load_config() {
-                    Ok(mut new_cfg) => {
-                        // Preserve CLI overrides
-                        if cli.dry_run {
-                            new_cfg.general.dry_run = true;
-                        }
-                        if cli.no_usb {
-                            new_cfg.general.watch_usb = false;
-                        }
-                        if cli.no_thunderbolt {
-                            new_cfg.general.watch_thunderbolt = false;
-                        }
-                        if cli.no_sdcard {
-                            new_cfg.general.watch_sdcard = false;
-                        }
-                        if cli.no_power {
-                            new_cfg.general.watch_power = false;
-                        }
-                        if cli.no_network {
-                            new_cfg.general.watch_network = false;
-                        }
-                        if cli.no_lid {
-                            new_cfg.general.watch_lid = false;
-                        }
-                        if cli.no_pci {
-                            new_cfg.general.watch_pci = false;
-                        }
-                        if cli.no_display {
-                            new_cfg.general.watch_display = false;
-                        }
-
-                        let lid_switched_on = new_cfg.general.watch_lid
-                            && !config_arc.read().unwrap().general.watch_lid;
-                        let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
-                        let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
-                        info!("configuration reloaded successfully");
-                        if lid_switched_on && sleep_inhibitor.is_none() {
-                            sleep_inhibitor = take_sleep_inhibitor();
-                        }
-                        for change in lowered {
-                            warn!("{change}");
-                        }
-
-                        // A bus this reload switched on has no baseline yet and
-                        // its checker short-circuits on None. Buses that already
-                        // have one keep it, except power and lid when their
-                        // policy leaves monitor: re-baselining an armed bus
-                        // would accept whatever was plugged in since.
-                        let cfg = config_arc.read().unwrap();
-                        warn_monitor_only(&cfg);
-                        check_swap_tools(&cfg);
-                        if cfg.general.watch_lid {
-                            warn_short_inhibit_delay(&cfg);
-                        }
-                        let mut bl = baselines.write().unwrap();
-                        reload_baselines(
-                            &old_cfg,
-                            &cfg,
-                            &mut bl,
-                            &daemon_state,
-                            &mut baseline_failures,
-                            now,
-                        );
-                    }
-                    Err(e) => {
-                        error!("config reload failed: {e}");
-                    }
-                }
-            }
-        }
-
-        // Re-read every iteration so a reloaded general.sleep_ms takes effect
-        // without a restart. Both sleep sites below are after this point.
-        let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
-
-        // The checkers hold read locks internally; the violation is processed
-        // below with none of them held.
-        let going_to_sleep = wake.take_going_to_sleep();
-        let resumed = wake.take_resumed();
-        // Also on a pass that skips the checks, so a sleep is seen whenever
-        // it happens.
-        let suspends = wake.suspends(SleepClocks::now());
-        let watch_lid = config_arc.read().unwrap().general.watch_lid;
-        let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
-            PollAction::Skip => {
-                release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
-                retake_after_resume(
-                    &mut sleep_inhibitor,
-                    resumed,
-                    watch_lid,
-                    take_sleep_inhibitor,
-                );
-                daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
-                ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
-                signals.unblocked(|| wake.wait(sleep_duration));
-                continue;
-            }
-            PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
-            PollAction::Check => (
-                detect_violations(&config_arc, &baselines, &daemon_state, now)
-                    .or_else(|| {
-                        check_power_violation(
-                            &config_arc,
-                            &baselines,
-                            &daemon_state,
-                            going_to_sleep,
-                        )
-                        .map(|d| Violation::event("power", d))
-                    })
-                    .or_else(|| {
-                        check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
-                            .map(|d| Violation::event("network", d))
-                    })
-                    .or_else(|| {
-                        check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
-                            .map(|d| Violation::event("lid", d))
-                    })
-                    .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
-                    .or_else(|| {
-                        check_display_violation(&config_arc, &baselines, &daemon_state, now)
-                    }),
-                false,
-            ),
-        };
-
-        // A device appearing while a pairing window is open is admitted rather
-        // than killed for, and the window closes behind it. Spec B1, B2.
-        let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
-
-        // Process violation outside of read locks
-        let mut kill = None;
-        if let Some(violation) = violation {
-            let description = violation.description.clone();
-            let bus = violation.bus;
-            daemon_state.lock().unwrap().record_violation(violation);
-            if handle_violation(
-                &daemon_state,
-                bus,
-                &description,
-                &config_arc.read().unwrap(),
-            ) {
-                kill = Some(description);
-            } else if from_remote_kill {
-                // handle_kill checked the mode at the socket and answered
-                // ok:true, so the relay will not fall back to a poweroff. A
-                // learn command landing between that answer and this drain
-                // therefore drops a kill nothing else covers. Accepted design
-                // limit, but it does not get to be silent.
-                warn!(
-                    "drained remote kill dropped: daemon entered learn mode after the socket accepted it"
-                );
-            }
-        }
-
-        let dry_run = config_arc.read().unwrap().general.dry_run;
-        release_unless_killing(
-            &mut sleep_inhibitor,
-            going_to_sleep,
-            kill.is_some() && !dry_run,
-        );
-        if let Some(description) = kill {
-            // A real kill can run for minutes (shredding, swap wipe,
-            // commands with their own timeout) and pings nothing
-            // meanwhile. The watchdog must not abort it halfway.
-            let retry_socket = notify_socket.clone();
-            hold_watchdog_for_kill(
-                dry_run,
-                |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
-                move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
-                || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
-            );
-            kill::execute_kill_sequence(
-                &config_arc.read().unwrap(),
-                &cli.config,
-                &description,
-                &kill::SystemPowerOff,
-                &block_sleep_for_kill,
-                deadline.as_ref(),
-            );
-            if dry_run {
-                warn!("[DRY RUN] continuing patrol");
-            }
-        }
-        retake_after_resume(
-            &mut sleep_inhibitor,
-            resumed,
-            watch_lid,
-            take_sleep_inhibitor,
-        );
-
-        // After the checks, never before them: the save can wait for the
-        // state lock while a socket command writes.
-        daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
-        daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
-        ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
         signals.unblocked(|| wake.wait(sleep_duration));
     }
 
@@ -1093,6 +869,296 @@ fn main() {
     drop(signals);
     stop_patrol(&cli.socket, &daemon_state);
     log_queue::drain();
+}
+
+/// The notify call the poll pass sends its watchdog hold through.
+type NotifyFn = dyn Fn(Option<&OsStr>, &[u8], Duration) -> std::io::Result<()> + Send + Sync;
+
+/// The device reads one poll pass makes, so a test can hand in fakes.
+struct DeviceReaders {
+    capture_usb: Box<dyn Fn() -> Result<(DeviceSnapshot, UsbNames), Error>>,
+    enumerate_usb: Box<dyn Fn() -> Result<DeviceSnapshot, Error>>,
+    read_power: Box<dyn Fn() -> PowerState>,
+    read_lid: Box<dyn Fn() -> LidState>,
+}
+
+/// The daemon around one poll pass that is not the state, config, baselines,
+/// device reads or kill function.
+struct PollRuntime<'a, T> {
+    cli: &'a Cli,
+    load_config: &'a socket::LoadConfig,
+    baseline_failures: &'a mut BaselineFailures,
+    sleep_inhibitor: &'a mut Option<T>,
+    notify_socket: Option<&'a OsStr>,
+    notify_warned: &'a mut bool,
+    notify: &'a Arc<NotifyFn>,
+    wake: &'a PollWake,
+    take_inhibitor: &'a dyn Fn() -> Option<T>,
+}
+
+/// One pass of the patrol loop: drain the state, capture or retry baselines,
+/// reload the config, run the checks, and start the kill when one follows.
+/// Returns how long the loop sleeps before the next pass.
+fn poll_once<T>(
+    now: BootInstant,
+    daemon_state: Arc<Mutex<DaemonState>>,
+    config_arc: Arc<RwLock<config::Config>>,
+    baselines: Arc<RwLock<Baselines>>,
+    readers: &DeviceReaders,
+    kill_fn: &dyn Fn(&config::Config, &str, bool),
+    runtime: PollRuntime<'_, T>,
+) -> Duration {
+    let PollRuntime {
+        cli,
+        load_config,
+        baseline_failures,
+        sleep_inhibitor,
+        notify_socket,
+        notify_warned,
+        notify,
+        wake,
+        take_inhibitor,
+    } = runtime;
+    // One lock acquisition for everything this iteration reads off the
+    // shared state: the disarm-expiry re-arm, the learn-mode expiry, the
+    // re-baseline flag, the armed flag, and any kill a relay peer queued.
+    // handle_arm sets armed, disarm_until and rebaseline_pending together,
+    // so reading them in separate acquisitions can see an arm as armed
+    // with its re-baseline still pending and run one detection pass
+    // against the pre-disarm baseline. The learn-mode expiry sets enforce
+    // mode and the re-baseline flag together for the same reason. The
+    // guard drops here: capture_baselines below re-locks daemon_state for
+    // the power, network and lid baselines.
+    let (needs_rebaseline, is_armed, remote_kill) = {
+        let mut st = daemon_state.lock().unwrap();
+        if st.rearm_if_expired(now) {
+            info!("disarm timeout expired, re-arming");
+        }
+        if st.enforce_if_learn_expired(now) {
+            warn!("learning mode timeout expired: new baselines, then back to enforce mode");
+        }
+        // One warning per allowance as its deadline comes up, so the
+        // journal says why the device is about to turn into a violation
+        // before it does. Spec C2.
+        for (selector, left) in st.allowances.due_to_warn(now, EXPIRY_WARN_AHEAD) {
+            warn!(
+                "allowance {selector} expires in {}s, the device will become a violation",
+                left.as_secs()
+            );
+        }
+        // An expired allowance is dropped here rather than silently: the
+        // device it covered is still plugged in and becomes a violation on
+        // this very poll. Spec C2.
+        for gone in st.allowances.sweep(now) {
+            info!(
+                "allowance expired: {}{}, no longer accepted",
+                gone.id,
+                shown(&gone.name)
+            );
+        }
+        if st.pairing.is_some_and(|w| w.until <= now) {
+            st.pairing = None;
+            info!("pairing window closed with nothing admitted");
+        }
+        (
+            std::mem::take(&mut st.rebaseline_pending),
+            st.armed,
+            st.kill_pending.take(),
+        )
+    };
+
+    poll_baselines(
+        || (readers.capture_usb)(),
+        (|| (readers.read_power)(), || (readers.read_lid)()),
+        &config_arc,
+        &baselines,
+        &daemon_state,
+        needs_rebaseline,
+        baseline_failures,
+        now,
+    );
+
+    // Handle config reload
+    {
+        let mut st = daemon_state.lock().unwrap();
+        if st.reload_pending {
+            st.reload_pending = false;
+            drop(st); // Release lock before doing I/O
+
+            match load_config() {
+                Ok(mut new_cfg) => {
+                    // Preserve CLI overrides
+                    if cli.dry_run {
+                        new_cfg.general.dry_run = true;
+                    }
+                    if cli.no_usb {
+                        new_cfg.general.watch_usb = false;
+                    }
+                    if cli.no_thunderbolt {
+                        new_cfg.general.watch_thunderbolt = false;
+                    }
+                    if cli.no_sdcard {
+                        new_cfg.general.watch_sdcard = false;
+                    }
+                    if cli.no_power {
+                        new_cfg.general.watch_power = false;
+                    }
+                    if cli.no_network {
+                        new_cfg.general.watch_network = false;
+                    }
+                    if cli.no_lid {
+                        new_cfg.general.watch_lid = false;
+                    }
+                    if cli.no_pci {
+                        new_cfg.general.watch_pci = false;
+                    }
+                    if cli.no_display {
+                        new_cfg.general.watch_display = false;
+                    }
+
+                    let lid_switched_on =
+                        new_cfg.general.watch_lid && !config_arc.read().unwrap().general.watch_lid;
+                    let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
+                    let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
+                    info!("configuration reloaded successfully");
+                    if lid_switched_on && sleep_inhibitor.is_none() {
+                        *sleep_inhibitor = take_inhibitor();
+                    }
+                    for change in lowered {
+                        warn!("{change}");
+                    }
+
+                    // A bus this reload switched on has no baseline yet and
+                    // its checker short-circuits on None. Buses that already
+                    // have one keep it, except power and lid when their
+                    // policy leaves monitor: re-baselining an armed bus
+                    // would accept whatever was plugged in since.
+                    let cfg = config_arc.read().unwrap();
+                    warn_monitor_only(&cfg);
+                    check_swap_tools(&cfg);
+                    if cfg.general.watch_lid {
+                        warn_short_inhibit_delay(&cfg);
+                    }
+                    let mut bl = baselines.write().unwrap();
+                    reload_baselines(
+                        &old_cfg,
+                        &cfg,
+                        &mut bl,
+                        &daemon_state,
+                        baseline_failures,
+                        now,
+                    );
+                }
+                Err(e) => {
+                    error!("config reload failed: {e}");
+                }
+            }
+        }
+    }
+
+    // Re-read every iteration so a reloaded general.sleep_ms takes effect
+    // without a restart. Both sleep sites in the loop are after this point.
+    let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
+
+    // The checkers hold read locks internally; the violation is processed
+    // below with none of them held.
+    let going_to_sleep = wake.take_going_to_sleep();
+    let resumed = wake.take_resumed();
+    // Also on a pass that skips the checks, so a sleep is seen whenever
+    // it happens.
+    let suspends = wake.suspends(SleepClocks::now());
+    let watch_lid = config_arc.read().unwrap().general.watch_lid;
+    let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
+        PollAction::Skip => {
+            release_unless_killing(sleep_inhibitor, going_to_sleep, false);
+            retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+            daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
+            ping_watchdog(notify_socket, notify_warned);
+            return sleep_duration;
+        }
+        PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
+        PollAction::Check => (
+            detect_violations_with(
+                || (readers.enumerate_usb)(),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                now,
+            )
+            .or_else(|| {
+                check_power_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
+                    .map(|d| Violation::event("power", d))
+            })
+            .or_else(|| {
+                check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
+                    .map(|d| Violation::event("network", d))
+            })
+            .or_else(|| {
+                check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
+                    .map(|d| Violation::event("lid", d))
+            })
+            .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
+            .or_else(|| check_display_violation(&config_arc, &baselines, &daemon_state, now)),
+            false,
+        ),
+    };
+
+    // A device appearing while a pairing window is open is admitted rather
+    // than killed for, and the window closes behind it. Spec B1, B2.
+    let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
+
+    // Process violation outside of read locks
+    let mut kill = None;
+    if let Some(violation) = violation {
+        let description = violation.description.clone();
+        let bus = violation.bus;
+        daemon_state.lock().unwrap().record_violation(violation);
+        if handle_violation(
+            &daemon_state,
+            bus,
+            &description,
+            &config_arc.read().unwrap(),
+        ) {
+            kill = Some(description);
+        } else if from_remote_kill {
+            // handle_kill checked the mode at the socket and answered
+            // ok:true, so the relay will not fall back to a poweroff. A
+            // learn command landing between that answer and this drain
+            // therefore drops a kill nothing else covers. Accepted design
+            // limit, but it does not get to be silent.
+            warn!(
+                "drained remote kill dropped: daemon entered learn mode after the socket accepted it"
+            );
+        }
+    }
+
+    let dry_run = config_arc.read().unwrap().general.dry_run;
+    release_unless_killing(sleep_inhibitor, going_to_sleep, kill.is_some() && !dry_run);
+    if let Some(description) = kill {
+        // A real kill can run for minutes (shredding, swap wipe,
+        // commands with their own timeout) and pings nothing
+        // meanwhile. The watchdog must not abort it halfway.
+        let retry_socket = notify_socket.map(OsStr::to_os_string);
+        let retry_notify = Arc::clone(notify);
+        hold_watchdog_for_kill(
+            dry_run,
+            |message| notify(notify_socket, message, Duration::ZERO),
+            move |message| retry_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+            || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+        );
+        kill_fn(&config_arc.read().unwrap(), &description, dry_run);
+        if dry_run {
+            warn!("[DRY RUN] continuing patrol");
+        }
+    }
+    retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+
+    // After the checks, never before them: the save can wait for the
+    // state lock while a socket command writes.
+    daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
+    daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
+    ping_watchdog(notify_socket, notify_warned);
+    sleep_duration
 }
 
 /// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
@@ -1656,10 +1722,12 @@ fn admit_or_keep(
     }
 }
 
-/// Check all active buses for violations. Returns the first violation found,
+/// Check all active buses for violations, with the USB enumeration passed in
+/// so a test can change what the bus holds. Returns the first violation found,
 /// with the identity of the device behind it so `allow_last` and the pairing
 /// window have something to act on. Spec F1.
-fn detect_violations(
+fn detect_violations_with(
+    enumerate_usb: impl FnOnce() -> Result<DeviceSnapshot, Error>,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -1673,7 +1741,7 @@ fn detect_violations(
     if cfg.general.watch_usb
         && let Some(ref baseline) = bl.usb
     {
-        match usb::enumerate_devices() {
+        match enumerate_usb() {
             Ok(current) => {
                 if let Some(change) =
                     current.detect_changes(baseline, &build_usb_whitelist(&cfg, &allowed))
@@ -2752,6 +2820,7 @@ fn capture_baselines(
 ) -> Vec<BaselineFailure> {
     capture_baselines_with(
         capture_usb_baseline,
+        (power::read_power_state, lid::read_lid_state),
         cfg,
         bl,
         daemon_state,
@@ -2760,10 +2829,11 @@ fn capture_baselines(
     )
 }
 
-/// `capture_baselines` with the USB capture passed in, so a test can make it
-/// fail.
+/// `capture_baselines` with the USB capture and the power and lid reads
+/// passed in, so a test can make them fail or set their readings.
 fn capture_baselines_with(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    (read_power, read_lid): (impl FnOnce() -> PowerState, impl FnOnce() -> LidState),
     cfg: &config::Config,
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2845,7 +2915,7 @@ fn capture_baselines_with(
         }
     }
     if cfg.general.watch_power && !(only_missing && bl.power.is_some()) {
-        let state = power::read_power_state();
+        let state = read_power();
         info!("power baseline: {state}");
         bl.power = Some(state);
         // Reset power trigger state on baseline capture
@@ -2867,7 +2937,7 @@ fn capture_baselines_with(
         st.network_grace = None;
     }
     if cfg.general.watch_lid && !(only_missing && bl.lid.is_some()) {
-        let state = lid::read_lid_state();
+        let state = read_lid();
         info!("lid baseline: {state}");
         bl.lid = Some(state);
         let mut st = daemon_state.lock().unwrap();
@@ -2943,8 +3013,10 @@ impl BaselineFailures {
 /// baseline, so a capture that failed on startup, re-arm or reload does not
 /// leave its bus unwatched until the next re-arm. Failures go through
 /// `failures`. Returns the `warn_waiting_checks` lines it logged.
+#[allow(clippy::too_many_arguments)]
 fn poll_baselines(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    (read_power, read_lid): (impl FnOnce() -> PowerState, impl FnOnce() -> LidState),
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2960,7 +3032,15 @@ fn poll_baselines(
         return Vec::new();
     }
     let mut bl = baselines.write().unwrap();
-    let failed = capture_baselines_with(capture_usb, &cfg, &mut bl, daemon_state, !rearm, now);
+    let failed = capture_baselines_with(
+        capture_usb,
+        (read_power, read_lid),
+        &cfg,
+        &mut bl,
+        daemon_state,
+        !rearm,
+        now,
+    );
     failures.report(&failed, now);
     // A retry takes only a bus with no baseline, and power and lid have one
     // whenever they are watched.
@@ -3492,6 +3572,7 @@ mod tests {
 
         capture_baselines_with(
             || Ok((snapshot_of(&[(&stick, 1), (&hub, 1)]), UsbNames::new())),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &cfg,
             &mut bl,
             &state,
@@ -6367,6 +6448,7 @@ mod tests {
 
         poll_baselines(
             failing,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6385,6 +6467,7 @@ mod tests {
                 retried = true;
                 failing()
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6403,6 +6486,7 @@ mod tests {
         let t2 = t0.checked_add(BASELINE_RETRY_WARN_EVERY).unwrap();
         poll_baselines(
             failing,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6419,6 +6503,7 @@ mod tests {
         let t3 = after(t2, 1);
         poll_baselines(
             working,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6443,6 +6528,7 @@ mod tests {
 
         poll_baselines(
             || unreachable!("a bus with a baseline is not captured again"),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6513,6 +6599,7 @@ mod tests {
                 retried = true;
                 Err(Error::Usb("cannot open the USB bus".to_string()))
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6557,6 +6644,7 @@ mod tests {
                 retried = true;
                 Err(Error::Usb("cannot open the USB bus".to_string()))
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -7728,6 +7816,566 @@ mod tests {
             check_display_violation(&config, &baselines, &state, BootInstant::now())
                 .map(|v| v.description),
             None
+        );
+    }
+
+    // --- one poll iteration, from a device change to the kill function ------
+
+    type RecordedKills = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+    /// A kill function that records its calls and returns at once, so no test
+    /// reaches the real kill sequence.
+    fn recording_kill() -> (RecordedKills, impl Fn(&config::Config, &str, bool)) {
+        let kills: RecordedKills = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&kills);
+        (
+            kills,
+            move |_: &config::Config, reason: &str, dry_run: bool| {
+                log.lock().unwrap().push((reason.to_string(), dry_run));
+            },
+        )
+    }
+
+    fn recording_notify() -> (Arc<std::sync::Mutex<Vec<Vec<u8>>>>, Arc<NotifyFn>) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let notify: Arc<NotifyFn> = Arc::new(move |_socket, message, _wait| {
+            log.lock().unwrap().push(message.to_vec());
+            Ok(())
+        });
+        (sent, notify)
+    }
+
+    fn no_notify() -> Arc<NotifyFn> {
+        Arc::new(|_, _, _| Ok(()))
+    }
+
+    /// Device readers for a pass: the capture and the live enumeration can
+    /// differ, so a test can set what a re-arm baseline holds apart from what
+    /// the checker sees.
+    fn usb_readers_for(captured: &DeviceSnapshot, live: &DeviceSnapshot) -> DeviceReaders {
+        let captured = captured.clone();
+        let live = live.clone();
+        DeviceReaders {
+            capture_usb: Box::new(move || Ok((captured.clone(), UsbNames::new()))),
+            enumerate_usb: Box::new(move || Ok(live.clone())),
+            read_power: Box::new(|| PowerState::Unknown),
+            read_lid: Box::new(|| LidState::Unknown),
+        }
+    }
+
+    fn usb_readers(live: &DeviceSnapshot) -> DeviceReaders {
+        usb_readers_for(live, live)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_poll_pass(
+        now: BootInstant,
+        config: &Arc<RwLock<config::Config>>,
+        baselines: &Arc<RwLock<Baselines>>,
+        state: &Arc<Mutex<DaemonState>>,
+        readers: &DeviceReaders,
+        kill_fn: &dyn Fn(&config::Config, &str, bool),
+        sleep_inhibitor: &mut Option<WatchedInhibitor>,
+        wake: &PollWake,
+        notify: &Arc<NotifyFn>,
+    ) -> Duration {
+        let cli = Cli::parse_from(["plugkill"]);
+        let load_config: Arc<socket::LoadConfig> =
+            Arc::new(|| Err(Error::Config("reload not used in this test".to_string())));
+        let take = || None::<WatchedInhibitor>;
+        let mut failures = BaselineFailures::default();
+        let mut notified_warned = false;
+        poll_once(
+            now,
+            Arc::clone(state),
+            Arc::clone(config),
+            Arc::clone(baselines),
+            readers,
+            kill_fn,
+            PollRuntime {
+                cli: &cli,
+                load_config: load_config.as_ref(),
+                baseline_failures: &mut failures,
+                sleep_inhibitor,
+                notify_socket: None,
+                notify_warned: &mut notified_warned,
+                notify,
+                wake,
+                take_inhibitor: &take,
+            },
+        )
+    }
+
+    fn usb_pass_fixture(
+        cfg: config::Config,
+        mode: DaemonMode,
+        baseline: &DeviceSnapshot,
+    ) -> (
+        Arc<RwLock<config::Config>>,
+        Arc<RwLock<Baselines>>,
+        Arc<Mutex<DaemonState>>,
+    ) {
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        (
+            Arc::new(RwLock::new(cfg)),
+            Arc::new(RwLock::new(bl)),
+            Arc::new(Mutex::new(DaemonState::new_for_test(mode))),
+        )
+    }
+
+    #[test]
+    fn test_an_armed_pass_kills_when_a_usb_device_appears() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1, "one device change starts one kill");
+        assert_eq!(
+            kills[0].0,
+            format!("USB VIOLATION: {}", DeviceChange::Added(stick)),
+        );
+        assert!(!kills[0].1, "the pass is not a dry run");
+    }
+
+    #[test]
+    fn test_a_learn_mode_pass_counts_the_violation_and_does_not_kill() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Learn, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty(), "learn mode never kills");
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            1,
+            "the violation is counted"
+        );
+    }
+
+    #[test]
+    fn test_a_disarm_expires_and_a_device_still_there_is_killed() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let t0 = BootInstant::now();
+        {
+            let mut st = state.lock().unwrap();
+            st.armed = false;
+            st.disarm_until = Some(after(t0, 60));
+        }
+        // The capture reader keeps the pre-disarm baseline; the live
+        // enumeration sees the device that is still plugged in.
+        let readers = usb_readers_for(&baseline, &live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            t0,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert!(
+            kills.lock().unwrap().is_empty(),
+            "a disarmed pass kills nothing"
+        );
+        assert!(!state.lock().unwrap().armed, "still disarmed at t0");
+
+        let t1 = after(t0, 61);
+        run_poll_pass(
+            t1,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1, "the first pass after the timeout kills");
+        assert!(kills[0].0.starts_with("USB VIOLATION:"));
+        assert!(state.lock().unwrap().armed, "the timeout re-armed it");
+    }
+
+    #[test]
+    fn test_a_kill_queued_from_the_socket_runs_on_the_next_pass() {
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        state.lock().unwrap().kill_pending = Some("from the test socket".to_string());
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(
+            kills[0].0,
+            "RELAY VIOLATION: remote kill from peer: from the test socket",
+        );
+        assert_eq!(state.lock().unwrap().kill_pending, None, "drained once");
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_calls_the_kill_function_with_dry_run() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1);
+        assert!(kills[0].1, "the kill function is told this is a dry run");
+        assert!(kills[0].0.starts_with("USB VIOLATION:"));
+    }
+
+    #[test]
+    fn test_a_sleep_pass_with_nothing_gives_the_inhibitor_back() {
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty());
+        assert!(inhibitor.is_none(), "nothing to act on before the suspend");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "logind got the inhibitor back"
+        );
+    }
+
+    #[test]
+    fn test_a_sleep_pass_that_starts_a_kill_keeps_the_inhibitor() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(
+            inhibitor.is_some(),
+            "a kill that starts keeps the inhibitor"
+        );
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "logind did not get it back"
+        );
+    }
+
+    #[test]
+    fn test_a_sleep_pass_in_a_dry_run_gives_the_inhibitor_back() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(inhibitor.is_none(), "a dry run keeps nothing");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "logind got the inhibitor back"
+        );
+    }
+
+    #[test]
+    fn test_a_pass_that_starts_a_kill_holds_the_watchdog_first() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify_events = Arc::clone(&events);
+        let notify: Arc<NotifyFn> = Arc::new(move |_socket, message, _wait| {
+            let name = if message == WATCHDOG_HOLD_FOR_KILL {
+                "hold".to_string()
+            } else {
+                format!("notify:{}", String::from_utf8_lossy(message))
+            };
+            notify_events.lock().unwrap().push(name);
+            Ok(())
+        });
+        let kill_events = Arc::clone(&events);
+        let kill_fn = move |_: &config::Config, _reason: &str, _dry_run: bool| {
+            kill_events.lock().unwrap().push("kill".to_string());
+        };
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["hold".to_string(), "kill".to_string()],
+            "the watchdog hold goes out before the kill function",
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_sends_no_watchdog_hold() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (sent, notify) = recording_notify();
+        let (kills, kill_fn) = recording_kill();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == WATCHDOG_HOLD_FOR_KILL),
+            "a dry run sends no watchdog hold: {:?}",
+            sent.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_poll_baselines_on_rearm_logs_the_waiting_checks() {
+        let cfg = power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill);
+        let config = Arc::new(RwLock::new(cfg));
+        let baselines = Arc::new(RwLock::new(empty_baselines()));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+
+        let waiting = poll_baselines(
+            || unreachable!("USB is not watched"),
+            (|| PowerState::Battery, || LidState::Closed),
+            &config,
+            &baselines,
+            &state,
+            true,
+            &mut BaselineFailures::default(),
+            BootInstant::now(),
+        );
+
+        assert_eq!(
+            waiting,
+            [power_waits(PowerPolicy::AcRequired), LID_WAITS.to_string(),],
+            "a re-arm capture logs both checks it leaves waiting",
+        );
+    }
+
+    #[test]
+    fn test_a_disarmed_pass_saves_state_and_resets_the_start_count() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let boot = || Ok(Some(plugkill_core::persist::BootId::from_bytes([9; 16])));
+        let persist = daemon_state::Persist::begin(dir.path(), uid, boot());
+        assert_eq!(persist.starts(), 1, "the start is counted");
+        let mut st = DaemonState::new(DaemonMode::Enforce, PathBuf::new(), persist);
+        st.armed = false;
+        let now = BootInstant::now();
+        st.disarm_until = Some(after(now, 60));
+        let state = Arc::new(Mutex::new(st));
+        let baseline = snapshot_of(&[]);
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let baselines = Arc::new(RwLock::new(bl));
+        let readers = usb_readers(&baseline);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            now,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty());
+        assert!(
+            state.lock().unwrap().not_saved().is_none(),
+            "the skip path saves the state"
+        );
+        let on_disk =
+            plugkill_core::persist::load_start_record(dir.path(), uid, boot().unwrap().as_ref())
+                .unwrap()
+                .expect("a start record");
+        assert_eq!(
+            on_disk.starts, 0,
+            "the skip path sets the count of starts back to zero"
         );
     }
 }
