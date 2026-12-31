@@ -305,6 +305,10 @@ change between minor versions, and any such change is listed here.
   power-off, and plugkill no longer looks for `swapon` at start.
 - NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
   120 s, so a shutdown during a kill no longer ends it before its deadline.
+- The plugkill and plugkill-relay daemons no longer wait for whatever reads
+  their standard error. When it stops taking lines, the lines are dropped,
+  and once it takes them again one line says how many, such as
+  `plugkill log: 17 lines dropped, standard error could not take them`.
 
 ### Fixed
 

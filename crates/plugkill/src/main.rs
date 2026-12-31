@@ -20,7 +20,7 @@ use plugkill_core::thunderbolt::{
     self, ThunderboltChange, ThunderboltDeviceId, ThunderboltSnapshot,
 };
 use plugkill_core::usb::{self, DeviceChange, DeviceSnapshot, UsbDeviceId};
-use plugkill_core::{display, ipc, network, pci};
+use plugkill_core::{display, ipc, log_queue, network, pci};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -176,9 +176,15 @@ fn main() {
     // from inheriting it.
     unsafe { std::env::remove_var("NOTIFY_SOCKET") };
 
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    logger
         .format_timestamp_secs()
-        .init();
+        .target(env_logger::Target::Pipe(Box::new(log_queue::writer())));
+    if log_queue::stderr_wants_colour() {
+        logger.write_style(env_logger::WriteStyle::Always);
+    }
+    logger.init();
 
     if let Err(e) = disable_core_dumps() {
         warn!("cannot turn off core dumps: {e}");
@@ -500,6 +506,8 @@ fn main() {
     // the process therefore waits for the next sleep, and cannot reach a
     // thread the kill sequence does not control.
     let signals = kill::SignalsBlocked::new();
+    // From here a log line never waits for the reader of standard error.
+    log_queue::switch();
 
     let deadline = match kill::Deadline::start(&kill::SystemPowerOff) {
         Ok(deadline) => Some(deadline),
@@ -535,6 +543,7 @@ fn main() {
             Ok(captured) => captured,
             Err(e) => {
                 error!("failed to enumerate USB devices: {e}");
+                log_queue::drain();
                 std::process::exit(1);
             }
         };
@@ -1016,6 +1025,7 @@ fn main() {
     // A second SIGINT or SIGTERM during the shutdown takes the default action.
     drop(signals);
     stop_patrol(&cli.socket, &daemon_state);
+    log_queue::drain();
 }
 
 /// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
