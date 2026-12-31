@@ -505,8 +505,8 @@ first or last in its section: two entries added there conflict. -->
   "runtime allow is only offered on the newest violation" wraps, and the
   panel fits the window at its default width of 960 px. Before, the note
   stayed on one line and made the panel wider than the window, so the
-  "Allow the newest violation" button and the end of the note were out of
-  view until you scrolled sideways.
+  right edge of the "Allow the newest violation" button and the end of
+  the note were cut off until you scrolled sideways.
 - plugkill-gui: the dashboard shows the name of every bus in full, and a
   reading that does not fit beside the name goes under it. Before, the
   tile cut the name, so under a wide font Power read "Po..." beside "on
