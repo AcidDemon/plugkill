@@ -5,6 +5,9 @@ and the project follows [semantic versioning](https://semver.org/spec/v2.0.0.htm
 While the major version is 0 the control protocol and the config schema may
 change between minor versions, and any such change is listed here.
 
+<!-- A new entry goes next to the entry closest to it in subject, and not
+first or last in its section: two entries added there conflict. -->
+
 ## [Unreleased]
 
 ### Added
@@ -80,6 +83,40 @@ change between minor versions, and any such change is listed here.
 - A listed folder that is a symlink is no longer followed: a kill removes
   the link and leaves its target alone, as it already did for a listed
   file. If `folders_to_remove` names a link, put the real path there.
+- Each entry of `files_to_remove` and `folders_to_remove` loads without a
+  trailing `/` or `/.`, a doubled `/` or a `/./`, so `/srv//key/` loads as
+  `/srv/key`. A listed file written with a trailing `/` or `/.` was skipped
+  by a kill before and is now shredded. A listed symlink written that way
+  is now removed and its target kept, where a kill used to follow a link to
+  a directory in `folders_to_remove` and shred what lay behind it.
+- Linux, with `watch_lid` on: when plugkill finds nothing to act on at
+  logind's suspend signal, it gives its delay inhibitor back and the
+  machine sleeps at once. plugkill takes a new one after the resume.
+  Before, every suspend waited the full `InhibitDelayMaxSec`. A kill that
+  starts on the way to sleep keeps the inhibitor. The NixOS module sets
+  `services.logind.settings.Login.InhibitDelayMaxSec` to `deadline_secs`
+  plus 5, 35 by default, with `lib.mkDefault`, so that such a kill runs to
+  its end before the machine sleeps. Off NixOS, set `InhibitDelayMaxSec` to
+  at least `deadline_secs` in `/etc/systemd/logind.conf.d/plugkill.conf`,
+  as the README shows. logind takes the new value at the next boot. The
+  limit applies to the delay inhibitors of every program, at a shutdown as
+  well as at a suspend, so a slow program can then hold either that long.
+  plugkill warns at start and on reload while logind's limit is shorter
+  than `deadline_secs`.
+- An entry of `[pci] ignore` that is a full selector, `0000:01:00.0` on
+  Linux or `pci0:1:0:0` on FreeBSD, matches only that device. Before, it
+  matched every selector that contains it, so `0000:01:00.0` also hid
+  `10000:01:00.0`, a device behind a VMD controller, and on FreeBSD
+  `pci0:1:0:1` also hid `pci0:1:0:10` to `pci0:1:0:19` and `pci0:1:0:100`
+  to `pci0:1:0:199`. A shorter entry such as `0000:01:00` matches as
+  before. If you counted on a full selector to hide another device as well,
+  add that device's own selector: with `[pci] policy = "kill"` a change on
+  it now kills. In the Settings of plugkill-gui the Devices panel follows
+  the same rule, and the PCI section says so.
+- `plugkill --default-config` no longer calls the shredding a secure delete:
+  its comments say that the old data can stay on ZFS, btrfs or flash
+  storage, and that `melt_self` removes the directory of the `--config`
+  path only when it is named `plugkill`. What a kill does has not changed.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and
@@ -87,11 +124,12 @@ change between minor versions, and any such change is listed here.
   does not set it gets the deadline with this update. Raise it if the kill
   sequence needs longer, or set `deadline_secs = 0` to switch it off. With
   the deadline on, the shredding of the listed files and folders stops when
-  half of `deadline_secs` has passed, 15 seconds by default, so that the
-  kill commands and the swap wipe still get their turn, and the log names
-  each listed path that was not finished. At the deadline plugkill tries
-  the power-off command last, after the ways to power off that start no
-  program: `reboot(2)` power-off, sysrq on Linux, and `reboot(2)` autoboot.
+  half of `deadline_secs` has passed, 15 seconds by default, and starts no
+  fsync after that, so that the kill commands and the swap wipe still get
+  their turn, and the log names each listed path that was not finished. At
+  the deadline plugkill tries the power-off command last, after the ways to
+  power off that start no program: `reboot(2)` power-off, sysrq on Linux,
+  and `reboot(2)` autoboot.
 - The steps of a kill have limits of their own. `sync` and `swapoff` are
   given up after 5 minutes each and each `dd` run of the swap wipe after
   30 minutes, and a kill command keeps its 30 seconds. The kill then goes
@@ -103,6 +141,13 @@ change between minor versions, and any such change is listed here.
   while the queue is half full. The power-off command of plugkill-relay
   gets the same, with `/dev/null` as standard input, and is killed after
   5 seconds; before, the relay waited for it without a limit.
+- A real kill logs the violation's description once, in
+  `KILL SEQUENCE INITIATED: ...` at error, after the kill deadline is
+  armed. Before, the description had a line of its own at error, and
+  `KILL SEQUENCE INITIATED: ...` followed at info. A journal alert or
+  filter that looks for `KILL SEQUENCE INITIATED` at info, or for the line
+  that held only the description, has to change. A filter on the description
+  at error still matches. Learning mode and a dry run log as before.
 - A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
   is in, and a kill that pass starts runs to its end. A second signal ends
   the daemon at once, unless a kill has started. Stopping while armed logs
@@ -134,19 +179,16 @@ change between minor versions, and any such change is listed here.
   goes down after the suspend signal gets its whole `grace_secs` from the
   resume, where it used to run out during the sleep and kill at the resume.
   It starts again once: a second suspend before the link is back kills.
-- Linux: a kill that has started blocks sleep. With `watch_lid` on,
-  plugkill holds logind's delay inhibitor the whole time, so every suspend
-  waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill
-  that starts on the way to sleep has only that long before the machine
-  sleeps. What is left of it runs after the resume, and until then the
-  keys stay in memory. With `general.relay_socket` set, up to 300 ms
-  of that time go to the notice for the relay. If the whole kill has to
-  run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`, and
-  every suspend then waits that long. With `watch_lid` off, logind does
-  not wait for such a kill, which then runs after the resume, and raising
-  `InhibitDelayMaxSec` changes nothing. A reload that switches `watch_lid`
-  on takes the delay inhibitor, which needed a restart before. FreeBSD has
-  no logind and behaves as before.
+- Linux: a kill that has started blocks sleep. With `watch_lid` on, a kill
+  that starts on the way to sleep has logind's `InhibitDelayMaxSec` before
+  the machine sleeps, 5 seconds by default and `deadline_secs` plus 5 under
+  the NixOS module. What is left of it runs after the resume, and until
+  then the keys stay in memory. With `general.relay_socket` set, up to
+  300 ms of that time go to the notice for the relay. With `watch_lid` off,
+  logind does not wait for such a kill, which then runs after the resume,
+  and raising `InhibitDelayMaxSec` changes nothing. A reload that switches
+  `watch_lid` on takes the delay inhibitor, which needed a restart before.
+  FreeBSD has no logind and behaves as before.
 - With `[network] policy = "kill"` and an empty `network.interfaces`, a
   physical link that comes up after the baseline is watched from then on,
   such as a dock's Ethernet port, USB tethering or Wi-Fi switched on later.
@@ -186,28 +228,31 @@ change between minor versions, and any such change is listed here.
   reload that lowers protection logs a warning for each such change, such
   as `reload switched dry_run on`, `reload stopped watching USB` or
   `reload switched the kill deadline off`.
-- NixOS module: the plugkill unit has `Restart=always`, a watchdog of 30
-  seconds, 120 s to stop and `LimitCORE=0`, is exempt from the OOM killer,
-  and lets plugkill lock its memory. It puts `swapoff` and `dd` on the
-  unit's `PATH` for `do_wipe_swap`. A destruction path that does not exist
-  no longer keeps the unit from starting. The build fails when
-  `services.plugkill.settings.destruction` names a path under `/tmp` or
-  `/var/tmp`: the unit has its own `/tmp`, so plugkill would shred its
-  empty copy and leave the real file. Move such paths elsewhere.
+- NixOS module: the plugkill unit has `Restart=always`, a watchdog of
+  `deadline_secs` plus 30 seconds, 120 s to stop and `LimitCORE=0`, is
+  exempt from the OOM killer, and lets plugkill lock its memory. It puts
+  `swapoff` and `dd` on the unit's `PATH` for `do_wipe_swap`. A destruction
+  path that does not exist no longer keeps the unit from starting. The build
+  fails when `services.plugkill.settings.destruction` names a path under
+  `/tmp` or `/var/tmp`: the unit has its own `/tmp`, so plugkill would shred
+  its empty copy and leave the real file. Move such paths elsewhere.
 - plugkill locks its memory at start, which it can do only when
   `LimitMEMLOCK` is unlimited. Otherwise it logs a warning and runs on
   without the lock, and the kill path may be paged out. Off NixOS, copy the
   new lines of the example unit in the README into your unit:
-  `Restart=always`, `WatchdogSec=30` with `NotifyAccess=main` and
+  `Restart=always`, `WatchdogSec=60` with `NotifyAccess=main` and
   `WatchdogSignal=SIGKILL`, `LimitCORE=0`, `TimeoutStopSec=120`,
   `OOMScoreAdjust=-1000`, `LimitNOFILE=4096` and `LimitMEMLOCK=infinity`.
 - Under systemd, plugkill pings the watchdog on every round of its poll
   loop, disarmed or not, so that a unit with `WatchdogSec` restarts a
   daemon whose poll loop is stuck. A ping waits for systemd for 1 second
   at most. When a kill starts, plugkill moves the watchdog's limit a day
-  out, so that the watchdog does not end the kill. When that message does not go
-  through at once, the kill starts all the same, and a thread sends it
-  again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
+  out, so that the watchdog does not end the kill. When that message does
+  not go through at once, the kill starts all the same, and a thread sends
+  it again until it is taken. Until then the watchdog counts from the last
+  ping, so `WatchdogSec` has to be at least 30 s above `deadline_secs`, or
+  it can restart the daemon before the deadline powers the machine off. The
+  NixOS module sets it that way. plugkill takes `NOTIFY_SOCKET` out of its
   environment at start, so the kill commands and the other programs it
   starts do not get it.
 - FreeBSD rc scripts: the output of plugkill and plugkill-relay goes to
@@ -347,7 +392,7 @@ change between minor versions, and any such change is listed here.
 - FreeBSD: the swap wipe runs only after a `swapoff` that succeeded. A swap
   device that is off at the kill is no longer overwritten.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
-  power-off, and plugkill no longer looks for `swapon` at start.
+  power-off.
 - NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
   120 s, so a shutdown during a kill no longer ends it before its deadline.
 - The plugkill and plugkill-relay daemons no longer wait for whatever reads
@@ -432,6 +477,13 @@ change between minor versions, and any such change is listed here.
   reading that does not fit beside the name goes under it. Before, the
   tile cut the name, so under a wide font Power read "Po..." beside "on
   battery".
+- An allowance for a PCI device hides that device and no other. Before, an
+  allowance for `0000:01:00.0` on Linux also hid `10000:01:00.0`, a device
+  behind a VMD controller, and one for `pci0:1:0:1` on FreeBSD also hid
+  `pci0:1:0:10` to `pci0:1:0:19` and `pci0:1:0:100` to `pci0:1:0:199`: no
+  change on such a device counted while the allowance lasted, and if the
+  device was in the baseline, the next check reported it as removed, a kill
+  under `[pci] policy = "kill"`.
 
 ### Security
 
@@ -447,8 +499,8 @@ change between minor versions, and any such change is listed here.
 - The shredder no longer follows a symlink out of a listed folder: a link
   inside it is removed and its target is kept. Before, a link to a
   directory was walked, and what lay behind it was shredded. A listed
-  folder that is itself a symlink is still followed. At start and on
-  reload plugkill warns for each entry of `files_to_remove` and
+  folder that is itself a symlink is no longer followed either. At start
+  and on reload plugkill warns for each entry of `files_to_remove` and
   `folders_to_remove` that is a symlink, and says what a kill does with it.
 - plugkill sets its core dump size to 0 at start, so a crash leaves no copy
   of its memory on disk. The NixOS unit and the example unit in the README
