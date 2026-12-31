@@ -9326,6 +9326,60 @@ mod tests {
     }
 
     #[test]
+    fn test_a_pass_with_a_recorded_kill_hands_its_start_to_the_kill_function() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let baseline = snapshot_of(&[]);
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        let baselines = Arc::new(RwLock::new(bl));
+        assert!(socket::handle_kill(&state, &config, "first peer", Some(0)).ok);
+        let recorded = on_disk(dir.path(), uid)
+            .kill
+            .expect("a start record holds the kill")
+            .started_at();
+        let readers = usb_readers(&baseline);
+        let calls: Arc<std::sync::Mutex<Vec<(String, bool, Option<BootInstant>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let kill_fn =
+            move |_: &config::Config, reason: &str, dry_run: bool, start: kill::KillStart<'_>| {
+                log.lock()
+                    .unwrap()
+                    .push((reason.to_string(), dry_run, start.recorded));
+            };
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one kill");
+        assert_eq!(
+            calls[0].0,
+            "RELAY VIOLATION: remote kill from peer: first peer"
+        );
+        assert!(!calls[0].1, "a recorded kill is not a dry run");
+        assert_eq!(
+            calls[0].2,
+            Some(recorded),
+            "the kill function gets the start the record holds"
+        );
+    }
+
+    #[test]
     fn test_a_dry_run_pass_calls_the_kill_function_with_dry_run() {
         let stick = usb_id("0781", "5583");
         let baseline = snapshot_of(&[]);
