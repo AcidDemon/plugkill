@@ -1217,6 +1217,15 @@ fn run_limited(mut cmd: Command, limit: Limit) -> io::Result<Finished> {
     }
 }
 
+/// Send the standard output and standard error of `cmd` to the log, see
+/// [`log_queue::log_child_output`], and warn when they go to /dev/null
+/// instead.
+fn log_output_of(cmd: &mut Command, name: &str) {
+    if let Err(e) = log_queue::log_child_output(cmd) {
+        warn!("the output of {name:?} goes to /dev/null, no thread to read it: {e}");
+    }
+}
+
 /// Execute a command safely without shell interpolation, for at most `limit`.
 fn execute_command(argv: &[String], dry_run: bool, limit: Limit) -> Result<(), Error> {
     if argv.is_empty() {
@@ -1232,6 +1241,7 @@ fn execute_command(argv: &[String], dry_run: bool, limit: Limit) -> Result<(), E
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
+    log_output_of(&mut cmd, &argv[0]);
     match run_limited(cmd, limit) {
         Ok(Finished::Exited(status)) if status.success() => {}
         Ok(finished) => warn!("command {:?} {finished}", argv[0]),
@@ -1264,6 +1274,7 @@ fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
 
     let mut swapoff = Command::new("swapoff");
     swapoff.arg(device);
+    log_output_of(&mut swapoff, "swapoff");
     let swapoff = run_limited(swapoff, Limit::kill_after(SWAPOFF_TIMEOUT));
     swapoff_allows_overwrite(device, &swapoff, cfg!(target_os = "linux"))?;
 
@@ -1670,13 +1681,26 @@ fn poweroff_command() -> Result<(), String> {
     let (cmd, args) = ("shutdown", ["-p", "now"].as_slice());
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (cmd, args) = ("shutdown", ["-h", "now"].as_slice());
+    run_poweroff_command(cmd, args)
+}
 
+/// Run `cmd` with `args` as [`poweroff_command`] runs the power-off command,
+/// with its output going to the log. Logs nothing, since the deadline thread
+/// runs it: the error says when the output went to /dev/null instead.
+fn run_poweroff_command(cmd: &str, args: &[&str]) -> Result<(), String> {
     let mut command = Command::new(cmd);
     command.args(args);
-    match run_limited(command, Limit::kill_after(POWEROFF_COMMAND_TIMEOUT)) {
-        Ok(Finished::Exited(status)) if status.success() => Ok(()),
-        Ok(finished) => Err(format!("{cmd} {finished}")),
-        Err(e) => Err(format!("cannot run {cmd}: {e}")),
+    let output = log_queue::log_child_output(&mut command);
+    let failure = match run_limited(command, Limit::kill_after(POWEROFF_COMMAND_TIMEOUT)) {
+        Ok(Finished::Exited(status)) if status.success() => return Ok(()),
+        Ok(finished) => format!("{cmd} {finished}"),
+        Err(e) => format!("cannot run {cmd}: {e}"),
+    };
+    match output {
+        Ok(()) => Err(failure),
+        Err(e) => Err(format!(
+            "{failure}; its output went to /dev/null, no thread to read it: {e}"
+        )),
     }
 }
 
@@ -1688,7 +1712,7 @@ enum OnPanic {
     /// Power off from the panicking thread.
     PowerOff,
     /// Power off from the panicking deadline thread the way that thread does:
-    /// [`DEADLINE_METHODS`], with no log line for each.
+    /// [`DEADLINE_METHODS`], and with no log line, not even for the panic.
     PowerOffLikeDeadline,
     /// Return from the hook. The thread unwinds and ends, gives its locks back
     /// poisoned, and the kill thread goes on to its own power-off.
@@ -1750,7 +1774,6 @@ pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
                 power_off(power);
             }
             OnPanic::PowerOffLikeDeadline => {
-                error!("panic on thread {name} during the kill sequence, powering off: {info}");
                 escalate(power, false, DEADLINE_METHODS);
             }
             OnPanic::Unwind => {
@@ -4348,6 +4371,70 @@ mod tests {
         assert!(stdout.contains("end of round"), "{stdout}");
     }
 
+    /// In a daemon that writes its log directly, as one whose log thread
+    /// could not be started does, a panic on the deadline thread still
+    /// reaches the power-off with standard error a full pipe that nobody
+    /// reads. A log line in the hook would wait there for good.
+    #[test]
+    fn test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            install_panic_hook(&ExitingPowerOff);
+            let deadline = Deadline::start(&PanickingPowerOff).unwrap();
+            mark_kill_started();
+            assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(20));
+            println!("the deadline did not power off");
+            std::process::exit(0);
+        }
+
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        // Fill the pipe while it does not block, then make it block again.
+        let fd = stderr.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+        let chunk = [b'f'; 4096];
+        while (&stderr).write(&chunk).is_ok() {}
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } >= 0);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the panic on the deadline thread did not reach the power-off");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert_eq!(status.code(), Some(POWERED_OFF), "{status:?}: {stdout}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
+    }
+
     /// With standard error a pipe that nobody reads and the log queue on, the
     /// kill sequence still gets to the power-off. Without the queue its first
     /// log line would wait for good.
@@ -4426,6 +4513,137 @@ mod tests {
         let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
         assert!(log.contains("KILL: test violation"), "{log}");
     }
+
+    /// With standard error a pipe that nobody reads and the log queue on, a
+    /// kill command that writes more than a pipe holds to standard output and
+    /// to standard error ends by itself. With standard error inherited it
+    /// would wait in its write until killed at its limit.
+    #[test]
+    fn test_a_kill_command_with_a_stuck_log_ends_by_itself() {
+        const NAME: &str = "kill::tests::test_a_kill_command_with_a_stuck_log_ends_by_itself";
+        const LIMIT: Duration = Duration::from_secs(10);
+        if is_child(NAME) {
+            assert!(log_queue::switch());
+            let lines = format!("yes {} | head -n 2000", "x".repeat(100));
+            let argv = [
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("{lines}; {lines} >&2"),
+            ];
+            let start = Instant::now();
+            execute_command(&argv, false, Limit::kill_after(LIMIT)).unwrap();
+            println!("took {} ms", start.elapsed().as_millis());
+            std::process::exit(0);
+        }
+
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > LIMIT + Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the test child did not end");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert!(status.success(), "{status:?}: {stdout}");
+        let took: u64 = stdout
+            .split("took ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(
+            Duration::from_millis(took) < LIMIT / 4,
+            "the command took {took} ms"
+        );
+    }
+
+    /// Counts every log record of the process.
+    struct CountingLog(AtomicUsize);
+
+    impl log::Log for CountingLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn flush(&self) {}
+    }
+
+    static COUNTING_LOG: CountingLog = CountingLog(AtomicUsize::new(0));
+
+    /// Runs a stand-in for the power-off command the way the real one is run,
+    /// and fails every other method. Reports the log records of the process
+    /// at the end of the round and "powers off".
+    struct StandInCommandPowerOff;
+
+    impl PowerOff for StandInCommandPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            if method != PowerOffMethod::Command {
+                return Err("fake failure".to_string());
+            }
+            let result = run_poweroff_command("sh", &["-c", "echo out; echo err >&2; exit 3"]);
+            println!("command: {result:?}");
+            result
+        }
+
+        fn pause(&self) {
+            // Time for the reader to pass the two lines on.
+            std::thread::sleep(Duration::from_millis(500));
+            log_queue::drain();
+            println!("log records: {}", COUNTING_LOG.0.load(Ordering::Relaxed));
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// The deadline thread runs the power-off command with its output going
+    /// to the log, and neither that thread nor the reader of the output logs.
+    #[test]
+    fn test_the_deadline_thread_logs_nothing_and_its_command_output_reaches_the_log() {
+        const NAME: &str = "kill::tests::test_the_deadline_thread_logs_nothing_and_its_command_output_reaches_the_log";
+        if is_child(NAME) {
+            log::set_logger(&COUNTING_LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+            assert!(log_queue::switch());
+            let deadline = Deadline::start(&StandInCommandPowerOff).unwrap();
+            assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the deadline did not power off");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("command: Err(\"sh exited with exit status: 3\")"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("log records: 0\n"), "{stdout}");
+        assert!(stderr.contains("out\nerr\n"), "{stderr}");
+    }
+
     /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a
     /// refused hold, panics in its send, and the hook powers off while the
     /// kill thread is still busy. This also fails if the thread gets another
