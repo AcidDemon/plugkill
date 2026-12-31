@@ -1263,6 +1263,7 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
     } else {
         info!("received exit signal, shutting down gracefully");
     }
+    st.stopping = true;
     st.remove_saved();
     drop(st);
     socket::cleanup_socket(socket_path);
@@ -9137,6 +9138,28 @@ mod tests {
         assert_eq!(kill.reason(), "peer lost power");
     }
 
+    /// No poll follows a deliberate stop, so a kill that comes in after it
+    /// is refused, queues nothing and writes no record. The relay powers the
+    /// machine off on the refusal.
+    #[test]
+    fn test_a_kill_that_comes_in_after_a_deliberate_stop_is_refused() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let cfg = Arc::new(RwLock::new(config::Config::default()));
+
+        stop_patrol(&dir.path().join("plugkill.sock"), &state);
+        let resp = socket::handle_kill(&state, &cfg, "peer lost power", Some(0));
+
+        assert!(!resp.ok, "a stopping daemon accepted a kill");
+        assert!(resp.error.unwrap().contains("stopping"));
+        assert_eq!(state.lock().unwrap().kill_pending, None);
+        let start_record = dir.path().join(plugkill_core::persist::START_FILE_NAME);
+        assert!(
+            !start_record.exists(),
+            "a record was written after the stop"
+        );
+    }
+
     /// A kill a peer sent and the daemon accepted, and a daemon that dies
     /// before its next poll: the next start goes on with it, with the
     /// deadline counted from the acceptance.
@@ -9176,6 +9199,46 @@ mod tests {
             )));
             assert_eq!(armed.get(), Some(secs_after(started, 60)));
             assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// A kill that goes on from a record 10 s old with a deadline of 20 s
+    /// shreds for half of the 10 s left. A slow run makes the stop shorter,
+    /// and half of the whole deadline would be 10 s.
+    #[test]
+    fn test_a_kill_that_goes_on_from_its_record_shreds_for_half_the_time_left() {
+        const NAME: &str =
+            "tests::test_a_kill_that_goes_on_from_its_record_shreds_for_half_the_time_left";
+        if let Some(dir) = child_dir(NAME) {
+            let records = install_recording_log(None);
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 20;
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: Some(ago(Duration::from_secs(10))),
+                    record: &kill::no_record,
+                },
+            )));
+            let records = records.lock().unwrap();
+            let stop = records
+                .iter()
+                .find_map(|r| r.message.strip_prefix("the shredding stops in "))
+                .unwrap_or_else(|| panic!("no stop time logged: {records:?}"));
+            let secs: f64 = stop
+                .strip_suffix('s')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| panic!("a stop under 1 s or unreadable: {stop}"));
+            assert!(secs > 2.0 && secs <= 5.0, "the shredding stops in {stop}");
             return;
         }
         let (dir, _uid) = kill_dir();

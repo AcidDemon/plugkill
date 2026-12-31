@@ -4029,6 +4029,48 @@ mod tests {
         assert!(log_file.exists());
     }
 
+    /// A kill that goes on from its record is real under a dry-run config,
+    /// and its notice says so, or the relay sends nothing to the peers.
+    #[test]
+    fn test_a_recorded_kill_tells_the_relay_it_is_real_under_a_dry_run_config() {
+        use std::os::unix::net::UnixListener;
+        const NAME: &str =
+            "kill::tests::test_a_recorded_kill_tells_the_relay_it_is_real_under_a_dry_run_config";
+        if is_child(NAME) {
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = true;
+            config.general.log_file = dir.join("plugkill.log");
+            config.general.relay_socket = Some(dir.join("notify.sock"));
+            config.destruction.do_sync = false;
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "peer lost power",
+                &ExitingPowerOff,
+                &|| (),
+                None,
+                KillStart {
+                    recorded: Some(BootInstant::now()),
+                    record: &no_record,
+                },
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("notify.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let relay = accept_relay_notice(listener, || true);
+
+        let out = run_child(NAME, Some(dir.path()));
+        let relayed = relay.join().unwrap();
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        let (notice, _) = relayed.expect("no notice reached the relay");
+        assert_eq!(notice.reason, "peer lost power");
+        assert!(!notice.dry_run, "the notice of a real kill says dry run");
+    }
+
     /// No relay listening: the sequence carries on.
     #[test]
     fn test_kill_sequence_goes_on_without_a_relay() {

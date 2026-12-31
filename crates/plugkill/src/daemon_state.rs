@@ -127,6 +127,9 @@ pub struct DaemonState {
     /// `socket::handle_kill`, drained by the main loop, never run on the
     /// socket thread.
     pub kill_pending: Option<String>,
+    /// Set by a deliberate stop. `socket::handle_kill` refuses from then on,
+    /// because no poll runs a pending kill and no start record is written.
+    pub stopping: bool,
     /// When power went from AC to Battery (for grace period tracking).
     pub power_unplug_at: Option<BootInstant>,
     /// Whether the trigger-once policy has already fired and needs re-arm.
@@ -180,6 +183,7 @@ impl DaemonState {
             reload_pending: false,
             rebaseline_pending: false,
             kill_pending: None,
+            stopping: false,
             power_unplug_at: None,
             power_trigger_once_fired: false,
             network_link_down_at: None,
