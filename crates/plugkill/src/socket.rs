@@ -11,6 +11,7 @@ use plugkill_core::config::{
 use plugkill_core::error::Error;
 use plugkill_core::ipc::{self, AUTH_REQUIRED_ERROR, BusState, Request, Response, format_duration};
 use plugkill_core::lid::{self, LidState};
+use plugkill_core::log_text::escaped;
 use plugkill_core::network::{self, LinkState};
 use plugkill_core::power::{self, PowerState};
 use plugkill_core::sdcard::{self, SdCardDeviceInfo};
@@ -1560,7 +1561,7 @@ fn handle_allow_last(
         Err(e) => return Response::err(e),
     };
     if let Err(e) = st.allowances.add(allowance) {
-        return Response::err(format!("{selector} not allowed: {e}"));
+        return Response::err(format!("{} not allowed: {e}", escaped(&selector)));
     }
     info!(
         "allowed {selector}{} promoted from the last violation, asked for by {}",
@@ -1599,7 +1600,7 @@ fn handle_revoke(
                 "selector": gone.id.selector(),
             }))
         }
-        None => Response::err(format!("no allowance for {}", id.selector())),
+        None => Response::err(format!("no allowance for {}", escaped(&id.selector()))),
     }
 }
 
@@ -4058,6 +4059,26 @@ mod tests {
         assert!(allowances_of(&st, &cfg, &bl).is_empty());
     }
 
+    /// A selector with a control character is shown as text in the refusal,
+    /// and a plain selector keeps the text of today.
+    #[test]
+    fn test_revoke_refusal_escapes_a_selector() {
+        let (st, _, _) = parts(false);
+
+        let resp = handle_revoke(&st, "sdcard:0xdead\nbeef\u{1b}[2J", Some(0));
+        assert!(!resp.ok);
+        let error = resp.error.expect("refusal has an error");
+        assert_eq!(error, "no allowance for sdcard:0xdead\\nbeef\\x1b[2J");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+
+        let plain = handle_revoke(&st, "usb:dead:beef", Some(0));
+        assert!(!plain.ok);
+        assert_eq!(
+            plain.error.as_deref(),
+            Some("no allowance for usb:dead:beef")
+        );
+    }
+
     /// C6: one goes, then all of them, and revoking what is not there says so.
     #[test]
     fn test_revoke_and_revoke_all() {
@@ -4563,6 +4584,49 @@ mod tests {
                 .add(Allowance::new(id, Grant::Paired, now, None).unwrap())
                 .unwrap();
         }
+    }
+
+    /// A selector with a control character is shown as text in the refusal at
+    /// a full table; a plain selector keeps the text of today; the reply that
+    /// succeeds keeps the exact selector for `revoke` to remove it.
+    #[test]
+    fn test_allow_last_refusal_escapes_a_selector() {
+        let selector = "sdcard:0xdead\nbeef\u{1b}[2J";
+
+        let (st, _, _) = parts(false);
+        fill_the_table(&st);
+        seen(&st, selector.parse().unwrap(), "SD card");
+        let resp = handle_allow_last(&st, None, Some(0), true);
+        assert!(!resp.ok);
+        let error = resp.error.expect("refusal has an error");
+        assert_eq!(
+            error,
+            "sdcard:0xdead\\nbeef\\x1b[2J not allowed: the allowance table is full: it holds 256, the most the saved state can carry; revoke one first"
+        );
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        assert_eq!(st.lock().unwrap().allowances.len(), 256);
+
+        let (st, _, _) = parts(false);
+        fill_the_table(&st);
+        last_violation_on(&st, "5583");
+        let resp = handle_allow_last(&st, None, Some(0), true);
+        assert!(!resp.ok);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some(
+                "usb:0781:5583 not allowed: the allowance table is full: it holds 256, the most the saved state can carry; revoke one first"
+            )
+        );
+
+        let (st, _, _) = parts(false);
+        seen(&st, selector.parse().unwrap(), "SD card");
+        let allowed = handle_allow_last(&st, None, Some(0), true);
+        assert!(allowed.ok, "{:?}", allowed.error);
+        let data = allowed.data.expect("success has data");
+        assert_eq!(data["selector"], selector);
+        let revoked = handle_revoke(&st, data["selector"].as_str().unwrap(), Some(0));
+        assert!(revoked.ok, "{:?}", revoked.error);
+        assert!(st.lock().unwrap().allowances.is_empty());
     }
 
     /// Cerberus F1: at a full table `allow-last` and `pair` answer an error
