@@ -5,7 +5,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
 use nix::unistd::{Pid, UnlinkatFlags, unlinkat};
 use plugkill_core::clock::BootInstant;
-use plugkill_core::config::{Config, swap_target};
+use plugkill_core::config::{Config, config_dir_is_symlink, config_dir_to_remove, swap_target};
 use plugkill_core::error::Error;
 use plugkill_core::log_queue;
 use plugkill_core::relay_notify;
@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -87,6 +87,46 @@ fn mark_kill_started() {
     let _ = KILL_THREAD.set(std::thread::current().id());
 }
 
+/// Where a kill sequence takes its start from, and how it leaves the record
+/// that a later start goes on from.
+pub(crate) struct KillStart<'a> {
+    /// The start the start record holds already. The sequence counts its
+    /// deadline from it, and runs as a real kill whatever the config says.
+    pub(crate) recorded: Option<BootInstant>,
+    /// Writes "kill started" with its start and reason into the start record.
+    /// Must return at once: the kill does not wait for the write.
+    pub(crate) record: &'a dyn Fn(BootInstant, &str),
+}
+
+impl KillStart<'static> {
+    /// A kill that nothing has recorded yet, and that records nothing.
+    #[cfg(test)]
+    pub(crate) fn unrecorded() -> Self {
+        Self {
+            recorded: None,
+            record: &no_record,
+        }
+    }
+}
+
+/// The `record` of a kill whose record is written already.
+pub(crate) fn no_record(_: BootInstant, _: &str) {}
+
+/// Why the systemd watchdog hold will not be retried, noted for the kill
+/// sequence to log after it arms the deadline.
+static WATCHDOG_HOLD_LOST: OnceLock<String> = OnceLock::new();
+
+/// Note that no thread will retry the systemd watchdog hold, with `reason`
+/// saying why. `execute_kill_sequence` logs it after arming the deadline.
+pub(crate) fn note_watchdog_hold_lost(reason: String) {
+    let _ = WATCHDOG_HOLD_LOST.set(reason);
+}
+
+/// The watchdog hold note, if one was set.
+pub(crate) fn watchdog_hold_lost() -> Option<&'static str> {
+    WATCHDOG_HOLD_LOST.get().map(String::as_str)
+}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.
@@ -96,8 +136,9 @@ fn mark_kill_started() {
 /// [`SystemPowerOff`] everywhere but in tests. `block_sleep` asks for a
 /// logind block inhibitor and must return at once; outside tests it is
 /// [`block_sleep_in_background`]. `deadline` is armed with
-/// `destruction.deadline_secs` before anything else happens, and `None` only
-/// when its thread could not be started.
+/// `destruction.deadline_secs` from the start before anything else happens,
+/// and `None` only when its thread could not be started. The start is the
+/// recorded one of `start`, or else now.
 pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
@@ -105,21 +146,30 @@ pub(crate) fn execute_kill_sequence(
     power: &dyn PowerOff,
     block_sleep: &dyn Fn(),
     deadline: Option<&Deadline>,
+    start: KillStart<'_>,
 ) {
-    let dry_run = config.general.dry_run;
+    let dry_run = config.general.dry_run && start.recorded.is_none();
     let deadline_secs = config.destruction.deadline_secs;
     let mut armed = false;
+    let now = BootInstant::now();
+    let started = start.recorded.unwrap_or(now);
 
     if !dry_run {
         mark_kill_started();
         if deadline_secs > 0
             && let Some(deadline) = deadline
         {
-            armed = deadline.arm(Duration::from_secs(deadline_secs));
+            armed = deadline.arm(started, Duration::from_secs(deadline_secs));
         }
     }
-    let shred_for = (deadline_secs > 0).then(|| Duration::from_secs(deadline_secs) / 2);
-    let stop = shred_for.and_then(|d| BootInstant::now().checked_add(d));
+    // Half of the time left before the deadline, so the steps after the
+    // shredding get the other half. A kill that goes on from its record has
+    // less time left than a new one.
+    let shred_for = (deadline_secs > 0)
+        .then(|| started.checked_add(Duration::from_secs(deadline_secs)))
+        .flatten()
+        .map(|end| end.saturating_duration_since(now) / 2);
+    let stop = shred_for.and_then(|d| now.checked_add(d));
 
     if !dry_run {
         // Helper threads were started with every signal blocked, so once this
@@ -128,15 +178,23 @@ pub(crate) fn execute_kill_sequence(
             error!("cannot block signals for the kill sequence: {e}");
         }
 
+        (start.record)(started, reason);
         block_sleep();
     }
 
-    notify_relay(config, reason);
+    notify_relay(config, dry_run, reason);
 
     if dry_run {
         info!("KILL SEQUENCE INITIATED: {reason}");
     } else {
         error!("KILL SEQUENCE INITIATED: {reason}");
+    }
+
+    if let Some(at) = start.recorded {
+        info!(
+            "the kill goes on from its recorded start, {}s ago",
+            BootInstant::now().saturating_duration_since(at).as_secs()
+        );
     }
 
     match (dry_run, deadline_secs, armed) {
@@ -151,10 +209,14 @@ pub(crate) fn execute_kill_sequence(
         }
     }
 
+    if let Some(note) = watchdog_hold_lost() {
+        error!("the systemd watchdog is not extended for the kill: {note}");
+    }
+
     match (dry_run, stop.and(shred_for)) {
         (true, Some(d)) => info!("[DRY RUN] would stop the shredding {d:?} after the start"),
         (true, None) => info!("[DRY RUN] the shredding would have no stop time"),
-        (false, Some(d)) => info!("the shredding stops {d:?} after the start"),
+        (false, Some(d)) => info!("the shredding stops in {d:?}"),
         (false, None) => info!("the shredding has no stop time"),
     }
 
@@ -244,11 +306,11 @@ impl Deadline {
         })
     }
 
-    /// Power off `after` from now. Takes no lock. A deadline once armed stays
-    /// armed, and a second call does not move it. False when `after` is too
-    /// long for the clock.
-    fn arm(&self, after: Duration) -> bool {
-        let Some(at) = BootInstant::now().checked_add(after) else {
+    /// Power off `after` from `start`. Takes no lock. A deadline once armed
+    /// stays armed, and a second call does not move it. False when `after` is
+    /// too long for the clock.
+    fn arm(&self, start: BootInstant, after: Duration) -> bool {
+        let Some(at) = start.checked_add(after) else {
             return false;
         };
         let _ = self.due.set(at);
@@ -259,6 +321,13 @@ impl Deadline {
     #[cfg(test)]
     pub(crate) fn is_armed(&self) -> bool {
         self.due.get().is_some()
+    }
+
+    /// When the deadline powers off once armed, for a test to read while the
+    /// sequence runs.
+    #[cfg(test)]
+    pub(crate) fn due(&self) -> Arc<OnceLock<BootInstant>> {
+        Arc::clone(&self.due)
     }
 }
 
@@ -280,27 +349,54 @@ fn wait_for_deadline(due: &OnceLock<BootInstant>, power: &dyn PowerOff) -> ! {
 /// still running then is left to finish on its own. True if it returned in
 /// time.
 fn sync_within(sync: impl FnOnce() + Send + 'static, limit: Duration) -> bool {
+    match call_within(sync, limit) {
+        Within::Returned(()) => true,
+        Within::NotStarted(e) => {
+            error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
+            false
+        }
+        Within::TimedOut => {
+            warn!("sync has not returned after {limit:?}, going on without waiting for it");
+            false
+        }
+        Within::EndedEarly => {
+            warn!("the sync thread ended before sync returned, going on without it");
+            false
+        }
+    }
+}
+
+/// How a call run by [`call_within`] ended.
+enum Within<T> {
+    Returned(T),
+    /// The helper thread could not be started.
+    NotStarted(io::Error),
+    /// The call had not returned at the limit.
+    TimedOut,
+    /// The helper thread ended without the call returning.
+    EndedEarly,
+}
+
+/// Run `call` on a helper thread and wait for it for at most `limit`. A call
+/// still running then is left to finish on its own. Logs nothing, so the
+/// caller can name what ran.
+fn call_within<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+    limit: Duration,
+) -> Within<T> {
     let (done, returned) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("plugkill-sync".into())
         .spawn(move || {
-            sync();
-            let _ = done.send(());
+            let _ = done.send(call());
         });
     if let Err(e) = spawned {
-        error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
-        return false;
+        return Within::NotStarted(e);
     }
     match returned.recv_timeout(limit) {
-        Ok(()) => true,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("sync has not returned after {limit:?}, going on without waiting for it");
-            false
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("the sync thread ended before sync returned, going on without it");
-            false
-        }
+        Ok(value) => Within::Returned(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => Within::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Within::EndedEarly,
     }
 }
 
@@ -329,16 +425,11 @@ pub(crate) fn block_sleep_in_background<T: 'static>(
 /// Tell plugkill-relay that a kill is starting, so the peers hear of it before
 /// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
 /// on whatever the relay answers.
-fn notify_relay(config: &Config, reason: &str) {
+fn notify_relay(config: &Config, dry_run: bool, reason: &str) {
     let Some(socket) = &config.general.relay_socket else {
         return;
     };
-    match relay_notify::notify_kill(
-        socket,
-        reason,
-        config.general.dry_run,
-        relay_notify::NOTIFY_BUDGET,
-    ) {
+    match relay_notify::notify_kill(socket, reason, dry_run, relay_notify::NOTIFY_BUDGET) {
         Ok(answer @ relay_notify::Answer::NotSent) => {
             error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
         }
@@ -795,7 +886,8 @@ fn open_error(path: &Path, e: io::Error) -> Error {
 }
 
 /// Overwrite the open file `file` (`path`) with random data, `SHRED_PASSES`
-/// times with an fsync after each, up to the size it has now.
+/// times with an fsync after each and one more after the last, up to the
+/// size it has now.
 ///
 /// `expected` is the file the caller looked at before it opened `path`. The
 /// name can be pointed at another file between the look and the open, for
@@ -887,6 +979,18 @@ fn overwrite_open_file(
         file.sync_all()
             .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
     }
+
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // first fsync, and the second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    if budget.reached_stop() {
+        return Err(Error::Kill(format!(
+            "overwriting {} was cut short at the stop time of the shredding",
+            path.display()
+        )));
+    }
+    file.sync_all()
+        .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
 
     Ok(())
 }
@@ -1373,7 +1477,21 @@ const MIB: u64 = 1 << 20;
 /// during the first dd run. The descriptor for the last run is moved into the
 /// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
 /// device when its last opener closes, and that flush belongs in the child.
+///
+/// A regular file gets one more fsync after the last dd run, from the daemon
+/// on a clone of the descriptor it checked. The sequence waits for it for at
+/// most [`SYNC_TIMEOUT`].
 fn overwrite_swap(path: &Path) -> Result<(), Error> {
+    overwrite_swap_with(path, |file| file.sync_all(), SYNC_TIMEOUT)
+}
+
+/// [`overwrite_swap`], with `fsync` as the fsync of a regular file after the
+/// last dd run, waited for at most `limit`.
+fn overwrite_swap_with(
+    path: &Path,
+    fsync: impl FnOnce(File) -> io::Result<()> + Send + 'static,
+    limit: Duration,
+) -> Result<(), Error> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         Error::Kill(format!("{what} swap device {}: {e}", path.display()))
     };
@@ -1420,19 +1538,46 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
         Err(e) => return Err(fail("cannot clear O_NONBLOCK on", &e)),
     }
 
+    let kept = if meta.file_type().is_file() {
+        Some(file.try_clone().map_err(|e| fail("cannot clone", &e))?)
+    } else {
+        None
+    };
+
     let (whole, rest) = (size / MIB, size % MIB);
     if rest == 0 {
-        return overwrite_part(file, MIB, whole, 0, path);
+        overwrite_part(file, MIB, whole, 0, path)?;
+    } else {
+        if whole > 0 {
+            // The clone shares the file offset, which the rewind puts back at 0.
+            let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+            overwrite_part(clone, MIB, whole, 0, path)?;
+            file.rewind()
+                .map_err(|e| fail("cannot seek to the start of", &e))?;
+        }
+        let bs = 1 << rest.trailing_zeros();
+        overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)?;
     }
-    if whole > 0 {
-        // The clone shares the file offset, which the rewind puts back at 0.
-        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
-        overwrite_part(clone, MIB, whole, 0, path)?;
-        file.rewind()
-            .map_err(|e| fail("cannot seek to the start of", &e))?;
+
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // fsync of dd, and this second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    let unconfirmed = |why: &dyn std::fmt::Display| {
+        Error::Kill(format!(
+            "overwrote swap file {}, but its last fsync was not confirmed: {why}",
+            path.display()
+        ))
+    };
+    match call_within(move || fsync(kept), limit) {
+        Within::Returned(Ok(())) => Ok(()),
+        Within::Returned(Err(e)) => Err(unconfirmed(&e)),
+        Within::NotStarted(e) => Err(unconfirmed(&format!("cannot start a thread for it: {e}"))),
+        Within::TimedOut => Err(unconfirmed(&format!("it has not returned after {limit:?}"))),
+        Within::EndedEarly => Err(unconfirmed(&"its thread ended before it returned")),
     }
-    let bs = 1 << rest.trailing_zeros();
-    overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)
 }
 
 /// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
@@ -1440,9 +1585,11 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 /// makes a short read from /dev/urandom still count as a full block.
 /// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
 /// cuts a regular file on its standard output to the end of the run without
-/// it. `conv=fsync` gets the data to disk before power-off, which does not
-/// sync. Any exit status other than success is an error, and so is a run
-/// longer than [`DD_TIMEOUT`], which is killed.
+/// it. `conv=fsync` makes dd fsync the target before it exits, since the
+/// power-off does not sync. On ext4 with `data=journal`, Linux 6.1 leaves the
+/// data of that fsync in the journal, see [`overwrite_swap`]. Any exit status
+/// other than success is an error, and so is a run longer than
+/// [`DD_TIMEOUT`], which is killed.
 fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
     let mut dd = Command::new("dd");
     dd.arg("if=/dev/urandom")
@@ -1473,30 +1620,6 @@ fn clear_nonblock(file: &File) -> nix::Result<()> {
     let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
     fcntl(fd, FcntlArg::F_SETFL(flags.difference(OFlag::O_NONBLOCK)))?;
     Ok(())
-}
-
-/// The directory `melt_self` removes: the one holding the config that was
-/// loaded, so FreeBSD's `/usr/local/etc/plugkill` is not missed and a custom
-/// `--config` is not left behind.
-///
-/// `None` unless that directory is an absolute, traversal-free path whose
-/// final component is literally named `plugkill`. Both documented layouts
-/// (`/etc/plugkill`, `/usr/local/etc/plugkill`) match; anything else refuses,
-/// since this feeds a `remove_dir_all` run right before poweroff and a wrong
-/// guess (e.g. `--config /usr/local/plugkill.toml` shredding `/usr/local`)
-/// cannot be undone or even diagnosed afterward.
-fn config_dir_to_remove(config_path: &Path) -> Option<&Path> {
-    let parent = config_path.parent()?;
-    if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
-        return None;
-    }
-    (parent.file_name() == Some(OsStr::new("plugkill"))).then_some(parent)
-}
-
-/// Whether the directory `melt_self` would remove is a symlink, without
-/// following it.
-fn config_dir_is_symlink(dir: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Remove the config directory, or the link in its place, and log an error if
@@ -2911,6 +3034,37 @@ mod tests {
     }
 
     #[test]
+    fn test_the_overwrite_stops_before_the_second_fsync_after_the_last_pass_at_the_stop_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one_chunk.bin");
+        zero_file(&path, SHRED_BUF_SIZE);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let id = FileId::of(&lstat(&path).unwrap());
+
+        // The file is one chunk, so before the second fsync there is one
+        // chunk check and one fsync check per pass.
+        let t0 = BootInstant::now();
+        let reads = Cell::new(0u32);
+        let checks_before_second_fsync = 2 * SHRED_PASSES;
+        let mut budget = budget_stopping_at(later(t0, 1), || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= checks_before_second_fsync {
+                t0
+            } else {
+                later(t0, 2)
+            }
+        });
+
+        let err = overwrite_open_file(&mut file, &path, id, &mut budget).unwrap_err();
+
+        assert!(err.to_string().contains("cut short"), "{err}");
+        assert_eq!(reads.get(), checks_before_second_fsync + 1);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), SHRED_BUF_SIZE);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[test]
     fn test_a_configured_file_after_the_stop_time_is_not_opened() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.txt");
@@ -3069,6 +3223,7 @@ mod tests {
                 &NoPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             return;
         }
@@ -3118,6 +3273,7 @@ mod tests {
                 &NoPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             return;
         }
@@ -3419,6 +3575,81 @@ mod tests {
         let data = fs::read(&path).unwrap();
         assert_eq!(data.len(), 6144);
         assert!(data.chunks(2048).all(|b| b.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_last_fsync_of_a_swap_file_that_never_returns_holds_the_wipe_until_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let (started_at, started) = mpsc::channel();
+        let (never, hang) = mpsc::channel::<()>();
+        std::mem::forget(never);
+
+        let start = Instant::now();
+        let err = overwrite_swap_with(
+            &path,
+            move |_file| {
+                let _ = started_at.send(Instant::now());
+                let _ = hang.recv();
+                Ok(())
+            },
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        let in_fsync = started.recv().unwrap().elapsed();
+
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(in_fsync < Duration::from_millis(500), "{in_fsync:?}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: \
+                 it has not returned after 300ms",
+                path.display()
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_failed_last_fsync_of_a_swap_file_is_returned_after_the_full_overwrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let ino = fs::metadata(&path).unwrap().ino();
+
+        let err = overwrite_swap_with(
+            &path,
+            move |file| {
+                assert_eq!(file.metadata().unwrap().ino(), ino);
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            },
+            SYNC_TIMEOUT,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: {}",
+                path.display(),
+                io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
     }
 
     #[cfg(target_os = "linux")]
@@ -3732,50 +3963,6 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[test]
-    fn test_config_dir_to_remove() {
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/config.toml")),
-            Some(Path::new("/etc/plugkill"))
-        );
-        // FreeBSD path from the README.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/etc/plugkill/config.toml")),
-            Some(Path::new("/usr/local/etc/plugkill"))
-        );
-        // Parent is a top-level directory, not named plugkill: refuse, that
-        // would shred /etc.
-        assert_eq!(config_dir_to_remove(Path::new("/etc/plugkill.toml")), None);
-        assert_eq!(config_dir_to_remove(Path::new("/config.toml")), None);
-        // Config path at the filesystem root itself: parent() is None.
-        assert_eq!(config_dir_to_remove(Path::new("/")), None);
-        // Two levels deep but not plugkill's own directory: refuse. A depth
-        // check alone would have accepted these and shredded someone else's
-        // directory.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/home/alice/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/var/lib/config.toml")),
-            None
-        );
-        // Relative paths and traversal: refuse.
-        assert_eq!(config_dir_to_remove(Path::new("config.toml")), None);
-        assert_eq!(
-            config_dir_to_remove(Path::new("etc/plugkill/config.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/../../config.toml")),
-            None
-        );
-    }
-
     /// Wait up to 10 seconds for the relay to connect, read the notice,
     /// evaluate `check`, and answer `Logged`. The deadline bounds only a
     /// failed run: a passing test returns as soon as the notice arrives.
@@ -3827,6 +4014,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
@@ -3857,6 +4045,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
@@ -3875,25 +4064,6 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
-    }
-
-    #[test]
-    fn test_config_dir_is_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("config.toml"), "").unwrap();
-        let link = dir.path().join("plugkill");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        assert!(config_dir_is_symlink(&link));
-
-        let plain_parent = dir.path().join("plain");
-        fs::create_dir(&plain_parent).unwrap();
-        let plain = plain_parent.join("plugkill");
-        fs::create_dir(&plain).unwrap();
-        assert!(!config_dir_is_symlink(&plain));
-        assert!(!config_dir_is_symlink(&dir.path().join("missing")));
     }
 
     #[test]
@@ -4163,6 +4333,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4223,6 +4394,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| checking_sleep_block(&key),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4274,6 +4446,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| fs::write(&marker, b"ran").unwrap(),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4325,6 +4498,7 @@ mod tests {
             &NoPowerOff,
             &|| asked.set(asked.get() + 1),
             None,
+            KillStart::unrecorded(),
         );
         assert_eq!(asked.get(), 0);
     }
@@ -4381,6 +4555,7 @@ mod tests {
                     )
                 },
                 Some(&deadline),
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4435,6 +4610,7 @@ mod tests {
             &NoPowerOff,
             &|| (),
             Some(&deadline),
+            KillStart::unrecorded(),
         );
         assert!(!deadline.is_armed());
         std::thread::sleep(Duration::from_millis(1500));
@@ -4581,6 +4757,7 @@ mod tests {
                     println!("the other thread panicked: {}", other.join().is_err());
                 },
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4612,7 +4789,7 @@ mod tests {
             install_panic_hook(&KillThreadPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4654,7 +4831,7 @@ mod tests {
             install_panic_hook(&RecordingPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4690,7 +4867,7 @@ mod tests {
             install_panic_hook(&ExitingPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(20));
             println!("the deadline did not power off");
             std::process::exit(0);
@@ -4773,6 +4950,7 @@ mod tests {
                 &ExitingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4929,7 +5107,7 @@ mod tests {
             log::set_max_level(log::LevelFilter::Trace);
             assert!(log_queue::switch());
             let deadline = Deadline::start(&StandInCommandPowerOff).unwrap();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the deadline did not power off");
             std::process::exit(0);
@@ -4945,6 +5123,101 @@ mod tests {
         );
         assert!(stdout.contains("log records: 0\n"), "{stdout}");
         assert!(stderr.contains("out\nerr\n"), "{stderr}");
+    }
+
+    /// A panic on the reader of a child's output after a kill has started:
+    /// the hook writes its line on the reader's small stack, and the kill
+    /// goes on.
+    #[test]
+    fn test_a_panic_on_the_reader_of_a_child_logs_and_the_kill_goes_on() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_reader_of_a_child_logs_and_the_kill_goes_on";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            assert!(log_queue::switch());
+            install_panic_hook(&ExitingPowerOff);
+            mark_kill_started();
+            let (done, ended) = mpsc::channel::<()>();
+            log_queue::spawn_child_reader(Box::new(move || {
+                let _done = done;
+                panic!("fake reader panicked");
+            }))
+            .unwrap();
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(10)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(log_queue::drain());
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child: {out:?}");
+        assert!(
+            stdout.contains("the kill thread is still running"),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "panic on thread plugkill-child-log during the kill sequence, the kill goes on: "
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains("fake reader panicked"), "{stderr}");
+    }
+
+    /// A second panic on the reader of a child's output, in a drop during its
+    /// unwind, powers off from the reader's small stack. The stand-in runs the
+    /// power-off command the way the real one is run, the deepest path of
+    /// [`power_off`].
+    #[test]
+    fn test_a_panic_during_an_unwind_on_the_reader_of_a_child_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_during_an_unwind_on_the_reader_of_a_child_powers_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            assert!(log_queue::switch());
+            install_panic_hook(&StandInCommandPowerOff);
+            mark_kill_started();
+            log_queue::spawn_child_reader(Box::new(|| {
+                let _guard = PanicOnDrop;
+                panic!("fake reader panicked");
+            }))
+            .unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("command: Err(\"sh exited with exit status: 3\")"),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "panic on thread plugkill-child-log during the kill sequence, powering off: "
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("power-off: Command failed: sh exited with exit status: 3"),
+            "{stderr}"
+        );
+        assert!(stderr.lines().any(|l| l == "out"), "{stderr}");
+        assert!(stderr.lines().any(|l| l == "err"), "{stderr}");
     }
 
     /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a

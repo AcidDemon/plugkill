@@ -687,7 +687,7 @@ fn handle_request(
         }
         Request::Revoke { selector } => handle_revoke(state, &selector, peer_uid),
         Request::RevokeAll => handle_revoke_all(state, peer_uid),
-        Request::Kill { reason } => handle_kill(state, &reason, peer_uid),
+        Request::Kill { reason } => handle_kill(state, config, &reason, peer_uid),
     };
     if saves && response.ok {
         answer_after_save(response, state, config, baselines)
@@ -1459,7 +1459,7 @@ fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Valu
             serde_json::json!({
                 "selector": a.id.selector(),
                 "bus": a.id.bus(),
-                "name": a.name,
+                "name": a.name.as_deref().map(one_line),
                 "granted_by": a.granted_by.as_str(),
                 "age_secs": a.age(now).as_secs(),
                 // Rounded up, like a pending grace: the last second before
@@ -1616,15 +1616,23 @@ fn handle_revoke_all(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> 
     }))
 }
 
-/// Record a kill request. The main loop runs the sequence: it owns the config
-/// and the single `kill::execute_kill_sequence` call site, so a socket kill
-/// honors dry_run, `[destruction]` and `commands.kill_commands` exactly as a
-/// locally detected violation does.
+/// Record a kill request: in the start record, unless the config says dry
+/// run, and in `kill_pending`. The first kill recorded keeps its start and its
+/// reason. The main loop runs the sequence: it owns the config and the
+/// `kill::execute_kill_sequence` call site, so a socket kill honors
+/// `[destruction]` and `commands.kill_commands` as a locally detected
+/// violation does. A kill in the start record runs for real even when a
+/// reload switches dry run on before the poll.
 ///
 /// Refuses in two cases, both of which make the relay fall back to a direct
 /// poweroff rather than leaving the request silently unhonored:
 /// non-root peers, and learn mode.
-fn handle_kill(state: &Arc<Mutex<DaemonState>>, reason: &str, peer_uid: Option<u32>) -> Response {
+pub(crate) fn handle_kill(
+    state: &Arc<Mutex<DaemonState>>,
+    config: &Arc<RwLock<Config>>,
+    reason: &str,
+    peer_uid: Option<u32>,
+) -> Response {
     // Authorization before mode: an unauthorized caller learns nothing about
     // the daemon's state.
     if !kill_authorized(peer_uid) {
@@ -1632,6 +1640,8 @@ fn handle_kill(state: &Arc<Mutex<DaemonState>>, reason: &str, peer_uid: Option<u
         return Response::err("kill requires root");
     }
 
+    // Before the state lock: the lock order is config, baselines, state.
+    let dry_run = config.read().unwrap().general.dry_run;
     let mut st = state.lock().unwrap();
 
     // Learn mode does not suppress a peer's kill. Unlike a local violation it
@@ -1644,7 +1654,14 @@ fn handle_kill(state: &Arc<Mutex<DaemonState>>, reason: &str, peer_uid: Option<u
         return Response::err("daemon in learn mode, refusing remote kill");
     }
 
-    st.kill_pending = Some(reason.to_string());
+    // Recorded before the answer, so that a daemon that dies before its next
+    // poll goes on with this kill at its next start. An error in the answer
+    // would make the relay power off without the kill sequence, so a failed
+    // write only logs.
+    if !dry_run && let Err(e) = st.persist.record_kill(BootInstant::now(), reason) {
+        error!("cannot record the kill in the start record, it runs at the next poll: {e}");
+    }
+    st.kill_pending.get_or_insert_with(|| reason.to_string());
     error!("kill sequence requested via socket command: {reason}");
 
     Response::ok(serde_json::json!({
@@ -1896,6 +1913,34 @@ mod tests {
             .expect("the row carries the name");
 
         assert!(!name.contains('\n'), "one name, one row: {name:?}");
+        assert!(name.chars().count() <= MAX_LINE, "{name:?}");
+    }
+
+    /// An allowance keeps the name its device gave, and the tray and the
+    /// dashboard draw it as one row, like the name of a violation.
+    #[test]
+    fn test_an_allowance_name_is_one_short_line() {
+        let now = BootInstant::now();
+        let nasty = format!(
+            "Mouse\n\u{1b}[2K1050:0407 Yubico YubiKey{}",
+            "!".repeat(100)
+        );
+        let mut table = AllowanceTable::new();
+        table
+            .add(
+                Allowance::new(usb_ref(), Grant::Paired, now, None)
+                    .unwrap()
+                    .with_name(Some(nasty)),
+            )
+            .unwrap();
+
+        let json = allowances_json(&table, now);
+        let name = json
+            .pointer("/0/name")
+            .and_then(|v| v.as_str())
+            .expect("the row carries the name");
+
+        assert!(!name.chars().any(char::is_control), "{name:?}");
         assert!(name.chars().count() <= MAX_LINE, "{name:?}");
     }
 
@@ -2706,6 +2751,10 @@ mod tests {
         Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)))
     }
 
+    fn default_config() -> Arc<RwLock<Config>> {
+        Arc::new(RwLock::new(Config::default()))
+    }
+
     /// A journal line has to say who, and stay readable when the kernel gives
     /// us nothing or the uid has no passwd entry.
     #[test]
@@ -3175,7 +3224,7 @@ mod tests {
     #[test]
     fn test_handle_kill_sets_pending() {
         let st = state();
-        let resp = handle_kill(&st, "peer alpha lost AC power", Some(0));
+        let resp = handle_kill(&st, &default_config(), "peer alpha lost AC power", Some(0));
         assert!(resp.ok);
         assert_eq!(
             st.lock().unwrap().kill_pending.as_deref(),
@@ -3189,7 +3238,7 @@ mod tests {
         // through the same path a local violation takes, so nothing here may
         // flip armed/mode or count a violation.
         let st = state();
-        handle_kill(&st, "test", Some(0));
+        handle_kill(&st, &default_config(), "test", Some(0));
         let s = st.lock().unwrap();
         assert!(s.armed);
         assert_eq!(s.mode, DaemonMode::Enforce);
@@ -3203,7 +3252,7 @@ mod tests {
     fn test_handle_kill_refused_in_learn_mode() {
         let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
 
-        let resp = handle_kill(&st, "peer alpha lost AC power", Some(0));
+        let resp = handle_kill(&st, &default_config(), "peer alpha lost AC power", Some(0));
 
         assert!(!resp.ok, "learn mode must refuse, not silently accept");
         assert!(resp.error.unwrap().contains("learn mode"));
@@ -3275,7 +3324,7 @@ mod tests {
     fn test_handle_kill_checks_authorization_before_mode() {
         let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
 
-        let resp = handle_kill(&st, "test", Some(1000));
+        let resp = handle_kill(&st, &default_config(), "test", Some(1000));
 
         assert!(!resp.ok);
         assert!(resp.error.unwrap().contains("root"));
@@ -3467,6 +3516,7 @@ mod tests {
         };
         crate::poll_baselines(
             || Ok((undocked.clone(), HashMap::new())),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &st,

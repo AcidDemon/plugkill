@@ -3,7 +3,9 @@ mod kill;
 mod socket;
 
 use clap::Parser;
-use daemon_state::{DaemonState, Grace, HandledViolation, Mutex, RwLock, Violation};
+use daemon_state::{
+    DaemonState, Grace, HandledViolation, Mutex, RunningSuspend, RwLock, Violation,
+};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
 use plugkill_core::clock::{BootInstant, SleepClocks};
@@ -431,6 +433,16 @@ fn main() {
 
     kill::install_panic_hook(&kill::SystemPowerOff);
 
+    finish_started_kill(
+        &persist,
+        || config::load(&cli.config),
+        &cli.config,
+        BootInstant::now(),
+        &kill::SystemPowerOff,
+        || prepare_started_kill(notify_socket.clone()),
+        &block_sleep_for_kill,
+    );
+
     let mut cfg = match config::load(&cli.config) {
         Ok(c) => c,
         Err(e) => {
@@ -565,8 +577,12 @@ fn main() {
     let config_path = std::fs::canonicalize(&cli.config).unwrap_or_else(|_| cli.config.clone());
     let mut initial_state = DaemonState::new(initial_mode, config_path, persist);
     if let Some(s) = &saved {
-        initial_state.restore(s, &from_saved);
+        initial_state.restore(s, &from_saved, SleepClocks::now());
     }
+    let wake = Arc::new(PollWake::resuming(
+        initial_state.network_down_suspends,
+        initial_state.network_down_held,
+    ));
     let daemon_state = Arc::new(Mutex::new(initial_state));
 
     // Capture the baselines the saved state did not give back.
@@ -805,7 +821,6 @@ fn main() {
 
     let mut notify_warned = false;
 
-    let wake = Arc::new(PollWake::default());
     lid::watch_sleep({
         let wake = Arc::clone(&wake);
         move |event| match event {
@@ -825,270 +840,47 @@ fn main() {
         }
     });
 
-    // Main polling loop
-    while !stopping.load(Ordering::Relaxed) {
-        // One lock acquisition for everything this iteration reads off the
-        // shared state: the disarm-expiry re-arm, the learn-mode expiry, the
-        // re-baseline flag, the armed flag, and any kill a relay peer queued.
-        // handle_arm sets armed, disarm_until and rebaseline_pending together,
-        // so reading them in separate acquisitions can see an arm as armed
-        // with its re-baseline still pending and run one detection pass
-        // against the pre-disarm baseline. The learn-mode expiry sets enforce
-        // mode and the re-baseline flag together for the same reason. The
-        // guard drops here: capture_baselines below re-locks daemon_state for
-        // the power, network and lid baselines.
-        let now = BootInstant::now();
-        let (needs_rebaseline, is_armed, remote_kill) = {
-            let mut st = daemon_state.lock().unwrap();
-            if st.rearm_if_expired(now) {
-                info!("disarm timeout expired, re-arming");
-            }
-            if st.enforce_if_learn_expired(now) {
-                warn!("learning mode timeout expired: new baselines, then back to enforce mode");
-            }
-            // One warning per allowance as its deadline comes up, so the
-            // journal says why the device is about to turn into a violation
-            // before it does. Spec C2.
-            for (selector, left) in st.allowances.due_to_warn(now, EXPIRY_WARN_AHEAD) {
-                warn!(
-                    "allowance {selector} expires in {}s, the device will become a violation",
-                    left.as_secs()
-                );
-            }
-            // An expired allowance is dropped here rather than silently: the
-            // device it covered is still plugged in and becomes a violation on
-            // this very poll. Spec C2.
-            for gone in st.allowances.sweep(now) {
-                info!(
-                    "allowance expired: {}{}, no longer accepted",
-                    gone.id,
-                    shown(&gone.name)
-                );
-            }
-            if st.pairing.is_some_and(|w| w.until <= now) {
-                st.pairing = None;
-                info!("pairing window closed with nothing admitted");
-            }
-            (
-                std::mem::take(&mut st.rebaseline_pending),
-                st.armed,
-                st.kill_pending.take(),
-            )
-        };
-
-        poll_baselines(
-            capture_usb_baseline,
-            &config_arc,
-            &baselines,
-            &daemon_state,
-            needs_rebaseline,
-            &mut baseline_failures,
-            now,
-        );
-
-        // Handle config reload
-        {
-            let mut st = daemon_state.lock().unwrap();
-            if st.reload_pending {
-                st.reload_pending = false;
-                drop(st); // Release lock before doing I/O
-
-                match load_config() {
-                    Ok(mut new_cfg) => {
-                        // Preserve CLI overrides
-                        if cli.dry_run {
-                            new_cfg.general.dry_run = true;
-                        }
-                        if cli.no_usb {
-                            new_cfg.general.watch_usb = false;
-                        }
-                        if cli.no_thunderbolt {
-                            new_cfg.general.watch_thunderbolt = false;
-                        }
-                        if cli.no_sdcard {
-                            new_cfg.general.watch_sdcard = false;
-                        }
-                        if cli.no_power {
-                            new_cfg.general.watch_power = false;
-                        }
-                        if cli.no_network {
-                            new_cfg.general.watch_network = false;
-                        }
-                        if cli.no_lid {
-                            new_cfg.general.watch_lid = false;
-                        }
-                        if cli.no_pci {
-                            new_cfg.general.watch_pci = false;
-                        }
-                        if cli.no_display {
-                            new_cfg.general.watch_display = false;
-                        }
-
-                        let lid_switched_on = new_cfg.general.watch_lid
-                            && !config_arc.read().unwrap().general.watch_lid;
-                        let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
-                        let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
-                        info!("configuration reloaded successfully");
-                        if lid_switched_on && sleep_inhibitor.is_none() {
-                            sleep_inhibitor = take_sleep_inhibitor();
-                        }
-                        for change in lowered {
-                            warn!("{change}");
-                        }
-
-                        // A bus this reload switched on has no baseline yet and
-                        // its checker short-circuits on None. Buses that already
-                        // have one keep it, except power and lid when their
-                        // policy leaves monitor: re-baselining an armed bus
-                        // would accept whatever was plugged in since.
-                        let cfg = config_arc.read().unwrap();
-                        warn_no_mains_supply(&cfg, power::reports_mains_supply);
-                        warn_monitor_only(&cfg);
-                        warn_folders_to_remove(&cfg);
-                        check_swap_tools(&cfg);
-                        if cfg.general.watch_lid {
-                            warn_short_inhibit_delay(&cfg);
-                        }
-                        let mut bl = baselines.write().unwrap();
-                        reload_baselines(
-                            &old_cfg,
-                            &cfg,
-                            &mut bl,
-                            &daemon_state,
-                            &mut baseline_failures,
-                            now,
-                        );
-                    }
-                    Err(e) => {
-                        error!("config reload failed: {e}");
-                    }
-                }
-            }
-        }
-
-        // Re-read every iteration so a reloaded general.sleep_ms takes effect
-        // without a restart. Both sleep sites below are after this point.
-        let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
-
-        // The checkers hold read locks internally; the violation is processed
-        // below with none of them held.
-        let going_to_sleep = wake.take_going_to_sleep();
-        let resumed = wake.take_resumed();
-        // Also on a pass that skips the checks, so a sleep is seen whenever
-        // it happens.
-        let suspends = wake.suspends(SleepClocks::now());
-        let watch_lid = config_arc.read().unwrap().general.watch_lid;
-        let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
-            PollAction::Skip => {
-                daemon_state.lock().unwrap().last_handled = None;
-                release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
-                retake_after_resume(
-                    &mut sleep_inhibitor,
-                    resumed,
-                    watch_lid,
-                    take_sleep_inhibitor,
-                );
-                daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
-                ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
-                signals.unblocked(|| wake.wait(sleep_duration));
-                continue;
-            }
-            PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
-            PollAction::Check => (
-                detect_violations(&config_arc, &baselines, &daemon_state, now)
-                    .or_else(|| {
-                        check_power_violation(
-                            &config_arc,
-                            &baselines,
-                            &daemon_state,
-                            going_to_sleep,
-                        )
-                        .map(|d| Violation::event("power", d))
-                    })
-                    .or_else(|| {
-                        check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
-                            .map(|d| Violation::event("network", d))
-                    })
-                    .or_else(|| {
-                        check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
-                            .map(|d| Violation::event("lid", d))
-                    })
-                    .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
-                    .or_else(|| {
-                        check_display_violation(&config_arc, &baselines, &daemon_state, now)
-                    }),
-                false,
-            ),
-        };
-
-        // A device appearing while a pairing window is open is admitted rather
-        // than killed for, and the window closes behind it. Spec B1, B2.
-        let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
-
-        // Process violation outside of read locks
-        let mut kill = None;
-        if let Some(violation) = violation {
-            daemon_state
-                .lock()
-                .unwrap()
-                .record_violation(violation.clone());
-            if handle_violation(&daemon_state, &violation, &config_arc.read().unwrap()) {
-                kill = Some(violation.description);
-            } else if from_remote_kill {
-                // handle_kill checked the mode at the socket and answered
-                // ok:true, so the relay will not fall back to a poweroff. A
-                // learn command landing between that answer and this drain
-                // therefore drops a kill nothing else covers. Accepted design
-                // limit, but it does not get to be silent.
-                warn!(
-                    "drained remote kill dropped: daemon entered learn mode after the socket accepted it"
-                );
-            }
-        } else {
-            daemon_state.lock().unwrap().last_handled = None;
-        }
-
-        let dry_run = config_arc.read().unwrap().general.dry_run;
-        release_unless_killing(
-            &mut sleep_inhibitor,
-            going_to_sleep,
-            kill.is_some() && !dry_run,
-        );
-        if let Some(description) = kill {
-            // A real kill can run for minutes (shredding, swap wipe,
-            // commands with their own timeout) and pings nothing
-            // meanwhile. The watchdog must not abort it halfway.
-            let retry_socket = notify_socket.clone();
-            hold_watchdog_for_kill(
-                dry_run,
-                |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
-                move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
-                || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
-            );
+    let readers = DeviceReaders {
+        capture_usb: Box::new(capture_usb_baseline),
+        enumerate_usb: Box::new(usb::enumerate_devices),
+        read_power: Box::new(power::read_power_state),
+        read_lid: Box::new(lid::read_lid_state),
+    };
+    let notify: Arc<NotifyFn> = Arc::new(sd_notify);
+    let kill_sequence =
+        |config: &config::Config, description: &str, _dry_run: bool, start: kill::KillStart<'_>| {
             kill::execute_kill_sequence(
-                &config_arc.read().unwrap(),
+                config,
                 &cli.config,
-                &description,
+                description,
                 &kill::SystemPowerOff,
                 &block_sleep_for_kill,
                 deadline.as_ref(),
+                start,
             );
-            if dry_run {
-                warn!("[DRY RUN] continuing patrol");
-            }
-        }
-        retake_after_resume(
-            &mut sleep_inhibitor,
-            resumed,
-            watch_lid,
-            take_sleep_inhibitor,
-        );
+        };
 
-        // After the checks, never before them: the save can wait for the
-        // state lock while a socket command writes.
-        daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
-        daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
-        ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
+    // Main polling loop
+    while !stopping.load(Ordering::Relaxed) {
+        let sleep_duration = poll_once(
+            BootInstant::now(),
+            Arc::clone(&daemon_state),
+            Arc::clone(&config_arc),
+            Arc::clone(&baselines),
+            &readers,
+            &kill_sequence,
+            PollRuntime {
+                cli: &cli,
+                load_config: load_config.as_ref(),
+                baseline_failures: &mut baseline_failures,
+                sleep_inhibitor: &mut sleep_inhibitor,
+                notify_socket: notify_socket.as_deref(),
+                notify_warned: &mut notify_warned,
+                notify: &notify,
+                wake: wake.as_ref(),
+                take_inhibitor: &take_sleep_inhibitor,
+            },
+        );
         signals.unblocked(|| wake.wait(sleep_duration));
     }
 
@@ -1096,6 +888,294 @@ fn main() {
     drop(signals);
     stop_patrol(&cli.socket, &daemon_state);
     log_queue::drain();
+}
+
+/// The notify call the poll pass sends its watchdog hold through.
+type NotifyFn = dyn Fn(Option<&OsStr>, &[u8], Duration) -> std::io::Result<()> + Send + Sync;
+
+/// The device reads one poll pass makes, so a test can hand in fakes.
+struct DeviceReaders {
+    capture_usb: Box<dyn Fn() -> Result<(DeviceSnapshot, UsbNames), Error>>,
+    enumerate_usb: Box<dyn Fn() -> Result<DeviceSnapshot, Error>>,
+    read_power: Box<dyn Fn() -> PowerState>,
+    read_lid: Box<dyn Fn() -> LidState>,
+}
+
+/// The daemon around one poll pass that is not the state, config, baselines,
+/// device reads or kill function.
+struct PollRuntime<'a, T> {
+    cli: &'a Cli,
+    load_config: &'a socket::LoadConfig,
+    baseline_failures: &'a mut BaselineFailures,
+    sleep_inhibitor: &'a mut Option<T>,
+    notify_socket: Option<&'a OsStr>,
+    notify_warned: &'a mut bool,
+    notify: &'a Arc<NotifyFn>,
+    wake: &'a PollWake,
+    take_inhibitor: &'a dyn Fn() -> Option<T>,
+}
+
+/// One pass of the patrol loop: drain the state, capture or retry baselines,
+/// reload the config, run the checks, and start the kill when one follows.
+/// Returns how long the loop sleeps before the next pass.
+fn poll_once<T>(
+    now: BootInstant,
+    daemon_state: Arc<Mutex<DaemonState>>,
+    config_arc: Arc<RwLock<config::Config>>,
+    baselines: Arc<RwLock<Baselines>>,
+    readers: &DeviceReaders,
+    kill_fn: &dyn Fn(&config::Config, &str, bool, kill::KillStart<'_>),
+    runtime: PollRuntime<'_, T>,
+) -> Duration {
+    let PollRuntime {
+        cli,
+        load_config,
+        baseline_failures,
+        sleep_inhibitor,
+        notify_socket,
+        notify_warned,
+        notify,
+        wake,
+        take_inhibitor,
+    } = runtime;
+    // One lock acquisition for everything this iteration reads off the
+    // shared state: the disarm-expiry re-arm, the learn-mode expiry, the
+    // re-baseline flag, the armed flag, and any kill a relay peer queued.
+    // handle_arm sets armed, disarm_until and rebaseline_pending together,
+    // so reading them in separate acquisitions can see an arm as armed
+    // with its re-baseline still pending and run one detection pass
+    // against the pre-disarm baseline. The learn-mode expiry sets enforce
+    // mode and the re-baseline flag together for the same reason. The
+    // guard drops here: capture_baselines below re-locks daemon_state for
+    // the power, network and lid baselines.
+    let (needs_rebaseline, is_armed, remote_kill) = {
+        let mut st = daemon_state.lock().unwrap();
+        if st.rearm_if_expired(now) {
+            info!("disarm timeout expired, re-arming");
+        }
+        if st.enforce_if_learn_expired(now) {
+            warn!("learning mode timeout expired: new baselines, then back to enforce mode");
+        }
+        // One warning per allowance as its deadline comes up, so the
+        // journal says why the device is about to turn into a violation
+        // before it does. Spec C2.
+        for (selector, left) in st.allowances.due_to_warn(now, EXPIRY_WARN_AHEAD) {
+            warn!(
+                "allowance {selector} expires in {}s, the device will become a violation",
+                left.as_secs()
+            );
+        }
+        // An expired allowance is dropped here rather than silently: the
+        // device it covered is still plugged in and becomes a violation on
+        // this very poll. Spec C2.
+        for gone in st.allowances.sweep(now) {
+            info!(
+                "allowance expired: {}{}, no longer accepted",
+                gone.id,
+                shown(&gone.name)
+            );
+        }
+        if st.pairing.is_some_and(|w| w.until <= now) {
+            st.pairing = None;
+            info!("pairing window closed with nothing admitted");
+        }
+        (
+            std::mem::take(&mut st.rebaseline_pending),
+            st.armed,
+            st.kill_pending.take(),
+        )
+    };
+
+    poll_baselines(
+        || (readers.capture_usb)(),
+        (|| (readers.read_power)(), || (readers.read_lid)()),
+        &config_arc,
+        &baselines,
+        &daemon_state,
+        needs_rebaseline,
+        baseline_failures,
+        now,
+    );
+
+    // Handle config reload
+    {
+        let mut st = daemon_state.lock().unwrap();
+        if st.reload_pending {
+            st.reload_pending = false;
+            drop(st); // Release lock before doing I/O
+
+            match load_config() {
+                Ok(mut new_cfg) => {
+                    // Preserve CLI overrides
+                    if cli.dry_run {
+                        new_cfg.general.dry_run = true;
+                    }
+                    if cli.no_usb {
+                        new_cfg.general.watch_usb = false;
+                    }
+                    if cli.no_thunderbolt {
+                        new_cfg.general.watch_thunderbolt = false;
+                    }
+                    if cli.no_sdcard {
+                        new_cfg.general.watch_sdcard = false;
+                    }
+                    if cli.no_power {
+                        new_cfg.general.watch_power = false;
+                    }
+                    if cli.no_network {
+                        new_cfg.general.watch_network = false;
+                    }
+                    if cli.no_lid {
+                        new_cfg.general.watch_lid = false;
+                    }
+                    if cli.no_pci {
+                        new_cfg.general.watch_pci = false;
+                    }
+                    if cli.no_display {
+                        new_cfg.general.watch_display = false;
+                    }
+
+                    let lid_switched_on =
+                        new_cfg.general.watch_lid && !config_arc.read().unwrap().general.watch_lid;
+                    let lowered = protection_lowered(&config_arc.read().unwrap(), &new_cfg);
+                    let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
+                    info!("configuration reloaded successfully");
+                    if lid_switched_on && sleep_inhibitor.is_none() {
+                        *sleep_inhibitor = take_inhibitor();
+                    }
+                    for change in lowered {
+                        warn!("{change}");
+                    }
+
+                    // A bus this reload switched on has no baseline yet and
+                    // its checker short-circuits on None. Buses that already
+                    // have one keep it, except power and lid when their
+                    // policy leaves monitor: re-baselining an armed bus
+                    // would accept whatever was plugged in since.
+                    let cfg = config_arc.read().unwrap();
+                    warn_no_mains_supply(&cfg, power::reports_mains_supply);
+                    warn_monitor_only(&cfg);
+                    warn_folders_to_remove(&cfg);
+                    check_swap_tools(&cfg);
+                    if cfg.general.watch_lid {
+                        warn_short_inhibit_delay(&cfg);
+                    }
+                    let mut bl = baselines.write().unwrap();
+                    reload_baselines(
+                        &old_cfg,
+                        &cfg,
+                        &mut bl,
+                        &daemon_state,
+                        baseline_failures,
+                        now,
+                    );
+                }
+                Err(e) => {
+                    error!("config reload failed: {e}");
+                }
+            }
+        }
+    }
+
+    // Re-read every iteration so a reloaded general.sleep_ms takes effect
+    // without a restart. Both returns below hand it to the wait in `main`.
+    let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
+
+    // The checkers hold read locks internally; the violation is processed
+    // below with none of them held.
+    let going_to_sleep = wake.take_going_to_sleep();
+    let resumed = wake.take_resumed();
+    // Also on a pass that skips the checks, so a sleep is seen whenever
+    // it happens.
+    let suspends = wake.suspends(SleepClocks::now());
+    let watch_lid = config_arc.read().unwrap().general.watch_lid;
+    let violation = match poll_action(remote_kill, is_armed) {
+        PollAction::Skip => {
+            daemon_state.lock().unwrap().last_handled = None;
+            release_unless_killing(sleep_inhibitor, going_to_sleep, false);
+            retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+            daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
+            ping_watchdog(notify_socket, notify_warned);
+            return sleep_duration;
+        }
+        PollAction::Kill(description) => Some(Violation::event("relay", description)),
+        PollAction::Check => detect_violations_with(
+            || (readers.enumerate_usb)(),
+            &config_arc,
+            &baselines,
+            &daemon_state,
+            now,
+        )
+        .or_else(|| {
+            check_power_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
+                .map(|d| Violation::event("power", d))
+        })
+        .or_else(|| {
+            check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
+                .map(|d| Violation::event("network", d))
+        })
+        .or_else(|| {
+            check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
+                .map(|d| Violation::event("lid", d))
+        })
+        .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
+        .or_else(|| check_display_violation(&config_arc, &baselines, &daemon_state, now)),
+    };
+
+    // A device appearing while a pairing window is open is admitted rather
+    // than killed for, and the window closes behind it. Spec B1, B2.
+    let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
+
+    if violation.is_none() {
+        daemon_state.lock().unwrap().last_handled = None;
+    }
+    // Process violation outside of read locks
+    let kill = violation.and_then(|v| poll_kill(&daemon_state, v, &config_arc.read().unwrap()));
+    release_unless_killing(
+        sleep_inhibitor,
+        going_to_sleep,
+        kill.as_ref().is_some_and(|k| !k.dry_run),
+    );
+    if let Some(PollKill {
+        description,
+        recorded,
+        dry_run,
+    }) = kill
+    {
+        // A real kill can run for minutes (shredding, swap wipe,
+        // commands with their own timeout) and pings nothing
+        // meanwhile. The watchdog must not abort it halfway.
+        let retry_socket = notify_socket.map(OsStr::to_os_string);
+        let retry_notify = Arc::clone(notify);
+        hold_watchdog_for_kill(
+            dry_run,
+            |message| notify(notify_socket, message, Duration::ZERO),
+            move |message| retry_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+            || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+        );
+        kill_fn(
+            &config_arc.read().unwrap(),
+            &description,
+            dry_run,
+            kill::KillStart {
+                recorded,
+                record: &|at, reason| {
+                    record_kill_in_background(&daemon_state, at, reason);
+                },
+            },
+        );
+        if dry_run {
+            warn!("[DRY RUN] continuing patrol");
+        }
+    }
+    retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+
+    // After the checks, never before them: the save can wait for the
+    // state lock while a socket command writes.
+    daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
+    daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
+    ping_watchdog(notify_socket, notify_warned);
+    sleep_duration
 }
 
 /// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
@@ -1126,6 +1206,118 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
     st.remove_saved();
     drop(st);
     socket::cleanup_socket(socket_path);
+}
+
+/// What a start does with the kill that the start record holds.
+#[derive(Debug)]
+enum StartedKill {
+    /// No kill recorded: the start goes on as usual.
+    None,
+    /// Power off at once, for the reason given.
+    PowerOff(String),
+    /// Go on with the kill under this config.
+    GoOn(Box<config::Config>, daemon_state::KillRecord),
+}
+
+/// Decide what a start does with a kill that the start record holds, at
+/// `now` on the boot clock. The kill goes on whatever the config says, learn
+/// mode and dry run included. The machine powers off at once instead when the
+/// count of this start could not be written, when this is a start past
+/// `MAX_STARTS_WITHOUT_POLL`, when the config does not load, and when the
+/// deadline counted from the recorded start has passed.
+fn started_kill(
+    persist: &daemon_state::Persist,
+    load_config: impl FnOnce() -> Result<config::Config, Error>,
+    now: BootInstant,
+) -> StartedKill {
+    let Some(kill) = persist.kill() else {
+        return StartedKill::None;
+    };
+    if !persist.record_saved() {
+        return StartedKill::PowerOff("the count of starts cannot be written".to_string());
+    }
+    if persist.starts() > daemon_state::MAX_STARTS_WITHOUT_POLL {
+        return StartedKill::PowerOff(format!(
+            "this is start {} in a row without a completed poll",
+            persist.starts()
+        ));
+    }
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(e) => return StartedKill::PowerOff(format!("the config does not load: {e}")),
+    };
+    let deadline_secs = config.destruction.deadline_secs;
+    if deadline_secs > 0 {
+        if kill.started_at() > now {
+            return StartedKill::PowerOff("the recorded start lies in the future".to_string());
+        }
+        if now.saturating_duration_since(kill.started_at()) >= Duration::from_secs(deadline_secs) {
+            return StartedKill::PowerOff(format!("its deadline of {deadline_secs}s has passed"));
+        }
+    }
+    StartedKill::GoOn(Box::new(config), kill.clone())
+}
+
+/// A start that finds a kill in the start record finishes it and does not
+/// return. Without one it returns at once. `prepare` blocks the signals,
+/// holds the watchdog and starts the deadline thread, as the poll loop has
+/// done before a kill; the deadline counts from the recorded start.
+fn finish_started_kill(
+    persist: &daemon_state::Persist,
+    load_config: impl FnOnce() -> Result<config::Config, Error>,
+    config_path: &std::path::Path,
+    now: BootInstant,
+    power: &dyn kill::PowerOff,
+    prepare: impl FnOnce() -> Option<kill::Deadline>,
+    block_sleep: &dyn Fn(),
+) {
+    let (config, record) = match started_kill(persist, load_config, now) {
+        StartedKill::None => return,
+        StartedKill::PowerOff(why) => {
+            let reason = persist.kill().map_or("", |k| k.reason());
+            error!("the start record holds a kill ({reason}), and {why}: powering off now");
+            kill::power_off(power)
+        }
+        StartedKill::GoOn(config, record) => (config, record),
+    };
+    let deadline = prepare();
+    kill::execute_kill_sequence(
+        &config,
+        config_path,
+        record.reason(),
+        power,
+        block_sleep,
+        deadline.as_ref(),
+        kill::KillStart {
+            recorded: Some(record.started_at()),
+            record: &kill::no_record,
+        },
+    );
+    // A recorded kill is never a dry run, so the sequence has not returned.
+    kill::power_off(power)
+}
+
+/// The `prepare` of `finish_started_kill` in the daemon.
+fn prepare_started_kill(notify_socket: Option<std::ffi::OsString>) -> Option<kill::Deadline> {
+    lock_memory();
+    if let Err(e) = kill::block_all_signals() {
+        error!("cannot block signals for the kill sequence: {e}");
+    }
+    log_queue::switch();
+    let retry_socket = notify_socket.clone();
+    hold_watchdog_for_kill(
+        false,
+        |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
+        move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+        || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+    );
+    match kill::Deadline::start(&kill::SystemPowerOff) {
+        Ok(deadline) => Some(deadline),
+        Err(e) => {
+            error!("cannot start the kill deadline thread, the kill has no deadline: {e}");
+            None
+        }
+    }
 }
 
 /// The allowances of a loaded state that are still running at `now`. A start
@@ -1268,8 +1460,11 @@ const WATCHDOG_HOLD_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// The thread logs, never the caller: the kill deadline is armed only after
 /// this returns, and a log write can block. The thread warns only after its
 /// first resend, right before its first pause, so a hold accepted there logs
-/// only success. A dry run sends nothing. Returns the thread, if one was
-/// started; the daemon does not join it, the process ends with the kill.
+/// only success. That warning can come before the deadline is armed, because
+/// the caller does not wait for the thread. A thread that cannot be started
+/// is noted for the kill sequence, which logs it after the arming. A dry run
+/// sends nothing. Returns the thread, if one was started; the daemon does not
+/// join it, the process ends with the kill.
 fn hold_watchdog_for_kill<S, P>(
     dry_run: bool,
     send_now: impl FnOnce(&[u8]) -> std::io::Result<()>,
@@ -1287,7 +1482,8 @@ where
         Ok(()) => return None,
         Err(e) => e.to_string(),
     };
-    std::thread::Builder::new()
+    let thread_reason = reason.clone();
+    let spawned = std::thread::Builder::new()
         .name(kill::WATCHDOG_HOLD_THREAD.into())
         .spawn(move || {
             let mut warned = false;
@@ -1298,13 +1494,33 @@ where
                 }
                 let _ = send_waiting(b"WATCHDOG=1");
                 if !warned {
-                    warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+                    warn!(
+                        "cannot extend the systemd watchdog for the kill: {thread_reason}, retrying"
+                    );
                     warned = true;
                 }
                 pause();
             }
-        })
-        .ok()
+        });
+    record_watchdog_hold_spawn(spawned, &reason)
+}
+
+/// Take the result of starting the hold thread. If the thread could not be
+/// started, note why for the kill sequence to log after the deadline is
+/// armed.
+fn record_watchdog_hold_spawn(
+    spawned: std::io::Result<std::thread::JoinHandle<()>>,
+    reason: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            kill::note_watchdog_hold_lost(format!(
+                "the first hold was refused ({reason}) and no thread could be started to retry it: {e}"
+            ));
+            None
+        }
+    }
 }
 
 /// A core dump would put the config (shred list, kill commands) and device
@@ -1421,15 +1637,6 @@ struct WakeState {
     waiting: bool,
 }
 
-/// The clock readings a running suspend is measured against.
-#[derive(Debug, Clone, Copy)]
-struct RunningSuspend {
-    /// The monotonic clock at the first `true` of this suspend.
-    awake_at_first_signal: Duration,
-    /// The boot clock's lead on the monotonic clock at the latest `true`.
-    slept_at_signal: Duration,
-}
-
 /// How long a suspend may run awake before it counts as over, for a suspend
 /// that is announced and never happens.
 const SUSPEND_AWAKE_LIMIT: Duration = Duration::from_secs(300);
@@ -1442,8 +1649,8 @@ const SLEEP_SEEN_ABOVE: Duration = Duration::from_secs(1);
 struct Suspends {
     /// logind's `PrepareForSleep(true)` signals so far.
     count: u64,
-    /// Whether suspend number `count` is still running.
-    running: bool,
+    /// Suspend number `count` while it is still running.
+    running: Option<RunningSuspend>,
 }
 
 /// Whether a suspend has ended by the clocks: the machine has slept since
@@ -1455,6 +1662,21 @@ fn suspend_over(suspend: RunningSuspend, now: SleepClocks) -> bool {
 }
 
 impl PollWake {
+    /// A start that took over a marked network grace: its suspend is suspend
+    /// number `suspends` and runs until the clocks show it over. It is no
+    /// going-to-sleep for power and lid.
+    fn resuming(suspends: u64, suspend: Option<RunningSuspend>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(WakeState {
+                suspends,
+                suspends_taken: suspends,
+                suspend,
+                ..WakeState::default()
+            }),
+            woken: std::sync::Condvar::new(),
+        }
+    }
+
     /// A logind `PrepareForSleep`: `true` before sleep, `false` after resume.
     /// A resume leaves the flag set when no check took it before the machine
     /// slept, so the first check after the resume still sees the suspend.
@@ -1493,7 +1715,7 @@ impl PollWake {
         }
         Suspends {
             count: st.suspends,
-            running: st.suspend.is_some(),
+            running: st.suspend,
         }
     }
 
@@ -1543,6 +1765,32 @@ impl PollWake {
 fn block_sleep_for_kill() {
     #[cfg(target_os = "linux")]
     kill::block_sleep_in_background(lid::block_sleep);
+}
+
+/// The kill sequence's write of "kill started" into the start record, on a
+/// thread of its own, so the sequence waits neither for the state lock nor
+/// for the file. A write that fails is logged, and the kill goes on.
+fn record_kill_in_background(
+    state: &Arc<Mutex<DaemonState>>,
+    at: BootInstant,
+    reason: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    let state = Arc::clone(state);
+    let reason = reason.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("plugkill-record-kill".into())
+        .spawn(move || {
+            if let Err(e) = state.lock().unwrap().persist.record_kill(at, &reason) {
+                error!("cannot record the kill in the start record, the kill goes on: {e}");
+            }
+        });
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            error!("cannot start a thread to record the kill, the kill goes on: {e}");
+            None
+        }
+    }
 }
 
 /// The startup's sleep inhibitor, also taken when a reload switches lid
@@ -1659,10 +1907,12 @@ fn admit_or_keep(
     }
 }
 
-/// Check all active buses for violations. Returns the first violation found,
+/// Check all active buses for violations, with the USB enumeration passed in
+/// so a test can change what the bus holds. Returns the first violation found,
 /// with the identity of the device behind it so `allow_last` and the pairing
 /// window have something to act on. Spec F1.
-fn detect_violations(
+fn detect_violations_with(
+    enumerate_usb: impl FnOnce() -> Result<DeviceSnapshot, Error>,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -1676,7 +1926,7 @@ fn detect_violations(
     if cfg.general.watch_usb
         && let Some(ref baseline) = bl.usb
     {
-        match usb::enumerate_devices() {
+        match enumerate_usb() {
             Ok(current) => {
                 if let Some(change) =
                     current.detect_changes(baseline, &build_usb_whitelist(&cfg, &allowed))
@@ -1728,7 +1978,7 @@ fn detect_violations(
     None
 }
 
-/// The SD card part of `detect_violations`, with the enumeration passed in so
+/// The SD card part of `detect_violations_with`, with the enumeration passed in so
 /// a test can change what the bus holds.
 fn check_sdcard_with(
     enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
@@ -1760,7 +2010,7 @@ fn check_sdcard_with(
     }
 }
 
-/// The Thunderbolt part of `detect_violations`, with the enumeration passed
+/// The Thunderbolt part of `detect_violations_with`, with the enumeration passed
 /// in so a test can point it at a fake sysfs root.
 fn check_thunderbolt_with(
     enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
@@ -2119,6 +2369,7 @@ fn check_power_violation_with(
     };
 
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.power.take();
 
     if cfg.power.policy == PowerPolicy::Monitor {
         st.power_grace = None;
@@ -2200,9 +2451,9 @@ fn check_power_violation_with(
                 }
             }
             Some(unplug_time) => {
-                if !ends_for_sleep(going_to_sleep, &st.power_grace)
-                    && let Some(until) = grace_until(unplug_time, grace, now)
-                {
+                let ended = ends_for_sleep(going_to_sleep, &st.power_grace)
+                    || slept_start == Some(unplug_time);
+                if !ended && let Some(until) = grace_until(unplug_time, grace, now) {
                     // Still within grace period. Set rather than keep: a
                     // session that just locked starts its countdown here.
                     st.power_grace = Some(Grace {
@@ -2272,8 +2523,10 @@ fn check_network_violation_with(
     }
 
     // A countdown ends only when every watched link reads up again. A link
-    // that cannot be read keeps it going. Only this thread sets
-    // network_link_down_at, so the peek cannot go stale.
+    // that cannot be read keeps it going. Only the poll thread sets
+    // network_link_down_at, but a new baseline can clear it. A stale peek
+    // only widens what counts as down, because the decision is made below
+    // under one lock of the state.
     let counting = daemon_state.lock().unwrap().network_link_down_at.is_some();
     let change = current.detect_link_down(baseline_network).or_else(|| {
         counting
@@ -2308,7 +2561,11 @@ fn check_network_violation_with(
         return None;
     }
 
+    // The baselines before the state, in the order of every lock taker: a
+    // marked grace that starts again is saved before it counts.
+    let bl = baselines.read().unwrap();
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.network.take();
 
     if cfg.network.grace_secs > 0 {
         let now = clock();
@@ -2319,7 +2576,7 @@ fn check_network_violation_with(
                 st.network_link_down_at = Some(now);
                 st.network_down_suspends = suspends.count;
                 st.network_down_held = suspends.running;
-                if suspends.running {
+                if suspends.running.is_some() {
                     info!(
                         "network link down on {} while suspending, grace period ({}s) starts when the suspend is over",
                         change.interface, cfg.network.grace_secs
@@ -2338,22 +2595,35 @@ fn check_network_violation_with(
             }
             Some(down_time) => {
                 // A suspend signal since the grace started or started again
-                // ends it, held or not.
-                let suspended = suspends.count != st.network_down_suspends;
-                if st.network_down_held && !suspended {
-                    if suspends.running {
+                // ends it, held or not. So does a sleep while the daemon was
+                // down, for a grace that was counting down.
+                let suspended =
+                    suspends.count != st.network_down_suspends || slept_start == Some(down_time);
+                if st.network_down_held.is_some() && !suspended {
+                    if suspends.running.is_some() {
                         st.network_grace = None;
                         return None;
                     }
                     st.network_link_down_at = Some(now);
-                    st.network_down_held = false;
-                    info!(
-                        "the suspend is over, network grace period on {} starts again ({}s)",
-                        change.interface, cfg.network.grace_secs
-                    );
-                    if let Some(until) = grace_until(now, grace, now) {
-                        st.network_grace = Some(Grace { until, reason });
-                        return None;
+                    st.network_down_held = None;
+                    match st.save_before_counting(&cfg, &bl, clock()) {
+                        Ok(()) => {
+                            info!(
+                                "the suspend is over, network grace period on {} starts again ({}s)",
+                                change.interface, cfg.network.grace_secs
+                            );
+                            if let Some(until) = grace_until(now, grace, now) {
+                                st.network_grace = Some(Grace { until, reason });
+                                return None;
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                "the suspend is over, but the new start of the network grace period on {} is {e}; it keeps its first start and fires",
+                                change.interface
+                            );
+                            st.network_link_down_at = Some(down_time);
+                        }
                     }
                 } else if !suspended && let Some(until) = grace_until(down_time, grace, now) {
                     st.network_grace = Some(Grace { until, reason });
@@ -2422,11 +2692,13 @@ fn check_lid_violation_with(
 
     if !closed {
         let mut st = daemon_state.lock().unwrap();
+        let slept_start = st.ended_by_sleep.lid.take();
         // The machine slept before any check saw the suspend, so the grace
         // could only run out during the sleep. A lid that reads open after
         // the resume does not cancel it.
-        let fire =
-            cfg.lid.policy != LidPolicy::Monitor && ends_for_sleep(going_to_sleep, &st.lid_grace);
+        let fire = cfg.lid.policy != LidPolicy::Monitor
+            && (ends_for_sleep(going_to_sleep, &st.lid_grace)
+                || slept_start.is_some() && slept_start == st.lid_close_at);
         if st.lid_close_at.is_some() && !fire {
             info!("lid reopened during grace period");
         }
@@ -2463,6 +2735,7 @@ fn check_lid_violation_with(
     }
 
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.lid.take();
 
     if cfg.lid.grace_secs > 0 {
         let now = clock();
@@ -2483,9 +2756,9 @@ fn check_lid_violation_with(
                 }
             }
             Some(close_time) => {
-                if !ends_for_sleep(going_to_sleep, &st.lid_grace)
-                    && let Some(until) = grace_until(close_time, grace, now)
-                {
+                let ended = ends_for_sleep(going_to_sleep, &st.lid_grace)
+                    || slept_start == Some(close_time);
+                if !ended && let Some(until) = grace_until(close_time, grace, now) {
                     st.lid_grace = Some(Grace {
                         until,
                         reason: "lid closed".to_string(),
@@ -2530,6 +2803,35 @@ fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
     going_to_sleep && grace.is_some()
 }
 
+/// The kill a poll runs for a violation.
+#[derive(Debug, PartialEq, Eq)]
+struct PollKill {
+    description: String,
+    /// The start the start record holds, which the deadline counts from.
+    recorded: Option<BootInstant>,
+    dry_run: bool,
+}
+
+/// Record a violation in the history and decide whether the poll kills for
+/// it. A kill in the start record runs for real whatever the config says
+/// now, so that no record stays behind while the daemon patrols.
+fn poll_kill(
+    state: &Arc<Mutex<DaemonState>>,
+    violation: Violation,
+    config: &config::Config,
+) -> Option<PollKill> {
+    state.lock().unwrap().record_violation(violation.clone());
+    if !handle_violation(state, &violation, config) {
+        return None;
+    }
+    let recorded = state.lock().unwrap().recorded_kill();
+    Some(PollKill {
+        description: violation.description,
+        recorded,
+        dry_run: config.general.dry_run && recorded.is_none(),
+    })
+}
+
 /// Handle a violation according to the current daemon mode.
 /// Returns true if the kill sequence should proceed (enforce mode),
 /// false if the violation was only logged (learn mode).
@@ -2537,6 +2839,10 @@ fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
 /// A trigger-once power violation is spent here, under the same lock as the
 /// mode, and only when it leads to a real kill: an unplug that was only
 /// logged or simulated in dry run fires again after `enforce`.
+///
+/// A kill from a relay peer skips the mode check: the socket refused it in
+/// learn mode, and once accepted, a `learn` before this poll does not call
+/// it off.
 ///
 /// A violation the poll before handled in the same mode and dry run setting
 /// is a repeat. In learn mode and in a dry run a repeat is not logged,
@@ -2549,19 +2855,25 @@ fn handle_violation(
     config: &config::Config,
 ) -> bool {
     let mut st = state.lock().unwrap();
-    let dry_run = config.general.dry_run;
     let (bus, description) = (violation.bus, &violation.description);
+    let mode = if bus == "relay" {
+        DaemonMode::Enforce
+    } else {
+        st.mode
+    };
+    // A recorded kill is real whatever the config says.
+    let dry_run = config.general.dry_run && st.recorded_kill().is_none();
     let repeat = bus != "relay" && {
         let found = HandledViolation {
             bus,
             id: violation.id.clone(),
             description: description.clone(),
-            mode: st.mode,
+            mode,
             dry_run,
         };
         remember_handled(&mut st.last_handled, Some(found))
     };
-    match st.mode {
+    match mode {
         DaemonMode::Enforce => {
             if dry_run {
                 if repeat {
@@ -2790,6 +3102,7 @@ fn capture_baselines(
 ) -> Vec<BaselineFailure> {
     capture_baselines_with(
         capture_usb_baseline,
+        (power::read_power_state, lid::read_lid_state),
         cfg,
         bl,
         daemon_state,
@@ -2798,10 +3111,11 @@ fn capture_baselines(
     )
 }
 
-/// `capture_baselines` with the USB capture passed in, so a test can make it
-/// fail.
+/// `capture_baselines` with the USB capture and the power and lid reads
+/// passed in, so a test can make them fail or set their readings.
 fn capture_baselines_with(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    (read_power, read_lid): (impl FnOnce() -> PowerState, impl FnOnce() -> LidState),
     cfg: &config::Config,
     bl: &mut Baselines,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2883,7 +3197,7 @@ fn capture_baselines_with(
         }
     }
     if cfg.general.watch_power && !(only_missing && bl.power.is_some()) {
-        let state = power::read_power_state();
+        let state = read_power();
         info!("power baseline: {state}");
         bl.power = Some(state);
         // Reset power trigger state on baseline capture
@@ -2905,7 +3219,7 @@ fn capture_baselines_with(
         st.network_grace = None;
     }
     if cfg.general.watch_lid && !(only_missing && bl.lid.is_some()) {
-        let state = lid::read_lid_state();
+        let state = read_lid();
         info!("lid baseline: {state}");
         bl.lid = Some(state);
         let mut st = daemon_state.lock().unwrap();
@@ -2981,8 +3295,10 @@ impl BaselineFailures {
 /// baseline, so a capture that failed on startup, re-arm or reload does not
 /// leave its bus unwatched until the next re-arm. Failures go through
 /// `failures`. Returns the `warn_waiting_checks` lines it logged.
+#[allow(clippy::too_many_arguments)]
 fn poll_baselines(
     capture_usb: impl FnOnce() -> Result<(DeviceSnapshot, UsbNames), Error>,
+    (read_power, read_lid): (impl FnOnce() -> PowerState, impl FnOnce() -> LidState),
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2998,7 +3314,15 @@ fn poll_baselines(
         return Vec::new();
     }
     let mut bl = baselines.write().unwrap();
-    let failed = capture_baselines_with(capture_usb, &cfg, &mut bl, daemon_state, !rearm, now);
+    let failed = capture_baselines_with(
+        capture_usb,
+        (read_power, read_lid),
+        &cfg,
+        &mut bl,
+        daemon_state,
+        !rearm,
+        now,
+    );
     failures.report(&failed, now);
     // A retry takes only a bus with no baseline, and power and lid have one
     // whenever they are watched.
@@ -3122,7 +3446,7 @@ fn warn_no_mains_supply(cfg: &config::Config, read_mains: impl FnOnce() -> bool)
     let mut lines = Vec::new();
     if cfg.general.watch_power && cfg.power.policy != PowerPolicy::Monitor && !read_mains() {
         lines.push(format!(
-            "power is watched with policy {}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills",
+            "power is watched with policy {}, but plugkill cannot read the charger on this machine: pulling it is not seen, so the power check never kills",
             cfg.power.policy
         ));
     }
@@ -3140,48 +3464,269 @@ fn warn_monitor_only(cfg: &config::Config) {
     }
 }
 
-/// Warn for each entry of `folders_to_remove` that a kill may not shred as
-/// listed: a symlink, or a folder in a directory that somebody other than
-/// root can write to. Only logs, the config is used as it is.
+/// Warn for each entry of `folders_to_remove` and `files_to_remove` that a
+/// kill may not shred as listed: a symlinked folder, or an entry on a path
+/// that somebody other than root can change. Only logs, the config is used
+/// as it is.
 fn warn_folders_to_remove(cfg: &config::Config) {
-    for line in folder_warnings(&cfg.destruction.folders_to_remove) {
+    for line in folder_warnings(
+        &cfg.destruction.folders_to_remove,
+        &cfg.destruction.files_to_remove,
+        read_entry,
+    ) {
         warn!("{line}");
     }
 }
 
-fn folder_warnings(folders: &[PathBuf]) -> Vec<String> {
+/// One directory entry as `lstat` sees it.
+#[derive(Debug, Clone)]
+struct Entry {
+    uid: u32,
+    mode: u32,
+    kind: EntryKind,
+}
+
+#[derive(Debug, Clone)]
+enum EntryKind {
+    Dir,
+    Symlink(PathBuf),
+    Other,
+}
+
+fn read_entry(path: &std::path::Path) -> std::io::Result<Entry> {
     use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    let kind = if meta.file_type().is_symlink() {
+        EntryKind::Symlink(std::fs::read_link(path)?)
+    } else if meta.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::Other
+    };
+    Ok(Entry {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        kind,
+    })
+}
+
+/// A directory on the way to a listed path that somebody other than root
+/// can write, why, and each symlink in it that the way goes through, with
+/// its target as written in the link.
+#[derive(Debug, PartialEq)]
+struct OpenDir {
+    dir: PathBuf,
+    why: String,
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+struct Walk {
+    open: Vec<OpenDir>,
+    /// The walk ended before the last component: it does not exist, a
+    /// component on the way is no directory, or there are too many links.
+    missing: bool,
+}
+
+/// Linux's MAXSYMLINKS.
+const MAX_SYMLINKS: usize = 40;
+
+enum Step {
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn steps(path: &std::path::Path) -> impl DoubleEndedIterator<Item = Step> + '_ {
+    use std::path::Component;
+    path.components().filter_map(|c| match c {
+        Component::ParentDir => Some(Step::Up),
+        Component::Normal(name) => Some(Step::Name(name.to_os_string())),
+        Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+    })
+}
+
+/// The directories on the way to `path` that somebody other than root can
+/// write, resolved one component at a time from `/` as the kernel does. A
+/// symlink on the way is followed and the directories of its target are
+/// checked too. The last component is not followed, as a kill removes a
+/// listed link and leaves its target alone. A read that fails ends the walk.
+fn open_dirs_on_the_way(
+    path: &std::path::Path,
+    read: &impl Fn(&std::path::Path) -> std::io::Result<Entry>,
+) -> Walk {
+    let mut walk = Walk {
+        open: Vec::new(),
+        missing: false,
+    };
+    let root = PathBuf::from("/");
+    let Ok(root_entry) = read(&root) else {
+        return walk;
+    };
+    let mut dirs = vec![(root, root_entry)];
+    let mut left: std::collections::VecDeque<Step> = steps(path).collect();
+    let mut links = 0;
+    while let Some(step) = left.pop_front() {
+        let name = match step {
+            Step::Up => {
+                if dirs.len() > 1 {
+                    dirs.pop();
+                }
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let Some((dir, dir_entry)) = dirs.last() else {
+            break;
+        };
+        let child = dir.join(&name);
+        let child_entry = read(&child);
+        let child_uid = match &child_entry {
+            Ok(entry) => Some(entry.uid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => break,
+        };
+        if let Some(why) = holder_writable_by_others(dir_entry.uid, dir_entry.mode, child_uid) {
+            let link = match &child_entry {
+                Ok(Entry {
+                    kind: EntryKind::Symlink(target),
+                    ..
+                }) => Some((child.clone(), target.clone())),
+                _ => None,
+            };
+            note_open_dir(&mut walk.open, dir, why, link);
+        }
+        let Ok(entry) = child_entry else {
+            walk.missing = true;
+            break;
+        };
+        if left.is_empty() {
+            break;
+        }
+        match entry.kind {
+            EntryKind::Dir => dirs.push((child, entry)),
+            EntryKind::Symlink(target) => {
+                links += 1;
+                if links >= MAX_SYMLINKS {
+                    walk.missing = true;
+                    break;
+                }
+                if target.is_absolute() {
+                    dirs.truncate(1);
+                }
+                for step in steps(&target).rev() {
+                    left.push_front(step);
+                }
+            }
+            EntryKind::Other => {
+                walk.missing = true;
+                break;
+            }
+        }
+    }
+    walk
+}
+
+/// Adds `dir` once, however often the walk passes it.
+fn note_open_dir(
+    open: &mut Vec<OpenDir>,
+    dir: &std::path::Path,
+    why: String,
+    link: Option<(PathBuf, PathBuf)>,
+) {
+    if !open.iter().any(|o| o.dir == dir) {
+        open.push(OpenDir {
+            dir: dir.to_path_buf(),
+            why,
+            links: Vec::new(),
+        });
+    }
+    if let Some(link) = link
+        && let Some(o) = open.iter_mut().find(|o| o.dir == dir)
+        && !o.links.contains(&link)
+    {
+        o.links.push(link);
+    }
+}
+
+fn folder_warnings(
+    folders: &[PathBuf],
+    files: &[PathBuf],
+    read: impl Fn(&std::path::Path) -> std::io::Result<Entry>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for folder in folders {
-        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+        let Ok(written) = std::fs::read_link(folder) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(folder)
-                .or_else(|_| std::fs::read_link(folder))
-                .unwrap_or_default();
-            lines.push(format!(
+        lines.push(match std::fs::canonicalize(folder) {
+            Ok(target) => format!(
                 "folders_to_remove lists {}, a symlink to {}: a kill removes the link and leaves its target alone, list {} to have it shredded",
                 folder.display(),
                 target.display(),
                 target.display()
-            ));
-        }
-        let Some(parent) = folder.parent() else {
+            ),
+            Err(_) => format!(
+                "folders_to_remove lists {}, a symlink to {}: that target does not exist, and a kill removes only the link",
+                folder.display(),
+                written.display()
+            ),
+        });
+    }
+    let listed = folders
+        .iter()
+        .map(|p| {
+            (
+                "folders_to_remove",
+                p,
+                "swap the folder for another one before a kill",
+            )
+        })
+        .chain(files.iter().map(|p| {
+            (
+                "files_to_remove",
+                p,
+                "move the file away, so that the kill misses it",
+            )
+        }));
+    for (field, path, effect) in listed {
+        let walk = open_dirs_on_the_way(path, &read);
+        if walk.open.is_empty() {
             continue;
-        };
-        let Ok(parent_meta) = std::fs::metadata(parent) else {
-            continue;
-        };
-        if let Some(why) = writable_by_others(parent_meta.uid(), parent_meta.mode()) {
-            lines.push(format!(
-                "{}, which holds {} from folders_to_remove, can be written by somebody other than root ({why}): whoever can write there can swap the folder for another one before a kill",
-                parent.display(),
-                folder.display()
-            ));
         }
+        let open: Vec<String> = walk.open.iter().map(describe_open_dir).collect();
+        let (state, effect) = if walk.missing {
+            (", which does not exist,", "create it")
+        } else {
+            (",", effect)
+        };
+        let count = match open.len() {
+            1 => "a directory".to_string(),
+            n => format!("{n} directories"),
+        };
+        lines.push(format!(
+            "{field} lists {}{state} and somebody other than root can write {count} on the way to it: {}. Whoever can write there can {effect}",
+            path.display(),
+            open.join(", ")
+        ));
     }
     lines
+}
+
+fn describe_open_dir(open: &OpenDir) -> String {
+    let links: Vec<String> = open
+        .links
+        .iter()
+        .map(|(link, target)| format!("{}, a symlink to {}", link.display(), target.display()))
+        .collect();
+    if links.is_empty() {
+        format!("{} ({})", open.dir.display(), open.why)
+    } else {
+        format!(
+            "{} ({}; it holds {})",
+            open.dir.display(),
+            open.why,
+            links.join(", and ")
+        )
+    }
 }
 
 /// Why somebody other than root can write to a directory with owner `uid`
@@ -3199,6 +3744,16 @@ fn writable_by_others(uid: u32, mode: u32) -> Option<String> {
         why.push(format!("its mode {perms:04o} has the other write bit"));
     }
     (!why.is_empty()).then(|| why.join(", "))
+}
+
+/// Why somebody other than root can replace an entry in a directory with
+/// owner `uid` and mode `mode`, or `None` if only root can. `entry_uid` is
+/// the owner of the entry, `None` when it does not exist. In a sticky
+/// directory only root, the directory's owner and the entry's owner can
+/// rename an entry, so the write bits do not count for an entry of root.
+fn holder_writable_by_others(uid: u32, mode: u32, entry_uid: Option<u32>) -> Option<String> {
+    let sticky_guards = mode & 0o1000 != 0 && entry_uid == Some(0);
+    writable_by_others(uid, if sticky_guards { mode & !0o022 } else { mode })
 }
 
 /// One line for each change from `old` to `new` that lowers protection, for
@@ -3608,6 +4163,7 @@ mod tests {
 
         capture_baselines_with(
             || Ok((snapshot_of(&[(&stick, 1), (&hub, 1)]), UsbNames::new())),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &cfg,
             &mut bl,
             &state,
@@ -4584,7 +5140,7 @@ mod tests {
                 // The first suspend signal, and that suspend is running.
                 Suspends {
                     count: u64::from(going_to_sleep),
-                    running: going_to_sleep,
+                    running: going_to_sleep.then(|| signalled(0, 0)),
                 },
             )
         };
@@ -4610,12 +5166,35 @@ mod tests {
         assert!(!wake.take_going_to_sleep());
     }
 
+    /// A start that took over a marked network grace is no going-to-sleep
+    /// for power and lid, and its suspend keeps its number and runs on.
+    #[test]
+    fn test_a_resuming_wake_is_no_going_to_sleep_and_keeps_its_suspend() {
+        let wake = PollWake::resuming(3, Some(signalled(5, 0)));
+        assert!(!wake.take_going_to_sleep());
+        assert_eq!(
+            wake.suspends(at(6, 0)),
+            Suspends {
+                count: 3,
+                running: Some(signalled(5, 0)),
+            }
+        );
+    }
+
     /// Clock readings: `awake` seconds on the monotonic clock, and the boot
     /// clock `slept` seconds ahead of it.
     fn at(awake: u64, slept: u64) -> SleepClocks {
         SleepClocks {
             awake: Duration::from_secs(awake),
             slept: Duration::from_secs(slept),
+        }
+    }
+
+    /// The readings of a suspend whose first signal came at `at(awake, slept)`.
+    fn signalled(awake: u64, slept: u64) -> RunningSuspend {
+        RunningSuspend {
+            awake_at_first_signal: Duration::from_secs(awake),
+            slept_at_signal: Duration::from_secs(slept),
         }
     }
 
@@ -4678,7 +5257,7 @@ mod tests {
         }
 
         fn held(&self) -> bool {
-            self.state.lock().unwrap().network_down_held
+            self.state.lock().unwrap().network_down_held.is_some()
         }
     }
 
@@ -4723,7 +5302,7 @@ mod tests {
             wake.suspends(at(2, 0)),
             Suspends {
                 count: 1,
-                running: true
+                running: Some(signalled(1, 0))
             }
         );
         wake.on_prepare_for_sleep_at(false, at(3, 0));
@@ -4731,7 +5310,7 @@ mod tests {
             wake.suspends(at(4, 0)),
             Suspends {
                 count: 1,
-                running: false
+                running: None
             }
         );
         wake.on_prepare_for_sleep_at(true, at(5, 0));
@@ -4739,7 +5318,7 @@ mod tests {
             wake.suspends(at(6, 0)),
             Suspends {
                 count: 2,
-                running: true
+                running: Some(signalled(5, 0))
             }
         );
     }
@@ -4750,7 +5329,7 @@ mod tests {
         assert!(!wake.on_watch_lost(), "no suspend to end");
         wake.on_prepare_for_sleep_at(true, at(1, 0));
         assert!(wake.on_watch_lost());
-        assert!(!wake.suspends(at(2, 0)).running);
+        assert!(wake.suspends(at(2, 0)).running.is_none());
         assert_eq!(wake.suspends(at(2, 0)).count, 1);
     }
 
@@ -4896,7 +5475,7 @@ mod tests {
             let st = rig.state.lock().unwrap();
             st.network_link_down_at.is_none()
                 && st.network_grace.is_none()
-                && !st.network_down_held
+                && st.network_down_held.is_none()
                 && st.network_down_suspends == 0
         };
 
@@ -5906,7 +6485,7 @@ mod tests {
             assert_eq!(
                 warn_no_mains_supply(&cfg, || false),
                 [format!(
-                    "power is watched with policy {policy}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills"
+                    "power is watched with policy {policy}, but plugkill cannot read the charger on this machine: pulling it is not seen, so the power check never kills"
                 )],
                 "{policy}"
             );
@@ -6519,10 +7098,9 @@ mod tests {
         assert!(!repeat, "the relay kills changed nothing remembered");
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
-        let cfg = config::Config::default();
-        handle_violation(&state, &relay, &cfg);
-        handle_violation(&state, &relay, &cfg);
-        assert_eq!(state.lock().unwrap().violations_logged, 2);
+        assert!(handle_violation(&state, &relay, &dry_run));
+        assert!(handle_violation(&state, &relay, &dry_run));
+        assert_eq!(state.lock().unwrap().violations_logged, 0);
     }
 
     /// The absent-hardware and present-but-unreadable branches are chosen by
@@ -6644,6 +7222,7 @@ mod tests {
 
         poll_baselines(
             failing,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6662,6 +7241,7 @@ mod tests {
                 retried = true;
                 failing()
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6680,6 +7260,7 @@ mod tests {
         let t2 = t0.checked_add(BASELINE_RETRY_WARN_EVERY).unwrap();
         poll_baselines(
             failing,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6696,6 +7277,7 @@ mod tests {
         let t3 = after(t2, 1);
         poll_baselines(
             working,
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6720,6 +7302,7 @@ mod tests {
 
         poll_baselines(
             || unreachable!("a bus with a baseline is not captured again"),
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6790,6 +7373,7 @@ mod tests {
                 retried = true;
                 Err(Error::Usb("cannot open the USB bus".to_string()))
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -6834,6 +7418,7 @@ mod tests {
                 retried = true;
                 Err(Error::Usb("cannot open the USB bus".to_string()))
             },
+            (|| PowerState::Unknown, || LidState::Unknown),
             &config,
             &baselines,
             &state,
@@ -7039,15 +7624,24 @@ mod tests {
     /// Run `test` alone in a fresh copy of this test binary, so the signal
     /// handlers it registers live and die with that process.
     fn spawn_child(test: &str, dir: &std::path::Path) -> ChildProcess {
-        ChildProcess(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test, "--exact", "--nocapture", "--test-threads=1"])
-                .env(CHILD_TEST, test)
-                .env(CHILD_DIR, dir)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
+        spawn_child_with_env(test, dir, &[])
+    }
+
+    fn spawn_child_with_env(
+        test: &str,
+        dir: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> ChildProcess {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test)
+            .env(CHILD_DIR, dir)
+            .stdout(std::process::Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        ChildProcess(command.spawn().unwrap())
     }
 
     /// Killed when dropped, so a failing test does not leave a child behind
@@ -7338,6 +7932,10 @@ mod tests {
                 std::io::ErrorKind::WouldBlock,
                 "wait {wait:?}"
             );
+            assert!(
+                elapsed < NOTIFY_SEND_TIMEOUT / 2,
+                "sd_notify with a wait of {wait:?} returned after {elapsed:?}"
+            );
             if !wait.is_zero() {
                 assert!(
                     elapsed >= Duration::from_millis(50),
@@ -7441,6 +8039,7 @@ mod tests {
                     &UNWIND_POWER_OFF,
                     &|| (),
                     Some(&deadline),
+                    kill::KillStart::unrecorded(),
                 );
             }));
             assert!(out.is_err(), "the fake power-off must stop the sequence");
@@ -7463,6 +8062,72 @@ mod tests {
         let mut child = spawn_child(NAME, dir.path());
         let status = child.wait();
         assert!(status.success(), "child: {status}");
+    }
+
+    /// A watchdog hold that no thread can retry is noted for the kill and
+    /// logged once at error after the deadline is armed, or with no deadline.
+    #[test]
+    fn test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline() {
+        const NAME: &str =
+            "tests::test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline";
+        const NO_DEADLINE: &str = "PLUGKILL_MAIN_TEST_LOST_HOLD_NO_DEADLINE";
+        if let Some(dir) = child_dir(NAME) {
+            let no_deadline = std::env::var_os(NO_DEADLINE).is_some();
+            let deadline = Arc::new(kill::Deadline::start(&UNWIND_POWER_OFF).unwrap());
+            let records = install_recording_log(Some(Arc::clone(&deadline)));
+            let mut cfg = config::Config::default();
+            cfg.general.log_file = dir.join("plugkill.log");
+            cfg.destruction.do_sync = false;
+            if no_deadline {
+                cfg.destruction.deadline_secs = 0;
+            }
+            assert!(cfg.destruction.files_to_remove.is_empty());
+            assert!(cfg.destruction.folders_to_remove.is_empty());
+            assert!(cfg.commands.kill_commands.is_empty());
+            assert!(!cfg.destruction.melt_self);
+            assert!(!cfg.destruction.do_wipe_swap);
+            let note = "the first hold was refused (WouldBlock) and no thread could be started to retry it: fake spawn failure";
+            kill::note_watchdog_hold_lost(note.to_string());
+
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                kill::execute_kill_sequence(
+                    &cfg,
+                    &dir.join("config.toml"),
+                    "USB VIOLATION: test stick removed",
+                    &UNWIND_POWER_OFF,
+                    &|| (),
+                    Some(&deadline),
+                    kill::KillStart::unrecorded(),
+                );
+            }));
+            assert!(out.is_err(), "the fake power-off must stop the sequence");
+
+            let records = records.lock().unwrap();
+            if !no_deadline {
+                assert!(
+                    records.iter().all(|r| r.armed == Some(true)),
+                    "a log line was written before the deadline was armed: {records:?}"
+                );
+            }
+            let lost: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    r.message
+                        .contains("the systemd watchdog is not extended for the kill")
+                        && r.message.contains(note)
+                })
+                .collect();
+            assert_eq!(lost.len(), 1, "{records:?}");
+            assert_eq!(lost[0].level, log::Level::Error, "{records:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+        let dir = tempfile::tempdir().unwrap();
+        let status = spawn_child_with_env(NAME, dir.path(), &[(NO_DEADLINE, "1")]).wait();
+        assert!(status.success(), "child with deadline off: {status}");
     }
 
     /// A hold accepted at the first resend logs only success, with no warning
@@ -7503,8 +8168,8 @@ mod tests {
         assert!(status.success(), "child: {status}");
     }
 
-    /// A hold refused at the first resend and accepted at the second logs the
-    /// warning once before the pause, then success.
+    /// A hold refused at the first two resends and accepted at the third logs
+    /// the warning once before the first pause, then success.
     #[test]
     fn test_a_hold_refused_at_the_first_resend_logs_the_warning_once() {
         const NAME: &str = "tests::test_a_hold_refused_at_the_first_resend_logs_the_warning_once";
@@ -7513,7 +8178,7 @@ mod tests {
             let refused = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
             let reason = refused().to_string();
             let mut holds = 0;
-            let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+            let pause_records = Arc::clone(&records);
             let thread = hold_watchdog_for_kill(
                 false,
                 |_| Err(refused()),
@@ -7522,9 +8187,15 @@ mod tests {
                         return Ok(());
                     }
                     holds += 1;
-                    if holds == 1 { Err(refused()) } else { Ok(()) }
+                    if holds <= 2 { Err(refused()) } else { Ok(()) }
                 },
-                move || pause_tx.send(()).unwrap(),
+                move || {
+                    pause_records.lock().unwrap().push(RecordedLog {
+                        level: log::Level::Info,
+                        message: "pause".to_string(),
+                        armed: None,
+                    });
+                },
             )
             .expect("a refused hold must start the retry thread");
             thread.join().unwrap();
@@ -7540,6 +8211,8 @@ mod tests {
                 messages,
                 [
                     (log::Level::Warn, warning.as_str()),
+                    (log::Level::Info, "pause"),
+                    (log::Level::Info, "pause"),
                     (
                         log::Level::Info,
                         "the systemd watchdog is extended for the kill"
@@ -7547,7 +8220,6 @@ mod tests {
                 ],
                 "{records:?}"
             );
-            assert_eq!(pause_rx.iter().count(), 1);
             return;
         }
 
@@ -7641,6 +8313,32 @@ mod tests {
         assert!(thread.is_none(), "a dry run starts no thread");
     }
 
+    /// When the hold thread cannot be started, the spawn error and the
+    /// refused hold are noted for the kill sequence to log after arming.
+    #[test]
+    fn test_a_failed_watchdog_hold_spawn_is_noted_for_the_kill_sequence() {
+        const NAME: &str =
+            "tests::test_a_failed_watchdog_hold_spawn_is_noted_for_the_kill_sequence";
+        if child_dir(NAME).is_some() {
+            let reason = "fake hold refusal";
+            let error = std::io::Error::other("fake spawn failure");
+            let error_text = error.to_string();
+            let thread = record_watchdog_hold_spawn(Err(error), reason);
+            assert!(thread.is_none(), "a failed spawn starts no thread");
+
+            let note = kill::watchdog_hold_lost().expect("the failed spawn was not noted");
+            assert!(note.contains(reason), "{note}");
+            assert!(note.contains(&error_text), "{note}");
+            assert!(note.contains("no thread"), "{note}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
     #[test]
     fn test_core_dumps_are_turned_off() {
         disable_core_dumps().unwrap();
@@ -7708,6 +8406,820 @@ mod tests {
         assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
     }
 
+    // --- a kill that had started ----------------------------------------------
+
+    use daemon_state::KillRecord;
+    use plugkill_core::persist::{BootId, StartRecord, load_start_record, save_start_record};
+    use std::cell::{Cell, RefCell};
+    use std::sync::OnceLock;
+
+    /// A state directory as the daemon wants it. The directory owner stands
+    /// in for root.
+    fn kill_dir() -> (tempfile::TempDir, u32) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        (dir, uid)
+    }
+
+    fn kill_boot() -> Result<Option<BootId>, String> {
+        Ok(Some(BootId::from_bytes([5; 16])))
+    }
+
+    fn begin(dir: &std::path::Path, uid: u32) -> daemon_state::Persist {
+        daemon_state::Persist::begin(dir, uid, kill_boot())
+    }
+
+    /// The start record a kill that died left behind, with the count a
+    /// completed poll set back to zero.
+    fn leave_kill(dir: &std::path::Path, at: BootInstant, reason: &str) {
+        let record = StartRecord {
+            boot_id: kill_boot().unwrap(),
+            starts: 0,
+            kill: Some(KillRecord::new(at, reason)),
+        };
+        save_start_record(dir, &record).unwrap();
+    }
+
+    fn on_disk(dir: &std::path::Path, uid: u32) -> StartRecord {
+        load_start_record(dir, uid, kill_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record")
+    }
+
+    /// The writer's temporary name taken by a directory makes every write of
+    /// the start record fail.
+    fn break_start_record_writes(dir: &std::path::Path) {
+        let name = format!(".{}.tmp", plugkill_core::persist::START_FILE_NAME);
+        std::fs::create_dir(dir.join(name)).unwrap();
+    }
+
+    /// The boot clock `before` ago. The machine has been up for longer than
+    /// any test asks for.
+    fn ago(before: Duration) -> BootInstant {
+        let now = BootInstant::now().to_duration();
+        BootInstant::from_duration(now.checked_sub(before).expect("up for longer than that"))
+    }
+
+    fn secs_after(at: BootInstant, secs: u64) -> BootInstant {
+        at.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    /// A real kill that destroys one file in `dir` and logs there.
+    fn kill_config(dir: &std::path::Path) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.general.log_file = dir.join("plugkill.log");
+        cfg.destruction.do_sync = false;
+        cfg.destruction.files_to_remove = vec![dir.join("secret.txt")];
+        std::fs::write(dir.join("secret.txt"), "secret").unwrap();
+        cfg
+    }
+
+    fn secret_there(dir: &std::path::Path) -> bool {
+        dir.join("secret.txt").exists()
+    }
+
+    fn no_config() -> Result<config::Config, Error> {
+        Err(Error::Config("no such file".to_string()))
+    }
+
+    /// Runs `run` and says whether it ended in the fake power-off.
+    fn powers_off(run: impl FnOnce()) -> bool {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(()) => false,
+            Err(payload) if payload.is::<StopUnwind>() => true,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// A start with what `persist` holds and `cfg` as the config on disk,
+    /// where the power-off unwinds. `prepare` must not run.
+    fn start_powers_off_at_once(
+        persist: &daemon_state::Persist,
+        load: impl FnOnce() -> Result<config::Config, Error>,
+        now: BootInstant,
+    ) -> bool {
+        let prepared = Cell::new(false);
+        let off = powers_off(|| {
+            finish_started_kill(
+                persist,
+                load,
+                std::path::Path::new("/nonexistent/config.toml"),
+                now,
+                &UNWIND_POWER_OFF,
+                || {
+                    prepared.set(true);
+                    None
+                },
+                &|| panic!("a step of the kill ran"),
+            )
+        });
+        assert!(!prepared.get(), "the kill went on");
+        off
+    }
+
+    fn state_in(dir: &std::path::Path, uid: u32, mode: DaemonMode) -> Arc<Mutex<DaemonState>> {
+        Arc::new(Mutex::new(DaemonState::new(
+            mode,
+            PathBuf::new(),
+            begin(dir, uid),
+        )))
+    }
+
+    /// What one poll does with a kill a relay peer queued, as the loop does.
+    fn poll_queued_kill(state: &Arc<Mutex<DaemonState>>, cfg: &config::Config) -> Option<PollKill> {
+        let (remote, armed) = {
+            let mut st = state.lock().unwrap();
+            (st.kill_pending.take(), st.armed)
+        };
+        match poll_action(remote, armed) {
+            PollAction::Kill(description) => {
+                poll_kill(state, Violation::event("relay", description), cfg)
+            }
+            other => panic!("no kill at the poll: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_start_without_a_kill_goes_on_as_usual() {
+        let (dir, uid) = kill_dir();
+        let persist = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&persist, no_config, BootInstant::now()),
+            StartedKill::None
+        ));
+        finish_started_kill(
+            &persist,
+            no_config,
+            std::path::Path::new("/nonexistent/config.toml"),
+            BootInstant::now(),
+            &UNWIND_POWER_OFF,
+            || panic!("prepared a kill"),
+            &|| panic!("a step of the kill ran"),
+        );
+    }
+
+    #[test]
+    fn test_a_start_with_a_kill_goes_on_also_in_a_dry_run_config() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        match started_kill(&begin(dir.path(), uid), || Ok(cfg), BootInstant::now()) {
+            StartedKill::GoOn(cfg, record) => {
+                assert!(cfg.general.dry_run);
+                assert_eq!(record.reason(), "usb");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_kill_whose_config_does_not_load_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let persist = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&persist, no_config, BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("config does not load")
+        ));
+        assert!(start_powers_off_at_once(
+            &persist,
+            no_config,
+            BootInstant::now()
+        ));
+    }
+
+    #[test]
+    fn test_a_kill_past_its_deadline_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        let started = BootInstant::now();
+        leave_kill(dir.path(), started, "usb");
+        let persist = begin(dir.path(), uid);
+        let cfg = kill_config(dir.path());
+        assert_eq!(cfg.destruction.deadline_secs, 30);
+
+        let still_on = secs_after(started, 29);
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), still_on),
+            StartedKill::GoOn(..)
+        ));
+        let passed = secs_after(started, 30);
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), passed),
+            StartedKill::PowerOff(why) if why.contains("deadline of 30s has passed")
+        ));
+        assert!(start_powers_off_at_once(&persist, || Ok(cfg), passed));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_a_kill_recorded_in_the_future_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        let now = BootInstant::now();
+        leave_kill(dir.path(), secs_after(now, 60), "usb");
+        let persist = begin(dir.path(), uid);
+        let cfg = kill_config(dir.path());
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), now),
+            StartedKill::PowerOff(why) if why.contains("future")
+        ));
+        assert!(start_powers_off_at_once(&persist, || Ok(cfg), now));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_with_the_deadline_off_a_kill_from_long_ago_goes_on() {
+        let (dir, uid) = kill_dir();
+        leave_kill(
+            dir.path(),
+            BootInstant::from_duration(Duration::ZERO),
+            "usb",
+        );
+        let mut cfg = kill_config(dir.path());
+        cfg.destruction.deadline_secs = 0;
+        let start_now = secs_after(BootInstant::now(), 3600);
+        assert!(matches!(
+            started_kill(&begin(dir.path(), uid), || Ok(cfg), start_now),
+            StartedKill::GoOn(..)
+        ));
+    }
+
+    /// Half the deadline has passed at the start: the deadline thread holds
+    /// the other half before the first step, and the kill runs whatever the
+    /// config says, dry run included.
+    #[test]
+    fn test_a_start_arms_the_rest_of_the_deadline_before_the_first_step() {
+        const NAME: &str =
+            "tests::test_a_start_arms_the_rest_of_the_deadline_before_the_first_step";
+        if let Some(dir) = child_dir(NAME) {
+            let uid = std::fs::metadata(&dir).map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid()
+            });
+            let uid = uid.unwrap();
+            let started = ago(Duration::from_secs(10));
+            leave_kill(&dir, started, "usb");
+            let mut cfg = kill_config(&dir);
+            cfg.general.dry_run = true;
+            cfg.destruction.deadline_secs = 20;
+            let persist = begin(&dir, uid);
+            let due: OnceLock<Arc<OnceLock<BootInstant>>> = OnceLock::new();
+            let at_first_step = Cell::new(None);
+
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || {
+                    let deadline = kill::Deadline::start(&UNWIND_POWER_OFF).unwrap();
+                    due.set(deadline.due()).unwrap();
+                    Some(deadline)
+                },
+                &|| {
+                    let armed = due.get().and_then(|d| d.get().copied());
+                    at_first_step.set(Some((armed, secret_there(&dir))));
+                },
+            )));
+
+            assert_eq!(
+                at_first_step.get(),
+                Some((Some(secs_after(started, 20)), true)),
+                "armed at the recorded start plus the deadline, before the first step"
+            );
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_with_the_deadline_off_a_start_runs_the_whole_kill_again() {
+        const NAME: &str = "tests::test_with_the_deadline_off_a_start_runs_the_whole_kill_again";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            leave_kill(&dir, BootInstant::from_duration(Duration::ZERO), "usb");
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 0;
+            let persist = begin(&dir, uid);
+
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || None,
+                &|| (),
+            )));
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_the_fourth_start_after_a_kill_died_powers_off() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let cfg = kill_config(dir.path());
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert_eq!(persist.starts(), start);
+            assert!(
+                matches!(
+                    started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                    StartedKill::GoOn(..)
+                ),
+                "start {start}"
+            );
+        }
+        let fourth = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&fourth, || Ok(cfg.clone()), BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("start 4 in a row")
+        ));
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_a_state_file_that_does_not_load_does_not_stop_the_count_of_a_kill() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        std::fs::write(
+            dir.path().join(plugkill_core::persist::STATE_FILE_NAME),
+            b"not a state file",
+        )
+        .unwrap();
+        let cfg = kill_config(dir.path());
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert_eq!(on_disk(dir.path(), uid).starts, start);
+            assert!(matches!(
+                started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                StartedKill::GoOn(..)
+            ));
+        }
+        let fourth = begin(dir.path(), uid);
+        assert_eq!(on_disk(dir.path(), uid).starts, 4);
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    #[test]
+    fn test_a_kill_whose_count_cannot_be_written_powers_off() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        break_start_record_writes(dir.path());
+        let persist = begin(dir.path(), uid);
+        assert!(persist.kill().is_some());
+        let cfg = kill_config(dir.path());
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("count of starts")
+        ));
+        assert!(start_powers_off_at_once(
+            &persist,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    /// A real kill writes its record, with its reason and start, from a
+    /// thread of its own. A dry run and a violation in learn mode write none.
+    #[test]
+    fn test_a_real_kill_leaves_its_record_and_a_dry_run_or_learn_mode_none() {
+        const NAME: &str =
+            "tests::test_a_real_kill_leaves_its_record_and_a_dry_run_or_learn_mode_none";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let writer = RefCell::new(None);
+            let before = BootInstant::now();
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            let kill = on_disk(&dir, uid).kill.expect("the kill is recorded");
+            assert_eq!(kill.reason(), "USB VIOLATION: stick");
+            assert!(before <= kill.started_at() && kill.started_at() <= BootInstant::now());
+            assert_eq!(
+                state.lock().unwrap().recorded_kill(),
+                Some(kill.started_at())
+            );
+            return;
+        }
+        let (dir, uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+
+        let (dir, uid2) = (kill_dir().0, uid);
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        let state = state_in(dir.path(), uid2, DaemonMode::Enforce);
+        kill::execute_kill_sequence(
+            &cfg,
+            &dir.path().join("config.toml"),
+            "USB VIOLATION: stick",
+            &UNWIND_POWER_OFF,
+            &|| (),
+            None,
+            kill::KillStart {
+                recorded: None,
+                record: &|_: BootInstant, _: &str| panic!("a dry run recorded a kill"),
+            },
+        );
+        assert!(on_disk(dir.path(), uid2).kill.is_none());
+
+        let learn = state_in(dir.path(), uid2, DaemonMode::Learn);
+        cfg.general.dry_run = false;
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        assert_eq!(poll_kill(&learn, violation, &cfg), None);
+        assert!(on_disk(dir.path(), uid2).kill.is_none());
+        drop(state);
+    }
+
+    #[test]
+    fn test_a_failed_write_of_the_record_is_logged_and_the_kill_powers_off() {
+        const NAME: &str =
+            "tests::test_a_failed_write_of_the_record_is_logged_and_the_kill_powers_off";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let records = install_recording_log(None);
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            break_start_record_writes(&dir);
+            let writer = RefCell::new(None);
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            assert!(!secret_there(&dir), "the kill did not run");
+            let records = records.lock().unwrap();
+            assert!(
+                records.iter().any(|r| r.level == log::Level::Error
+                    && r.message.contains("cannot record the kill")),
+                "{records:?}"
+            );
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// SIGTERM during a kill: the kill runs to its power-off and the record
+    /// stays.
+    #[test]
+    fn test_sigterm_during_a_kill_does_not_end_it_and_the_record_stays() {
+        const NAME: &str = "tests::test_sigterm_during_a_kill_does_not_end_it_and_the_record_stays";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let _stopping = register_stop_signals().unwrap();
+            let _signals = kill::SignalsBlocked::new();
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let writer = RefCell::new(None);
+            let sent = dir.join("sigterm-sent");
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| {
+                    std::fs::write(dir.join("in-kill"), b"").unwrap();
+                    wait_for("the SIGTERM", || sent.exists());
+                    thread::sleep(Duration::from_millis(200));
+                },
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, uid) = kill_dir();
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the kill", || dir.path().join("in-kill").exists());
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        std::fs::write(dir.path().join("sigterm-sent"), b"").unwrap();
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+        let kill = on_disk(dir.path(), uid).kill.expect("the record stays");
+        assert_eq!(kill.reason(), "USB VIOLATION: stick");
+    }
+
+    #[test]
+    fn test_a_deliberate_stop_keeps_a_start_record_that_holds_a_kill() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let cfg = Arc::new(RwLock::new(config::Config::default()));
+        assert!(socket::handle_kill(&state, &cfg, "peer lost power", Some(0)).ok);
+
+        stop_patrol(&dir.path().join("plugkill.sock"), &state);
+
+        let kill = on_disk(dir.path(), uid).kill.expect("the record stays");
+        assert_eq!(kill.reason(), "peer lost power");
+    }
+
+    /// A kill a peer sent and the daemon accepted, and a daemon that dies
+    /// before its next poll: the next start goes on with it, with the
+    /// deadline counted from the acceptance.
+    #[test]
+    fn test_an_accepted_kill_goes_on_at_the_next_start_from_its_acceptance() {
+        const NAME: &str =
+            "tests::test_an_accepted_kill_goes_on_at_the_next_start_from_its_acceptance";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 60;
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let before = BootInstant::now();
+            let config = Arc::new(RwLock::new(cfg.clone()));
+            assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+            let accepted = BootInstant::now();
+            drop(state);
+
+            let persist = begin(&dir, uid);
+            let started = persist.kill().expect("a recorded kill").started_at();
+            assert!(before <= started && started <= accepted);
+            let due: OnceLock<Arc<OnceLock<BootInstant>>> = OnceLock::new();
+            let armed = Cell::new(None);
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || {
+                    let deadline = kill::Deadline::start(&UNWIND_POWER_OFF).unwrap();
+                    due.set(deadline.due()).unwrap();
+                    Some(deadline)
+                },
+                &|| armed.set(due.get().and_then(|d| d.get().copied())),
+            )));
+            assert_eq!(armed.get(), Some(secs_after(started, 60)));
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_an_accepted_kill_and_four_starts_that_die_the_fourth_powers_off() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        let baselines = Arc::new(RwLock::new(no_baselines()));
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        daemon_state::finish_poll(&config, &baselines, &state, BootInstant::now);
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        drop(state);
+
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert!(
+                matches!(
+                    started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                    StartedKill::GoOn(..)
+                ),
+                "start {start}"
+            );
+        }
+        let fourth = begin(dir.path(), uid);
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    /// C1: a `learn` between the answer and the poll does not call off a
+    /// kill the relay was told is on its way.
+    #[test]
+    fn test_an_accepted_kill_runs_when_learn_comes_before_the_poll() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        state.lock().unwrap().mode = DaemonMode::Learn;
+
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+        assert!(!kill.dry_run);
+        assert_eq!(kill.recorded, state.lock().unwrap().recorded_kill());
+        assert!(kill.recorded.is_some());
+        assert!(kill.description.contains("peer lost power"));
+    }
+
+    /// C3: a reload that switches dry run on between the answer and the poll
+    /// leaves the kill real, so no record stays behind while the daemon
+    /// patrols.
+    #[test]
+    fn test_an_accepted_kill_is_real_when_a_reload_switches_dry_run_on() {
+        const NAME: &str = "tests::test_an_accepted_kill_is_real_when_a_reload_switches_dry_run_on";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let config = Arc::new(RwLock::new(kill_config(&dir)));
+            assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+            config.write().unwrap().general.dry_run = true;
+            let cfg = config.read().unwrap().clone();
+
+            let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+            assert!(!kill.dry_run, "a recorded kill ran as a dry run");
+            let recorded = kill.recorded.expect("the start of the record");
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                &kill.description,
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: Some(recorded),
+                    record: &|at, reason| {
+                        record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            assert!(!secret_there(&dir), "the kill was simulated");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_a_kill_accepted_in_a_dry_run_records_nothing_and_is_simulated() {
+        let (dir, uid) = kill_dir();
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+        assert_eq!(state.lock().unwrap().recorded_kill(), None);
+
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill is simulated");
+        assert_eq!(kill.recorded, None);
+        assert!(kill.dry_run);
+        kill::execute_kill_sequence(
+            &cfg,
+            &dir.path().join("config.toml"),
+            &kill.description,
+            &UNWIND_POWER_OFF,
+            &|| (),
+            None,
+            kill::KillStart {
+                recorded: kill.recorded,
+                record: &|_: BootInstant, _: &str| panic!("a dry run recorded a kill"),
+            },
+        );
+        assert!(secret_there(dir.path()));
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+    }
+
+    #[test]
+    fn test_two_kills_before_the_poll_leave_one_record_with_the_first_start_and_reason() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(config::Config::default()));
+        let before = BootInstant::now();
+        assert!(socket::handle_kill(&state, &config, "first peer", Some(0)).ok);
+        let between = BootInstant::now();
+        thread::sleep(Duration::from_millis(5));
+        assert!(socket::handle_kill(&state, &config, "second peer", Some(0)).ok);
+
+        let kill = on_disk(dir.path(), uid).kill.expect("a record");
+        assert_eq!(kill.reason(), "first peer");
+        assert!(before <= kill.started_at() && kill.started_at() <= between);
+        assert_eq!(
+            state.lock().unwrap().kill_pending.as_deref(),
+            Some("first peer")
+        );
+    }
+
+    /// C4: a poll whose reset of the count is held between its read and its
+    /// write while `handle_kill` comes in. The kill waits for the state lock,
+    /// and the record survives the reset.
+    #[test]
+    fn test_a_reset_of_the_count_does_not_write_over_an_accepted_kill() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(config::Config::default()));
+        let baselines = Arc::new(RwLock::new(no_baselines()));
+        let (in_reset, reset_reached) = std::sync::mpsc::channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        state.lock().unwrap().persist.reset_hook = Some(Box::new(move || {
+            in_reset.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+        }));
+
+        let poll = {
+            let (config, baselines, state) = (config.clone(), baselines.clone(), state.clone());
+            thread::spawn(move || {
+                daemon_state::finish_poll(&config, &baselines, &state, BootInstant::now)
+            })
+        };
+        reset_reached.recv().unwrap();
+        let kill = {
+            let (config, state) = (config.clone(), state.clone());
+            thread::spawn(move || socket::handle_kill(&state, &config, "peer", Some(0)).ok)
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!kill.is_finished(), "the kill did not wait for the reset");
+        go_on.send(()).unwrap();
+        poll.join().unwrap();
+        assert!(kill.join().unwrap());
+
+        let record = on_disk(dir.path(), uid);
+        assert_eq!(record.starts, 0);
+        assert_eq!(record.kill.expect("the record survives").reason(), "peer");
+    }
+
+    #[test]
+    fn test_a_kill_whose_record_cannot_be_written_is_answered_ok_and_runs() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        break_start_record_writes(dir.path());
+        let config = Arc::new(RwLock::new(cfg.clone()));
+
+        let answer = socket::handle_kill(&state, &config, "peer lost power", Some(0));
+
+        assert!(answer.ok, "{answer:?}");
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+        assert!(!kill.dry_run);
+        assert!(kill.recorded.is_some(), "the copy in memory holds the kill");
+    }
+
     // --- restart after a crash ------------------------------------------------
 
     /// Save `state` with `bl` under `cfg` in a fresh state directory, and
@@ -7718,7 +9230,11 @@ mod tests {
         let (saved, persist) = save_and_load(cfg, bl, state);
         let restored = daemon_state::restore_baselines(&saved, cfg, DISPLAY_RESTORED);
         let mut after = DaemonState::new(saved.mode, PathBuf::new(), persist);
-        after.restore(&saved, &daemon_state::FromSaved::of(&restored));
+        let no_sleep = SleepClocks {
+            slept: saved.slept_at_write,
+            ..SleepClocks::now()
+        };
+        after.restore(&saved, &daemon_state::FromSaved::of(&restored), no_sleep);
         (
             Arc::new(RwLock::new(cfg.clone())),
             Arc::new(RwLock::new(restored)),
@@ -7969,6 +9485,343 @@ mod tests {
         assert_eq!(fired, None);
     }
 
+    /// A state directory that outlives the starts of one test, so that a
+    /// start loads what an earlier one wrote. Power, network on eth0 and lid
+    /// are watched with `policy = "kill"` and a grace of 60s. The clocks of
+    /// a test are `base` plus what it adds, so a reading of the sleep
+    /// compares with what the writes recorded.
+    struct Restarts {
+        dir: tempfile::TempDir,
+        uid: u32,
+        base: SleepClocks,
+        config: config::Config,
+    }
+
+    impl Restarts {
+        fn new() -> Self {
+            let mut cfg = power_config(PowerPolicy::AcRequired, 60);
+            cfg.general.watch_network = true;
+            cfg.network.policy = NetworkPolicy::Kill;
+            cfg.network.grace_secs = 60;
+            cfg.general.watch_lid = true;
+            cfg.lid.policy = LidPolicy::Kill;
+            cfg.lid.grace_secs = 60;
+            let (dir, uid) = kill_dir();
+            Self {
+                dir,
+                uid,
+                base: SleepClocks::now(),
+                config: cfg,
+            }
+        }
+
+        /// `awake` seconds after `base` on the monotonic clock, and `slept`
+        /// seconds of sleep since.
+        fn at(&self, awake: u64, slept: u64) -> SleepClocks {
+            SleepClocks {
+                awake: self.base.awake + Duration::from_secs(awake),
+                slept: self.base.slept + Duration::from_secs(slept),
+            }
+        }
+
+        /// The suspend of a signal at `base`, as the poll thread recorded it.
+        fn suspend(&self) -> RunningSuspend {
+            RunningSuspend {
+                awake_at_first_signal: self.base.awake,
+                slept_at_signal: self.base.slept,
+            }
+        }
+
+        /// The last write before a crash, of the state `edit` leaves.
+        fn crash_after(&self, edit: impl FnOnce(&mut DaemonState)) {
+            let persist = begin(self.dir.path(), self.uid);
+            let mut st = DaemonState::new(DaemonMode::Enforce, PathBuf::new(), persist);
+            edit(&mut st);
+            let mut bl = empty_baselines();
+            bl.power = Some(PowerState::Ac);
+            bl.network = Some(net(&[("eth0", "up")]));
+            bl.lid = Some(LidState::Open);
+            daemon_state::save(
+                &RwLock::new(self.config.clone()),
+                &RwLock::new(bl),
+                &Mutex::new(st),
+                BootInstant::now,
+            )
+            .unwrap();
+        }
+
+        /// A start at `clocks` as `main` makes it: the load, the state taken
+        /// over, and the suspend watch.
+        fn start(&self, clocks: SleepClocks) -> (Fixture, PollWake) {
+            let mut persist = begin(self.dir.path(), self.uid);
+            let saved = persist.load(BootInstant::now()).expect("the state loads");
+            let restored = daemon_state::restore_baselines(&saved, &self.config, DISPLAY_RESTORED);
+            let mut st = DaemonState::new(saved.mode, PathBuf::new(), persist);
+            st.restore(&saved, &daemon_state::FromSaved::of(&restored), clocks);
+            let wake = PollWake::resuming(st.network_down_suspends, st.network_down_held);
+            let fixture = (
+                Arc::new(RwLock::new(self.config.clone())),
+                Arc::new(RwLock::new(restored)),
+                Arc::new(Mutex::new(st)),
+            );
+            (fixture, wake)
+        }
+    }
+
+    /// One network check at `clocks`, with the boot clock at `now`.
+    fn network_at(
+        fx: &Fixture,
+        wake: &PollWake,
+        operstate: &'static str,
+        clocks: SleepClocks,
+        now: BootInstant,
+    ) -> Option<String> {
+        check_network_violation_with(
+            move |_| net(&[("eth0", operstate)]),
+            &fx.0,
+            &fx.1,
+            &fx.2,
+            move || now,
+            wake.suspends(clocks),
+        )
+    }
+
+    fn power_at(fx: &Fixture, now: BootInstant) -> Option<String> {
+        check_power_violation_with(
+            || PowerState::Battery,
+            || None,
+            &fx.0,
+            &fx.1,
+            &fx.2,
+            move || now,
+            false,
+        )
+    }
+
+    fn lid_at(fx: &Fixture, now: BootInstant) -> Option<String> {
+        check_lid_violation_with(|| LidState::Closed, &fx.0, &fx.1, &fx.2, move || now, false)
+    }
+
+    fn network_deadline(fx: &Fixture) -> Option<BootInstant> {
+        fx.2.lock().unwrap().network_grace.as_ref().map(|g| g.until)
+    }
+
+    /// A machine that slept while the daemon was down: each grace that was
+    /// counting down fires at the first check, as it would have at the
+    /// suspend, long before its 60s are up.
+    #[test]
+    fn test_a_saved_grace_fires_at_the_first_check_after_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.power_unplug_at = Some(t0);
+            st.network_link_down_at = Some(t0);
+            st.lid_close_at = Some(t0);
+        });
+        let (fx, wake) = rig.start(rig.at(10, 3600));
+        let soon = after(t0, 10);
+
+        assert!(power_at(&fx, soon).is_some(), "power");
+        assert!(
+            is_network_violation(network_at(&fx, &wake, "down", rig.at(10, 3600), soon)),
+            "network"
+        );
+        assert!(lid_at(&fx, soon).is_some(), "lid");
+    }
+
+    /// Without a sleep while the daemon was down, each grace goes on from
+    /// its saved start, and a file without the mark is no suspend.
+    #[test]
+    fn test_a_saved_grace_goes_on_from_its_start_without_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.power_unplug_at = Some(t0);
+            st.network_link_down_at = Some(t0);
+            st.lid_close_at = Some(t0);
+        });
+        let (fx, wake) = rig.start(rig.at(10, 0));
+        assert_eq!(wake.suspends(rig.at(10, 0)).running, None);
+        let soon = after(t0, 10);
+
+        assert_eq!(power_at(&fx, soon), None);
+        assert_eq!(network_at(&fx, &wake, "down", rig.at(10, 0), soon), None);
+        assert_eq!(lid_at(&fx, soon), None);
+        {
+            let st = fx.2.lock().unwrap();
+            let until = Some(after(t0, 60));
+            assert_eq!(st.power_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.network_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.lid_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.network_down_held, None);
+        }
+
+        let due = after(t0, 60);
+        assert!(power_at(&fx, due).is_some());
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(60, 0),
+            due
+        )));
+        assert!(lid_at(&fx, due).is_some());
+    }
+
+    /// After a sleep while the daemon was down, a saved lid grace fires
+    /// though the lid reads open at the first check, since it ran out during
+    /// the sleep. Without that sleep, an open lid ends the grace.
+    #[test]
+    fn test_a_saved_lid_grace_fires_on_an_open_lid_only_after_a_sleep_while_down() {
+        let t0 = BootInstant::now();
+        for (slept, fires) in [(3600, true), (0, false)] {
+            let rig = Restarts::new();
+            rig.crash_after(|st| st.lid_close_at = Some(t0));
+            let (fx, _) = rig.start(rig.at(10, slept));
+            let fired = check_lid_violation_with(
+                || LidState::Open,
+                &fx.0,
+                &fx.1,
+                &fx.2,
+                move || after(t0, 10),
+                false,
+            );
+            assert_eq!(fired.is_some(), fires, "{slept}s of sleep");
+            assert_eq!(fx.2.lock().unwrap().lid_close_at, None, "{slept}s of sleep");
+        }
+    }
+
+    /// A marked grace and a sleep while the daemon was down: the suspend is
+    /// over, and the grace starts again once, with the whole 60s.
+    #[test]
+    fn test_a_saved_mark_starts_again_once_after_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let resumed = BootInstant::now();
+
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(20, 3600), resumed),
+            None
+        );
+        assert_eq!(fx.2.lock().unwrap().network_down_held, None);
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+
+        let later = after(resumed, 30);
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(50, 3600), later),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)), "once");
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(80, 3600),
+            after(resumed, 60)
+        )));
+    }
+
+    /// A marked grace, no sleep, and less than 300s since the signal: it
+    /// stays marked, also past its 60s. At 300s it starts and counts down.
+    #[test]
+    fn test_a_saved_mark_stays_until_300_seconds_after_the_signal() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(100, 0));
+        let held = |fx: &Fixture| fx.2.lock().unwrap().network_down_held.is_some();
+
+        for secs in [100, 299] {
+            let now = after(t0, secs);
+            assert_eq!(network_at(&fx, &wake, "down", rig.at(secs, 0), now), None);
+            assert!(held(&fx), "{secs}s");
+            assert_eq!(network_deadline(&fx), None, "{secs}s");
+        }
+
+        let over = after(t0, 300);
+        assert_eq!(network_at(&fx, &wake, "down", rig.at(300, 0), over), None);
+        assert!(!held(&fx));
+        assert_eq!(network_deadline(&fx), Some(after(over, 60)));
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(360, 0),
+            after(over, 60)
+        )));
+    }
+
+    /// A crash right after a marked grace started again: the file holds the
+    /// new start without the mark, so the next start goes on from it and
+    /// gives no second 60s.
+    #[test]
+    fn test_a_crash_after_a_mark_started_again_gives_no_second_grace() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let resumed = BootInstant::now();
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(20, 3600), resumed),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+        drop((fx, wake));
+
+        let (fx, wake) = rig.start(rig.at(40, 0));
+        assert_eq!(fx.2.lock().unwrap().network_down_held, None);
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(40, 0), after(resumed, 20)),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(80, 0),
+            after(resumed, 60)
+        )));
+    }
+
+    /// A marked grace whose new start cannot be written keeps its first
+    /// start and fires, though its 60s from there are not up.
+    #[test]
+    fn test_a_mark_whose_new_start_cannot_be_written_fires() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let name = format!(".{}.tmp", plugkill_core::persist::STATE_FILE_NAME);
+        std::fs::create_dir(rig.dir.path().join(name)).unwrap();
+
+        let fired = network_at(&fx, &wake, "down", rig.at(20, 3600), after(t0, 20));
+
+        assert!(is_network_violation(fired));
+        let st = fx.2.lock().unwrap();
+        assert_eq!(st.network_link_down_at, Some(t0), "its first start");
+        assert_eq!(st.network_down_held, None);
+        assert!(st.network_grace.is_none());
+    }
+
     #[test]
     fn test_the_saved_mode_wins_over_learn_mode() {
         let st = DaemonState::new_for_test(DaemonMode::Enforce);
@@ -8029,6 +9882,314 @@ mod tests {
         );
     }
 
+    /// The temp directory as the walk names it, with no symlink in its path.
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, t)
+    }
+
+    fn mkdir(path: &std::path::Path, mode: u32) {
+        std::fs::create_dir(path).unwrap();
+        chmod(path, mode);
+    }
+
+    fn chmod(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The directories at or below `t` that the walk to `path` names, so a
+    /// test does not depend on who owns `/tmp` or the home directory.
+    fn open_below(t: &std::path::Path, path: &std::path::Path) -> Vec<OpenDir> {
+        open_dirs_on_the_way(path, &read_entry)
+            .open
+            .into_iter()
+            .filter(|o| o.dir.starts_with(t))
+            .collect()
+    }
+
+    fn fake_reads(
+        layout: Vec<(&'static str, Entry)>,
+    ) -> impl Fn(&std::path::Path) -> std::io::Result<Entry> {
+        let layout: HashMap<PathBuf, Entry> = layout
+            .into_iter()
+            .map(|(path, entry)| (PathBuf::from(path), entry))
+            .collect();
+        move |path| {
+            layout
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn fake_dir(uid: u32, mode: u32) -> Entry {
+        Entry {
+            uid,
+            mode: 0o40000 | mode,
+            kind: EntryKind::Dir,
+        }
+    }
+
+    #[test]
+    fn test_holder_writable_by_others_in_a_sticky_directory() {
+        for (uid, mode, entry_uid, warns) in [
+            (0, 0o41777, Some(0), false),
+            (0, 0o41777, Some(1000), true),
+            (0, 0o41777, None, true),
+            (1000, 0o41777, Some(0), true),
+            (1000, 0o41777, Some(1000), true),
+            (1000, 0o41777, None, true),
+            (0, 0o40777, Some(0), true),
+            (0, 0o41755, None, false),
+        ] {
+            assert_eq!(
+                holder_writable_by_others(uid, mode, entry_uid).is_some(),
+                warns,
+                "uid {uid}, mode {mode:o}, entry {entry_uid:?}"
+            );
+        }
+        assert_eq!(
+            holder_writable_by_others(1000, 0o41777, Some(0)).unwrap(),
+            "its owner is uid 1000"
+        );
+    }
+
+    #[test]
+    fn test_a_directory_further_up_that_others_can_write_is_named() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        mkdir(&open.join("closed"), 0o755);
+        let vault = open.join("closed/vault");
+        mkdir(&vault, 0o755);
+
+        let found = open_below(&t, &vault);
+        let named = found.iter().find(|o| o.dir == open);
+        assert!(
+            named.is_some_and(|o| o.why.ends_with("its mode 0777 has the other write bit")),
+            "{found:?}"
+        );
+
+        let lines = folder_warnings(std::slice::from_ref(&vault), &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("folders_to_remove lists {},", vault.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!("{} (", open.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with(
+                "Whoever can write there can swap the folder for another one before a kill"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_symlink_on_the_way_is_followed_and_its_directory_checked() {
+        let (_dir, t) = canonical_tempdir();
+        chmod(&t, 0o777);
+        let real = t.join("real");
+        mkdir(&real, 0o755);
+        mkdir(&real.join("vault"), 0o755);
+        let link = t.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let vault = link.join("vault");
+
+        let found = open_below(&t, &vault);
+        let at_t = found.iter().find(|o| o.dir == t);
+        assert!(
+            at_t.is_some_and(|o| o.links == vec![(link.clone(), real.clone())]),
+            "{found:?}"
+        );
+        let lines = folder_warnings(std::slice::from_ref(&vault), &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("{} (", t.display()))
+                && lines[0].contains(&format!(
+                    "its mode 0777 has the other write bit; it holds {}, a symlink to {})",
+                    link.display(),
+                    real.display()
+                )),
+            "{lines:?}"
+        );
+
+        chmod(&real, 0o777);
+        let found = open_below(&t, &vault);
+        assert!(
+            found
+                .iter()
+                .any(|o| o.dir == real && o.why.ends_with("its mode 0777 has the other write bit")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_relative_symlink_with_dot_dot_on_the_way_is_followed() {
+        let (_dir, t) = canonical_tempdir();
+        let a = t.join("a");
+        mkdir(&a, 0o777);
+        let real = t.join("real");
+        mkdir(&real, 0o777);
+        mkdir(&real.join("vault"), 0o755);
+        std::os::unix::fs::symlink("../real", a.join("link")).unwrap();
+        let vault = a.join("link/vault");
+
+        let walk = open_dirs_on_the_way(&vault, &read_entry);
+        assert!(!walk.missing);
+        let found: Vec<_> = walk
+            .open
+            .into_iter()
+            .filter(|o| o.dir.starts_with(&t))
+            .collect();
+        assert!(
+            found
+                .iter()
+                .any(|o| o.dir == a && o.links == vec![(a.join("link"), PathBuf::from("../real"))]),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|o| o.dir == real), "{found:?}");
+    }
+
+    #[test]
+    fn test_freebsds_home_link_gives_no_line_of_its_own() {
+        let reads = fake_reads(vec![
+            ("/", fake_dir(0, 0o755)),
+            (
+                "/home",
+                Entry {
+                    uid: 0,
+                    mode: 0o120755,
+                    kind: EntryKind::Symlink(PathBuf::from("usr/home")),
+                },
+            ),
+            ("/usr", fake_dir(0, 0o755)),
+            ("/usr/home", fake_dir(0, 0o755)),
+            ("/usr/home/u", fake_dir(1001, 0o755)),
+            ("/usr/home/u/vault", fake_dir(1001, 0o755)),
+        ]);
+        let vault = PathBuf::from("/home/u/vault");
+
+        let walk = open_dirs_on_the_way(&vault, &reads);
+        assert!(!walk.missing);
+        assert_eq!(
+            walk.open,
+            vec![OpenDir {
+                dir: PathBuf::from("/usr/home/u"),
+                why: "its owner is uid 1001".to_string(),
+                links: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            folder_warnings(&[vault], &[], reads),
+            vec![
+                "folders_to_remove lists /home/u/vault, and somebody other than root can write a directory on the way to it: /usr/home/u (its owner is uid 1001). Whoever can write there can swap the folder for another one before a kill"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_read_that_fails_ends_the_walk() {
+        let reads = |path: &std::path::Path| {
+            if path == std::path::Path::new("/") {
+                Ok(fake_dir(1000, 0o755))
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        };
+        let walk = open_dirs_on_the_way(std::path::Path::new("/a/vault"), &reads);
+        assert!(walk.open.is_empty());
+        assert!(!walk.missing);
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_listed_file_that_can_be_moved_away() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        let key = open.join("key");
+        std::fs::write(&key, "").unwrap();
+
+        let lines = folder_warnings(&[], std::slice::from_ref(&key), read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("files_to_remove lists {},", key.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!("{} (", open.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with(
+                "Whoever can write there can move the file away, so that the kill misses it"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_give_one_line_with_every_directory_from_the_root_down() {
+        let (_dir, t) = canonical_tempdir();
+        let a = t.join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        for dir in [&a, &b, &c] {
+            mkdir(dir, 0o777);
+        }
+        let vault = c.join("vault");
+        mkdir(&vault, 0o755);
+
+        assert_eq!(
+            open_below(&t, &vault)
+                .into_iter()
+                .map(|o| o.dir)
+                .filter(|d| d != &t)
+                .collect::<Vec<_>>(),
+            vec![a.clone(), b.clone(), c.clone()]
+        );
+        let lines = folder_warnings(&[vault], &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let at = |dir: &PathBuf| lines[0].find(&format!("{} (", dir.display()));
+        let (at_a, at_b, at_c) = (at(&a), at(&b), at(&c));
+        assert!(at_a.is_some() && at_a < at_b && at_b < at_c, "{lines:?}");
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_dangling_symlink_as_written() {
+        let (_dir, t) = canonical_tempdir();
+        let link = t.join("link");
+        std::os::unix::fs::symlink("../gone", &link).unwrap();
+
+        let lines = folder_warnings(std::slice::from_ref(&link), &[], read_entry);
+        let start = format!("folders_to_remove lists {}, a symlink to", link.display());
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.starts_with(&start)).collect();
+        assert_eq!(
+            symlink_lines,
+            vec![&format!(
+                "folders_to_remove lists {}, a symlink to ../gone: that target does not exist, and a kill removes only the link",
+                link.display()
+            )],
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_symlink_loop_on_the_way_ends_the_walk() {
+        let (_dir, t) = canonical_tempdir();
+        std::os::unix::fs::symlink("b", t.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", t.join("b")).unwrap();
+        let vault = t.join("a/vault");
+
+        assert!(open_dirs_on_the_way(&vault, &read_entry).missing);
+        folder_warnings(&[vault], &[], read_entry);
+    }
+
     #[test]
     fn test_folder_warnings_name_a_symlinked_folder_and_its_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -8039,10 +10200,13 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&vault, &link).unwrap();
 
-        let lines = folder_warnings(&[real.clone(), link.clone()]);
+        let lines = folder_warnings(&[real.clone(), link.clone()], &[], read_entry);
 
         let target = std::fs::canonicalize(&vault).unwrap();
-        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.contains("a symlink")).collect();
+        let symlink_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("leaves its target alone"))
+            .collect();
         assert_eq!(symlink_lines.len(), 1, "{lines:?}");
         assert!(
             symlink_lines[0].starts_with(&format!(
@@ -8068,7 +10232,7 @@ mod tests {
         ))
         .unwrap();
 
-        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove, &[], read_entry);
 
         let target = std::fs::canonicalize(&vault).unwrap();
         let start = format!(
@@ -8081,10 +10245,33 @@ mod tests {
     }
 
     #[test]
-    fn test_folder_warnings_skip_a_path_or_parent_that_does_not_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        assert!(folder_warnings(&[missing.clone(), missing.join("vault")]).is_empty());
+    fn test_folder_warnings_name_the_directory_of_a_path_that_does_not_exist() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        let missing = open.join("missing");
+        let below = missing.join("vault");
+
+        let walk = open_dirs_on_the_way(&below, &read_entry);
+        assert!(walk.missing);
+        assert_eq!(walk.open.last().map(|o| o.dir.clone()), Some(open.clone()));
+
+        let lines = folder_warnings(&[missing.clone(), below.clone()], &[], read_entry);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, listed) in lines.iter().zip([&missing, &below]) {
+            assert!(
+                line.starts_with(&format!(
+                    "folders_to_remove lists {}, which does not exist, and somebody other than root can write",
+                    listed.display()
+                )),
+                "{line}"
+            );
+            assert!(line.contains(&format!("{} (", open.display())), "{line}");
+            assert!(
+                line.ends_with("Whoever can write there can create it"),
+                "{line}"
+            );
+        }
     }
 
     /// A folder in a directory the user owns is the usual config: it is
@@ -8103,17 +10290,648 @@ mod tests {
         assert_eq!(cfg.destruction.folders_to_remove, vec![vault.clone()]);
 
         warn_folders_to_remove(&cfg);
-        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove, &[], read_entry);
         if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(
-                lines[0].starts_with(&format!(
-                    "{}, which holds {} from folders_to_remove, can be written by somebody other than root (its owner is uid",
-                    dir.path().display(),
-                    vault.display()
-                )),
+                lines[0].starts_with(&format!("folders_to_remove lists {},", vault.display()))
+                    && lines[0].contains(&format!(
+                        "{} (its owner is uid",
+                        std::fs::canonicalize(dir.path()).unwrap().display()
+                    )),
                 "{lines:?}"
             );
         }
+    }
+
+    // --- one poll iteration, from a device change to the kill function ------
+
+    type RecordedKills = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+    /// A kill function that records its calls and returns at once, so no test
+    /// reaches the real kill sequence.
+    fn recording_kill() -> (
+        RecordedKills,
+        impl Fn(&config::Config, &str, bool, kill::KillStart<'_>),
+    ) {
+        let kills: RecordedKills = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&kills);
+        (
+            kills,
+            move |_: &config::Config, reason: &str, dry_run: bool, _start: kill::KillStart<'_>| {
+                log.lock().unwrap().push((reason.to_string(), dry_run));
+            },
+        )
+    }
+
+    fn recording_notify() -> (Arc<std::sync::Mutex<Vec<Vec<u8>>>>, Arc<NotifyFn>) {
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let notify: Arc<NotifyFn> = Arc::new(move |_socket, message, _wait| {
+            log.lock().unwrap().push(message.to_vec());
+            Ok(())
+        });
+        (sent, notify)
+    }
+
+    fn no_notify() -> Arc<NotifyFn> {
+        Arc::new(|_, _, _| Ok(()))
+    }
+
+    fn usb_readers(live: &DeviceSnapshot) -> DeviceReaders {
+        let captured = live.clone();
+        let live = live.clone();
+        DeviceReaders {
+            capture_usb: Box::new(move || Ok((captured.clone(), UsbNames::new()))),
+            enumerate_usb: Box::new(move || Ok(live.clone())),
+            read_power: Box::new(|| PowerState::Unknown),
+            read_lid: Box::new(|| LidState::Unknown),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_poll_pass(
+        now: BootInstant,
+        config: &Arc<RwLock<config::Config>>,
+        baselines: &Arc<RwLock<Baselines>>,
+        state: &Arc<Mutex<DaemonState>>,
+        readers: &DeviceReaders,
+        kill_fn: &dyn Fn(&config::Config, &str, bool, kill::KillStart<'_>),
+        sleep_inhibitor: &mut Option<WatchedInhibitor>,
+        wake: &PollWake,
+        notify: &Arc<NotifyFn>,
+    ) -> Duration {
+        let cli = Cli::parse_from(["plugkill"]);
+        let load_config: Arc<socket::LoadConfig> =
+            Arc::new(|| Err(Error::Config("reload not used in this test".to_string())));
+        let take = || None::<WatchedInhibitor>;
+        let mut failures = BaselineFailures::default();
+        let mut notified_warned = false;
+        poll_once(
+            now,
+            Arc::clone(state),
+            Arc::clone(config),
+            Arc::clone(baselines),
+            readers,
+            kill_fn,
+            PollRuntime {
+                cli: &cli,
+                load_config: load_config.as_ref(),
+                baseline_failures: &mut failures,
+                sleep_inhibitor,
+                notify_socket: None,
+                notify_warned: &mut notified_warned,
+                notify,
+                wake,
+                take_inhibitor: &take,
+            },
+        )
+    }
+
+    fn usb_pass_fixture(
+        cfg: config::Config,
+        mode: DaemonMode,
+        baseline: &DeviceSnapshot,
+    ) -> (
+        Arc<RwLock<config::Config>>,
+        Arc<RwLock<Baselines>>,
+        Arc<Mutex<DaemonState>>,
+    ) {
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        (
+            Arc::new(RwLock::new(cfg)),
+            Arc::new(RwLock::new(bl)),
+            Arc::new(Mutex::new(DaemonState::new_for_test(mode))),
+        )
+    }
+
+    #[test]
+    fn test_an_armed_pass_kills_when_a_usb_device_appears() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1, "one device change starts one kill");
+        assert_eq!(
+            kills[0].0,
+            format!("USB VIOLATION: {}", DeviceChange::Added(stick)),
+        );
+        assert!(!kills[0].1, "the pass is not a dry run");
+    }
+
+    #[test]
+    fn test_a_learn_mode_pass_counts_the_violation_and_does_not_kill() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Learn, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty(), "learn mode never kills");
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            1,
+            "the violation is counted"
+        );
+    }
+
+    #[test]
+    fn test_a_disarm_expires_and_the_rearm_takes_a_device_still_there_in() {
+        let stick = usb_id("0781", "5583");
+        let second = usb_id("0781", "5584");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let t0 = BootInstant::now();
+        {
+            let mut st = state.lock().unwrap();
+            st.armed = false;
+            st.disarm_until = Some(after(t0, 60));
+        }
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            t0,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert!(
+            kills.lock().unwrap().is_empty(),
+            "a disarmed pass kills nothing"
+        );
+        assert!(!state.lock().unwrap().armed, "still disarmed at t0");
+
+        let t1 = after(t0, 61);
+        run_poll_pass(
+            t1,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert!(state.lock().unwrap().armed, "the timeout re-armed it");
+        assert!(
+            kills.lock().unwrap().is_empty(),
+            "the re-arm takes the device still there into the baseline"
+        );
+
+        let live_with_second = snapshot_of(&[(&stick, 1), (&second, 1)]);
+        let readers = usb_readers(&live_with_second);
+        let t2 = after(t0, 62);
+        run_poll_pass(
+            t2,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1, "a device added after the re-arm kills");
+        assert!(kills[0].0.starts_with("USB VIOLATION:"));
+    }
+
+    #[test]
+    fn test_a_kill_queued_from_the_socket_runs_on_the_next_pass() {
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        state.lock().unwrap().kill_pending = Some("from the test socket".to_string());
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(
+            kills[0].0,
+            "RELAY VIOLATION: remote kill from peer: from the test socket",
+        );
+        assert_eq!(state.lock().unwrap().kill_pending, None, "drained once");
+    }
+
+    #[test]
+    fn test_a_pass_with_a_recorded_kill_hands_its_start_to_the_kill_function() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let baseline = snapshot_of(&[]);
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        let baselines = Arc::new(RwLock::new(bl));
+        assert!(socket::handle_kill(&state, &config, "first peer", Some(0)).ok);
+        let recorded = on_disk(dir.path(), uid)
+            .kill
+            .expect("a start record holds the kill")
+            .started_at();
+        let readers = usb_readers(&baseline);
+        let calls: Arc<std::sync::Mutex<Vec<(String, bool, Option<BootInstant>)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&calls);
+        let kill_fn =
+            move |_: &config::Config, reason: &str, dry_run: bool, start: kill::KillStart<'_>| {
+                log.lock()
+                    .unwrap()
+                    .push((reason.to_string(), dry_run, start.recorded));
+            };
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "one kill");
+        assert_eq!(
+            calls[0].0,
+            "RELAY VIOLATION: remote kill from peer: first peer"
+        );
+        assert!(!calls[0].1, "a recorded kill is not a dry run");
+        assert_eq!(
+            calls[0].2,
+            Some(recorded),
+            "the kill function gets the start the record holds"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_calls_the_kill_function_with_dry_run() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1);
+        assert!(kills[0].1, "the kill function is told this is a dry run");
+        assert!(kills[0].0.starts_with("USB VIOLATION:"));
+    }
+
+    #[test]
+    fn test_a_sleep_pass_with_nothing_gives_the_inhibitor_back() {
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty());
+        assert!(inhibitor.is_none(), "nothing to act on before the suspend");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "logind got the inhibitor back"
+        );
+    }
+
+    #[test]
+    fn test_a_sleep_pass_that_starts_a_kill_keeps_the_inhibitor() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(
+            inhibitor.is_some(),
+            "a kill that starts keeps the inhibitor"
+        );
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "logind did not get it back"
+        );
+    }
+
+    #[test]
+    fn test_a_sleep_pass_in_a_dry_run_gives_the_inhibitor_back() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep(true);
+        let (mut inhibitor, dropped) = watched_inhibitor();
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(inhibitor.is_none(), "a dry run keeps nothing");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "logind got the inhibitor back"
+        );
+    }
+
+    #[test]
+    fn test_a_pass_that_starts_a_kill_holds_the_watchdog_first() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let notify_events = Arc::clone(&events);
+        let notify: Arc<NotifyFn> = Arc::new(move |_socket, message, _wait| {
+            let name = if message == WATCHDOG_HOLD_FOR_KILL {
+                "hold".to_string()
+            } else {
+                format!("notify:{}", String::from_utf8_lossy(message))
+            };
+            notify_events.lock().unwrap().push(name);
+            Ok(())
+        });
+        let kill_events = Arc::clone(&events);
+        let kill_fn = move |_: &config::Config,
+                            _reason: &str,
+                            _dry_run: bool,
+                            _start: kill::KillStart<'_>| {
+            kill_events.lock().unwrap().push("kill".to_string());
+        };
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["hold".to_string(), "kill".to_string()],
+            "the watchdog hold goes out before the kill function",
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_sends_no_watchdog_hold() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (sent, notify) = recording_notify();
+        let (kills, kill_fn) = recording_kill();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert_eq!(kills.lock().unwrap().len(), 1);
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == WATCHDOG_HOLD_FOR_KILL),
+            "a dry run sends no watchdog hold: {:?}",
+            sent.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn test_poll_baselines_on_rearm_logs_the_waiting_checks() {
+        let cfg = power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill);
+        let config = Arc::new(RwLock::new(cfg));
+        let baselines = Arc::new(RwLock::new(empty_baselines()));
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+
+        let waiting = poll_baselines(
+            || unreachable!("USB is not watched"),
+            (|| PowerState::Battery, || LidState::Closed),
+            &config,
+            &baselines,
+            &state,
+            true,
+            &mut BaselineFailures::default(),
+            BootInstant::now(),
+        );
+
+        assert_eq!(
+            waiting,
+            [power_waits(PowerPolicy::AcRequired), LID_WAITS.to_string(),],
+            "a re-arm capture logs both checks it leaves waiting",
+        );
+    }
+
+    #[test]
+    fn test_a_disarmed_pass_saves_state_and_resets_the_start_count() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let boot = || Ok(Some(plugkill_core::persist::BootId::from_bytes([9; 16])));
+        let persist = daemon_state::Persist::begin(dir.path(), uid, boot());
+        assert_eq!(persist.starts(), 1, "the start is counted");
+        let mut st = DaemonState::new(DaemonMode::Enforce, PathBuf::new(), persist);
+        st.armed = false;
+        let now = BootInstant::now();
+        st.disarm_until = Some(after(now, 60));
+        let state = Arc::new(Mutex::new(st));
+        let baseline = snapshot_of(&[]);
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let baselines = Arc::new(RwLock::new(bl));
+        let readers = usb_readers(&baseline);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            now,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        assert!(kills.lock().unwrap().is_empty());
+        assert!(
+            state.lock().unwrap().not_saved().is_none(),
+            "the skip path saves the state"
+        );
+        let on_disk =
+            plugkill_core::persist::load_start_record(dir.path(), uid, boot().unwrap().as_ref())
+                .unwrap()
+                .expect("a start record");
+        assert_eq!(
+            on_disk.starts, 0,
+            "the skip path sets the count of starts back to zero"
+        );
     }
 }
