@@ -368,6 +368,11 @@ change between minor versions, and any such change is listed here.
   `plugkill --allowances --toml` and `--nix` print such allowances now,
   and in the Settings of plugkill-gui such a device can be added to the
   config from the device list and the violation history.
+- `plugkill --revoke` reads a Linux PCI selector typed with uppercase hex
+  digits as the same device, such as `pci:0000:0A:00.0` for
+  `0000:0a:00.0`. Before, it answered that no allowance existed for it. It
+  also refuses a function of 8 to f, which no device has; before, such a
+  selector was accepted and matched nothing.
 - plugkill-relay exits with an error when its UDP listener cannot bind or
   stops, and when its notify socket stops, so that the service manager can
   restart it. Before, a failed bind ended only the listener, and the relay

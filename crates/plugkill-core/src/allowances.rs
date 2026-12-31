@@ -63,56 +63,6 @@ impl fmt::Display for DeviceRef {
     }
 }
 
-/// Every form `pci::enumerate_pci` produces. Linux: `0000:01:00.0`, a domain of
-/// four to eight hex digits (a VMD domain is `10000`), then two, two and a
-/// single function digit. FreeBSD: `pci0:1:0:0`, domain, bus, slot and
-/// function in decimal, as `pciconf -l` prints them. With ARI the function is
-/// up to 255 at slot 0; without it a function is up to 7.
-fn is_pci_selector(s: &str) -> bool {
-    is_linux_pci_selector(s) || is_freebsd_pci_selector(s)
-}
-
-fn is_linux_pci_selector(s: &str) -> bool {
-    let Some((domain, rest)) = s.split_once(':') else {
-        return false;
-    };
-    let b = rest.as_bytes();
-    (4..=8).contains(&domain.len())
-        && domain.bytes().all(|c| c.is_ascii_hexdigit())
-        && b.len() == 7
-        && b[2] == b':'
-        && b[5] == b'.'
-        && [0, 1, 3, 4, 6].iter().all(|&i| b[i].is_ascii_hexdigit())
-}
-
-fn is_freebsd_pci_selector(s: &str) -> bool {
-    let Some(rest) = s.strip_prefix("pci") else {
-        return false;
-    };
-    let parts: Vec<&str> = rest.split(':').collect();
-    let decimal = |p: &str, max: u32| -> Option<u32> {
-        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
-            return None;
-        }
-        if !p.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        p.parse::<u32>().ok().filter(|&n| n <= max)
-    };
-    let [domain, bus, slot, function] = parts.as_slice() else {
-        return false;
-    };
-    let (Some(_), Some(_), Some(slot), Some(function)) = (
-        decimal(domain, 65535),
-        decimal(bus, 255),
-        decimal(slot, 31),
-        decimal(function, 255),
-    ) else {
-        return false;
-    };
-    slot == 0 || function <= 7
-}
-
 /// A USB id as sysfs reports it: up to four hex digits, lowercase. Selectors
 /// typed by a person may be uppercase, so normalise rather than refuse.
 fn usb_hex(part: &str, what: &str) -> Result<String, String> {
@@ -148,10 +98,16 @@ impl FromStr for DeviceRef {
             "sdcard" if !rest.is_empty() => Ok(Self::SdCard(SdCardDeviceId {
                 serial: rest.to_string(),
             })),
-            "pci" if is_pci_selector(rest) => Ok(Self::Pci(rest.to_string())),
-            "pci" => Err(format!(
-                "'{rest}' is not a PCI selector like 0000:01:00.0 or pci0:1:0:0"
-            )),
+            "pci" => {
+                let selector = rest.to_ascii_lowercase();
+                if crate::pci::is_full_selector(&selector) {
+                    Ok(Self::Pci(selector))
+                } else {
+                    Err(format!(
+                        "'{rest}' is not a PCI selector like 0000:01:00.0 or pci0:1:0:0"
+                    ))
+                }
+            }
             "display" => parse_display(rest).map(Self::Display),
             "power" | "network" | "lid" => Err(format!(
                 "{bus} violations are events rather than devices, so there is nothing to allow; \
@@ -484,6 +440,62 @@ mod tests {
             r("pci:10000:01:00.0"),
             DeviceRef::Pci("10000:01:00.0".into())
         );
+    }
+
+    #[test]
+    fn test_pci_selector_is_normalised_to_sysfs_case() {
+        for (typed, sel) in [
+            ("pci:0000:0A:00.0", "0000:0a:00.0"),
+            ("pci:FFFF:0a:1F.7", "ffff:0a:1f.7"),
+        ] {
+            assert_eq!(r(typed), DeviceRef::Pci(sel.into()), "{typed}");
+            assert_eq!(r(typed).selector(), format!("pci:{sel}"), "{typed}");
+        }
+    }
+
+    #[test]
+    fn test_linux_pci_function_above_seven_is_refused() {
+        for s in ["pci:0000:01:00.8", "pci:0000:01:00.f"] {
+            assert!(s.parse::<DeviceRef>().is_err(), "'{s}' should be refused");
+        }
+    }
+
+    #[test]
+    fn test_pci_parser_accepts_exactly_the_selectors_split_ignore_matches_exactly() {
+        for sel in [
+            "0000:01:00.0",
+            "10000:e0:1d.0",
+            "ffffffff:ff:1f.7",
+            "pci0:0:0:0",
+            "pci0:255:31:7",
+            "pci0:0:0:255",
+            "pci0:1:0:10",
+            "pci65535:255:31:7",
+            "0000:0a:00.0",
+            "ffff:0a:1f.7",
+            "123456789:01:00.0",
+            "0000:01:00.8",
+            "0000:01:00.f",
+            "pci00:1:0:0",
+            "pci0:256:0:0",
+            "pci0:0:32:0",
+            "pci0:0:0:256",
+            "pci0:1:1:8",
+            "pci65536:0:0:0",
+            "0000:01:00",
+            "pci0:2:0",
+        ] {
+            let parsed = format!("pci:{sel}").parse::<DeviceRef>();
+            let (_, exact) = crate::pci::split_ignore(&[sel.to_string()]);
+            assert_eq!(
+                parsed.is_ok(),
+                exact.contains(sel),
+                "parser and split_ignore disagree on '{sel}'"
+            );
+            if let Ok(id) = parsed {
+                assert_eq!(id, DeviceRef::Pci(sel.to_string()), "{sel}");
+            }
+        }
     }
 
     #[test]
