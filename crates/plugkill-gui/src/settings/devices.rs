@@ -562,12 +562,14 @@ impl DevicesPanel {
     pub fn new(editor: Rc<EditorPanel>) -> Rc<Self> {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 14);
         root.append(&label("DEVICES", &["section"]));
-        root.append(&label(
+        let intro = label(
             "What the daemon sees on each bus, nested by the port it hangs off. Adding an entry \
              here changes the config in the Settings panel, which is still only text until you \
              copy it out.",
             &["state-detail"],
-        ));
+        );
+        intro.set_wrap(true);
+        root.append(&intro);
         let notice = label("", &["notice"]);
         notice.set_wrap(true);
         notice.set_visible(false);

@@ -511,6 +511,11 @@ first or last in its section: two entries added there conflict. -->
   reading that does not fit beside the name goes under it. Before, the
   tile cut the name, so under a wide font Power read "Po..." beside "on
   battery".
+- plugkill-gui: the text at the top of the Devices panel in the settings
+  window wraps, and the panel fits the window at its default width of
+  960 px. Before, the text stayed on one line and made the panel wider
+  than the window, so the buttons beside the devices were out of view
+  until you scrolled sideways.
 - An allowance for a PCI device hides that device and no other. Before, an
   allowance for `0000:01:00.0` on Linux also hid `10000:01:00.0`, a device
   behind a VMD controller, and one for `pci0:1:0:1` on FreeBSD also hid
