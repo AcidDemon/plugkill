@@ -50,9 +50,9 @@ first or last in its section: two entries added there conflict. -->
   the kill.
 - A warning at start and on reload for each bus that is switched on with
   policy `monitor`, which logs a change and never kills for it.
-- A kill with `melt_self` on logs a warning when the config directory is a
-  symlink, and a dry run says that only the link would be removed. What a
-  kill removes has not changed.
+- With `melt_self` on, plugkill logs a warning at start, on reload and at
+  the kill when the config directory is a symlink, and a dry run says that
+  only the link would be removed. What a kill removes has not changed.
 - The `status` reply has three more fields: `bus_states`, which gives each
   bus as `watching`, `monitor_only`, `no_baseline` or `off`;
   `kill_started`, true once a kill has started; and `sleep_ms` from the
