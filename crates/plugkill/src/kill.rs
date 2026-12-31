@@ -1696,7 +1696,7 @@ enum OnPanic {
 /// set when this thread panicked before: a panic during an unwind cannot
 /// unwind, and Rust aborts the process once the hook returns.
 ///
-/// The watchdog hold thread powers off like the deadline thread: until
+/// The watchdog hold thread powers off too, through `power_off`: until
 /// systemd accepts the hold, its pings keep the watchdog from killing the
 /// daemon in the middle of the kill. The hook cannot tell whether the hold
 /// was accepted, so a panic after that, in the thread's last log line, powers

@@ -291,7 +291,12 @@ mod tests {
     /// A queue that writes to a pipe of its own, and the read end of it.
     fn pipe_queue() -> (&'static LogQueue, PipeReader) {
         let (reader, writer) = std::io::pipe().unwrap();
-        let queue = Box::leak(Box::new(LogQueue::new(writer.into_raw_fd())));
+        let fd = writer.into_raw_fd();
+        // One page, 4 to 64 KiB: it fills with fewer lines than the queue
+        // holds on every page size.
+        #[cfg(target_os = "linux")]
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, 4096) } >= 4096);
+        let queue = Box::leak(Box::new(LogQueue::new(fd)));
         (queue, reader)
     }
 
@@ -483,20 +488,25 @@ mod tests {
     #[test]
     fn test_drain_waits_for_a_line_still_in_write() {
         let (queue, reader) = pipe_queue();
+        // Fill the pipe, whatever its size, so that the line below has to
+        // wait for the reader. On FreeBSD a write of MAX_LINE bytes waits for
+        // the reader anyway.
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            unsafe { libc::fcntl(queue.fd, libc::F_SETPIPE_SZ, 4096) },
-            4096
-        );
+        let filled = {
+            let size = unsafe { libc::fcntl(queue.fd, libc::F_GETPIPE_SZ) };
+            let size = usize::try_from(size).unwrap();
+            assert!(write_all_fd(queue.fd, &vec![b'f'; size]));
+            size
+        };
+        #[cfg(not(target_os = "linux"))]
+        let filled = 0;
         assert!(queue.switch_with(spawn_named));
         let writer = shared(queue);
-        // More than the pipe holds on Linux; on FreeBSD a write this long
-        // waits for the reader anyway.
         log(writer, &format!("{}\n", "a".repeat(MAX_LINE - 1)));
         let start = Instant::now();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            let mut out = vec![0u8; MAX_LINE];
+            let mut out = vec![0u8; filled + MAX_LINE];
             (&reader).read_exact(&mut out).unwrap();
         });
         assert!(queue.drain());
@@ -575,13 +585,13 @@ mod tests {
         log(writer, &format!("{}\n", "a".repeat(3 * MAX_LINE)));
         log(writer, "next\n");
         // On FreeBSD a pipe write of 8,192 bytes waits for the reader.
-        let out = within(Duration::from_secs(5), move || {
+        let (out, reader) = within(Duration::from_secs(5), move || {
             let mut out = vec![0u8; MAX_LINE + "next\n".len()];
             (&reader).read_exact(&mut out).unwrap();
-            out
+            (out, reader)
         });
         assert!(queue.drain());
-        assert_eq!(out.len(), MAX_LINE + "next\n".len());
+        assert!(available(&reader).is_empty());
         assert!(out[..MAX_LINE - 1].iter().all(|&b| b == b'a'));
         assert_eq!(&out[MAX_LINE - 1..], b"\nnext\n");
     }
