@@ -921,7 +921,7 @@ struct PollRuntime<'a, T> {
     notify_warned: &'a mut bool,
     notify: &'a Arc<NotifyFn>,
     wake: &'a PollWake,
-    take_inhibitor: &'a dyn Fn() -> Option<T>,
+    take_inhibitor: &'a dyn Fn(bool) -> Option<T>,
 }
 
 /// One pass of the patrol loop: drain the state, capture or retry baselines,
@@ -1014,8 +1014,7 @@ fn poll_once<T>(
     let mut resumed = wake.take_resumed();
     // Also on a pass that skips the checks, so a sleep is seen whenever
     // it happens.
-    let suspends = wake.suspends(SleepClocks::now());
-    let mut suspend_ended = wake.take_suspend_ended();
+    let (suspends, mut suspend_ended) = wake.take_suspends(SleepClocks::now());
 
     // Handle config reload
     {
@@ -1061,14 +1060,16 @@ fn poll_once<T>(
                     let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
                     info!("configuration reloaded successfully");
                     if lid_switched_on && sleep_inhibitor.is_none() {
+                        let (reload_suspends, reload_ended) =
+                            wake.take_suspends(SleepClocks::now());
                         let line = retry_sleep_inhibitor(
                             sleep_inhibitor,
                             inhibitor_retry,
                             monotonic_now,
                             true,
                             resumed,
-                            suspends.running.is_some(),
-                            suspend_ended,
+                            reload_suspends.running.is_some(),
+                            suspend_ended || reload_ended,
                             true,
                             take_inhibitor,
                         );
@@ -1118,14 +1119,15 @@ fn poll_once<T>(
     let violation = match poll_action(remote_kill, is_armed) {
         PollAction::Skip => {
             release_unless_killing(sleep_inhibitor, going_to_sleep, false);
+            let (skip_suspends, skip_ended) = wake.take_suspends(SleepClocks::now());
             let line = retry_sleep_inhibitor(
                 sleep_inhibitor,
                 inhibitor_retry,
                 monotonic_now,
                 watch_lid,
                 resumed,
-                suspends.running.is_some(),
-                suspend_ended,
+                skip_suspends.running.is_some(),
+                suspend_ended || skip_ended,
                 false,
                 take_inhibitor,
             );
@@ -1201,14 +1203,15 @@ fn poll_once<T>(
             warn!("[DRY RUN] continuing patrol");
         }
     }
+    let (late_suspends, late_ended) = wake.take_suspends(SleepClocks::now());
     let line = retry_sleep_inhibitor(
         sleep_inhibitor,
         inhibitor_retry,
         monotonic_now,
         watch_lid,
         resumed,
-        suspends.running.is_some(),
-        suspend_ended,
+        late_suspends.running.is_some(),
+        suspend_ended || late_ended,
         false,
         take_inhibitor,
     );
@@ -1707,6 +1710,15 @@ fn suspend_over(suspend: RunningSuspend, now: SleepClocks) -> bool {
         || now.awake.saturating_sub(suspend.awake_at_first_signal) >= SUSPEND_AWAKE_LIMIT
 }
 
+/// End a suspend that the clocks show over, marking that it ended without a
+/// resume signal.
+fn advance_suspend(st: &mut WakeState, clocks: SleepClocks) {
+    if st.suspend.is_some_and(|s| suspend_over(s, clocks)) {
+        st.suspend = None;
+        st.suspend_ended = true;
+    }
+}
+
 impl PollWake {
     /// A start that took over a marked network grace: its suspend is suspend
     /// number `suspends` and runs until the clocks show it over. It is no
@@ -1758,21 +1770,27 @@ impl PollWake {
 
     /// The suspend count, and whether that suspend is still running at
     /// `clocks`. A suspend that the clocks show over ends here.
+    #[cfg(test)]
     fn suspends(&self, clocks: SleepClocks) -> Suspends {
         let mut st = self.lock();
-        if st.suspend.is_some_and(|s| suspend_over(s, clocks)) {
-            st.suspend = None;
-            st.suspend_ended = true;
-        }
+        advance_suspend(&mut st, clocks);
         Suspends {
             count: st.suspends,
             running: st.suspend,
         }
     }
 
-    /// Whether a suspend ended without a resume signal since the last call.
-    fn take_suspend_ended(&self) -> bool {
-        std::mem::take(&mut self.lock().suspend_ended)
+    /// The suspend state at `clocks` and whether a suspend ended without a
+    /// resume signal since the last call. Both are read under one lock so an
+    /// end cannot land between them and be lost.
+    fn take_suspends(&self, clocks: SleepClocks) -> (Suspends, bool) {
+        let mut st = self.lock();
+        advance_suspend(&mut st, clocks);
+        let suspends = Suspends {
+            count: st.suspends,
+            running: st.suspend,
+        };
+        (suspends, std::mem::take(&mut st.suspend_ended))
     }
 
     /// Wait until `timeout` has passed or an event has come since the last
@@ -1873,8 +1891,8 @@ impl InhibitorRetry {
 
 /// The startup's sleep inhibitor, also taken when a reload switches lid
 /// watching on. Gives up after `LOGIND_TIMEOUT` and goes on without one.
-fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
-    lid::acquire_sleep_inhibitor()
+fn take_sleep_inhibitor(failed_before: bool) -> Option<std::os::fd::OwnedFd> {
+    lid::acquire_sleep_inhibitor(failed_before)
 }
 
 /// One line about a sleep inhibitor try, returned so a test can read its
@@ -1915,7 +1933,7 @@ fn inhibitor_log(granted: bool, failed_before: bool) -> InhibitorLog {
         },
         "failed to acquire sleep inhibitor; lid close may not be detected before suspend",
     );
-    #[cfg(target_os = "freebsd")]
+    #[cfg(not(target_os = "linux"))]
     let (level, text) = (
         if failed_before {
             log::Level::Debug
@@ -1956,7 +1974,7 @@ fn retry_sleep_inhibitor<T>(
     suspend_running: bool,
     suspend_ended: bool,
     force: bool,
-    take: impl FnOnce() -> Option<T>,
+    take: impl FnOnce(bool) -> Option<T>,
 ) -> Option<InhibitorLog> {
     if !watch_lid || suspend_running {
         return None;
@@ -1969,7 +1987,7 @@ fn retry_sleep_inhibitor<T>(
         return None;
     }
     let failed_before = retry.failed;
-    let taken = take();
+    let taken = take(failed_before);
     let line = inhibitor_log(taken.is_some(), failed_before);
     if taken.is_some() {
         *inhibitor = taken;
@@ -1977,7 +1995,11 @@ fn retry_sleep_inhibitor<T>(
         retry.next_try = None;
     } else {
         retry.failed = true;
-        retry.schedule(now);
+        if cfg!(target_os = "linux") {
+            retry.schedule(now);
+        } else {
+            retry.next_try = None;
+        }
     }
     Some(line)
 }
@@ -1987,7 +2009,7 @@ fn retry_sleep_inhibitor<T>(
 fn start_lid_watch<T>(
     retry: &mut InhibitorRetry,
     now: Instant,
-    take: impl FnOnce() -> Option<T>,
+    take: impl FnOnce(bool) -> Option<T>,
     warn_delay: impl FnOnce(),
 ) -> (Option<T>, Option<InhibitorLog>) {
     let mut inhibitor = None;
@@ -5475,8 +5497,11 @@ mod tests {
         assert!(!wake.on_watch_lost(), "no suspend to end");
         wake.on_prepare_for_sleep_at(true, at(1, 0));
         assert!(wake.on_watch_lost());
-        assert!(wake.suspends(at(2, 0)).running.is_none());
-        assert_eq!(wake.suspends(at(2, 0)).count, 1);
+        let (suspends, ended) = wake.take_suspends(at(2, 0));
+        assert!(suspends.running.is_none());
+        assert_eq!(suspends.count, 1);
+        assert!(ended);
+        assert!(!wake.take_suspends(at(2, 0)).1);
     }
 
     /// A link that goes down while suspending waits, past `grace_secs`, and
@@ -5715,13 +5740,14 @@ mod tests {
             false,
             false,
             false,
-            || held,
+            |_| held,
         )
         .expect("a try");
         assert_eq!(line.level, log::Level::Info);
         assert!(inhibitor.is_some());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_a_failed_retake_is_tried_again_thirty_seconds_later() {
         let mut inhibitor: Option<WatchedInhibitor> = None;
@@ -5737,7 +5763,7 @@ mod tests {
             false,
             false,
             false,
-            || {
+            |_| {
                 calls += 1;
                 None
             },
@@ -5755,7 +5781,7 @@ mod tests {
             false,
             false,
             false,
-            || {
+            |_| {
                 calls += 1;
                 None
             },
@@ -5772,7 +5798,7 @@ mod tests {
             false,
             false,
             false,
-            || {
+            |_| {
                 calls += 1;
                 held
             },
@@ -5797,7 +5823,7 @@ mod tests {
             false,
             false,
             false,
-            || panic!("an inhibitor is already held"),
+            |_| panic!("an inhibitor is already held"),
         );
         assert_eq!(line, None);
         assert!(inhibitor.is_some());
@@ -5817,7 +5843,7 @@ mod tests {
             false,
             false,
             false,
-            || panic!("watch_lid is off"),
+            |_| panic!("watch_lid is off"),
         );
         assert_eq!(line, None);
         assert!(inhibitor.is_none());
@@ -5849,7 +5875,7 @@ mod tests {
             false,
             false,
             false,
-            || held,
+            |_| held,
         )
         .expect("a try");
         assert_eq!(line.level, log::Level::Info);
@@ -10474,7 +10500,7 @@ mod tests {
         inhibitor_retry: &mut InhibitorRetry,
         wake: &PollWake,
         notify: &Arc<NotifyFn>,
-        take_inhibitor: &dyn Fn() -> Option<WatchedInhibitor>,
+        take_inhibitor: &dyn Fn(bool) -> Option<WatchedInhibitor>,
     ) -> Duration {
         let cli = Cli::parse_from(["plugkill"]);
         let load_config: Arc<socket::LoadConfig> =
@@ -10516,7 +10542,7 @@ mod tests {
         wake: &PollWake,
         notify: &Arc<NotifyFn>,
     ) -> Duration {
-        let take = || None::<WatchedInhibitor>;
+        let take = |_| None::<WatchedInhibitor>;
         let mut retry = InhibitorRetry::default();
         run_poll_pass_with(
             now,
@@ -11084,12 +11110,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     const FAILED_INHIBITOR_TEXT: &str =
         "failed to acquire sleep inhibitor; lid close may not be detected before suspend";
-    #[cfg(target_os = "freebsd")]
+    #[cfg(not(target_os = "linux"))]
     const FAILED_INHIBITOR_TEXT: &str = "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend";
 
     #[cfg(target_os = "linux")]
     const FIRST_FAILED_INHIBITOR_LEVEL: log::Level = log::Level::Warn;
-    #[cfg(target_os = "freebsd")]
+    #[cfg(not(target_os = "linux"))]
     const FIRST_FAILED_INHIBITOR_LEVEL: log::Level = log::Level::Info;
 
     /// A disarmed pass with lid watching on, a stand-in for logind and a
@@ -11147,7 +11173,7 @@ mod tests {
         fn pass_at(&mut self, monotonic_now: Instant) -> Duration {
             let calls = Arc::clone(&self.take_calls);
             let grant = Arc::clone(&self.grant);
-            let take = move || {
+            let take = move |_failed_before| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 if grant.load(Ordering::SeqCst) {
                     let (held, _) = watched_inhibitor();
@@ -11175,6 +11201,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_a_pass_retries_a_failed_take_after_a_resume_thirty_seconds_later() {
         let mut rig = RetryRig::new(true);
@@ -11196,6 +11223,27 @@ mod tests {
         assert!(rig.inhibitor.is_some(), "holds the inhibitor again");
     }
 
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn test_without_a_sleep_inhibitor_a_failed_take_schedules_no_retry() {
+        let mut rig = RetryRig::new(true);
+        rig.wake.on_prepare_for_sleep(false);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1);
+        assert!(rig.inhibitor.is_none());
+
+        rig.grant.store(true, Ordering::SeqCst);
+        let t = rig.at(60);
+        rig.pass_at(t);
+        assert_eq!(
+            rig.calls(),
+            1,
+            "a failed take sets no retry where there is no inhibitor to get"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn test_a_failed_take_at_start_is_tried_again_thirty_seconds_later() {
         let mut rig = RetryRig::new(true);
@@ -11204,7 +11252,7 @@ mod tests {
         let (inhibitor, line) = start_lid_watch(
             &mut rig.retry,
             t0,
-            || {
+            |_| {
                 calls.fetch_add(1, Ordering::SeqCst);
                 None::<WatchedInhibitor>
             },
@@ -11310,6 +11358,7 @@ mod tests {
         let mut inhibitor: Option<WatchedInhibitor> = None;
         let mut retry = InhibitorRetry::default();
         let t0 = Instant::now();
+        let seen = RefCell::new(Vec::new());
         let first = retry_sleep_inhibitor(
             &mut inhibitor,
             &mut retry,
@@ -11319,7 +11368,10 @@ mod tests {
             false,
             false,
             false,
-            || None,
+            |quiet| {
+                seen.borrow_mut().push(quiet);
+                None
+            },
         )
         .expect("a failed try");
         assert_eq!(first.level, FIRST_FAILED_INHIBITOR_LEVEL);
@@ -11330,11 +11382,14 @@ mod tests {
             &mut retry,
             t0 + Duration::from_secs(30),
             true,
+            true,
             false,
             false,
             false,
-            false,
-            || None,
+            |quiet| {
+                seen.borrow_mut().push(quiet);
+                None
+            },
         )
         .expect("a later failed try");
         assert_eq!(second.level, log::Level::Debug);
@@ -11346,17 +11401,21 @@ mod tests {
             &mut retry,
             t0 + Duration::from_secs(60),
             true,
+            true,
             false,
             false,
             false,
-            false,
-            || held,
+            |quiet| {
+                seen.borrow_mut().push(quiet);
+                held
+            },
         )
         .expect("the recovery");
         assert_eq!(third.level, log::Level::Info);
         assert!(third.text.contains("again"), "{}", third.text);
         assert!(inhibitor.is_some());
         assert!(!retry.failed);
+        assert_eq!(seen.into_inner(), [false, true, true]);
     }
 
     #[test]
@@ -11377,7 +11436,7 @@ mod tests {
         let (inhibitor, line) = start_lid_watch(
             &mut retry,
             Instant::now(),
-            || {
+            |_| {
                 events.borrow_mut().push("take");
                 None::<WatchedInhibitor>
             },
@@ -11395,14 +11454,16 @@ mod tests {
     fn test_a_suspend_ended_by_the_clocks_reports_ended() {
         let wake = PollWake::default();
         wake.on_prepare_for_sleep_at(true, at(1, 0));
-        assert!(!wake.take_suspend_ended());
-        assert!(wake.suspends(at(2, 0)).running.is_some());
-        assert!(wake.suspends(at(2, 2)).running.is_none());
-        assert!(wake.take_suspend_ended());
-        assert!(!wake.take_suspend_ended());
+        let (suspends, ended) = wake.take_suspends(at(2, 0));
+        assert!(suspends.running.is_some());
+        assert!(!ended);
+        let (suspends, ended) = wake.take_suspends(at(2, 2));
+        assert!(suspends.running.is_none());
+        assert!(ended);
+        assert!(!wake.take_suspends(at(2, 2)).1);
         wake.on_prepare_for_sleep_at(true, at(10, 0));
         assert!(
-            !wake.take_suspend_ended(),
+            !wake.take_suspends(at(11, 0)).1,
             "a new suspend clears the old end"
         );
     }

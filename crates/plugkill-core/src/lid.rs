@@ -1,7 +1,7 @@
-#[cfg(any(target_os = "linux", test))]
-use log::warn;
 #[cfg(target_os = "linux")]
-use log::{debug, info};
+use log::info;
+#[cfg(any(target_os = "linux", test))]
+use log::{debug, warn};
 use std::fmt;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
@@ -69,6 +69,27 @@ fn warn_due(last: &mut Option<Instant>, now: Instant) -> bool {
     due
 }
 
+/// The level for a failed sleep-inhibitor try: warning the first time, and
+/// debug while the outage goes on.
+#[cfg(any(target_os = "linux", test))]
+fn failure_level(quiet: bool) -> log::Level {
+    if quiet {
+        log::Level::Debug
+    } else {
+        log::Level::Warn
+    }
+}
+
+/// Log a failed try at `failure_level(quiet)`.
+#[cfg(any(target_os = "linux", test))]
+fn log_failure(quiet: bool, message: std::fmt::Arguments<'_>) {
+    if failure_level(quiet) == log::Level::Debug {
+        debug!("{message}");
+    } else {
+        warn!("{message}");
+    }
+}
+
 /// A system bus connection whose method calls fail after `LOGIND_TIMEOUT`.
 /// zbus waits for a reply forever unless told otherwise.
 #[cfg(target_os = "linux")]
@@ -132,12 +153,20 @@ impl BoundedRead {
         &self,
         read: impl FnOnce() -> T + Send + 'static,
     ) -> Option<T> {
+        self.run_with(false, read)
+    }
+
+    fn run_with<T: Send + 'static>(
+        &self,
+        quiet: bool,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
         {
             let mut stuck = self.stuck.lock().unwrap_or_else(PoisonError::into_inner);
             stuck.retain(|finished| !finished.load(Ordering::Acquire));
             if !stuck.is_empty() {
                 drop(stuck);
-                self.warn_limited("an earlier read is still waiting for an answer");
+                self.warn_limited("an earlier read is still waiting for an answer", quiet);
                 return None;
             }
         }
@@ -154,7 +183,10 @@ impl BoundedRead {
                 })
         };
         if let Err(e) = worker {
-            warn!("{}: cannot start a reader thread: {e}", self.what);
+            log_failure(
+                quiet,
+                format_args!("{}: cannot start a reader thread: {e}", self.what),
+            );
             return None;
         }
 
@@ -165,7 +197,7 @@ impl BoundedRead {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(finished);
-                self.warn_limited(&format!("no answer within {:?}", self.timeout));
+                self.warn_limited(&format!("no answer within {:?}", self.timeout), quiet);
                 None
             }
             // The read panicked; its panic message is already on stderr.
@@ -173,13 +205,23 @@ impl BoundedRead {
         }
     }
 
-    fn warn_limited(&self, why: &str) {
+    fn warn_limited(&self, why: &str, quiet: bool) {
+        if quiet {
+            log_failure(
+                true,
+                format_args!("{}: {why}, {}", self.what, self.fallback),
+            );
+            return;
+        }
         let mut last = self
             .last_warn
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if warn_due(&mut last, Instant::now()) {
-            warn!("{}: {why}, {}", self.what, self.fallback);
+            log_failure(
+                false,
+                format_args!("{}: {why}, {}", self.what, self.fallback),
+            );
         }
     }
 }
@@ -282,13 +324,16 @@ pub(crate) fn read_lid_state_from_proc(path: &Path) -> LidState {
 /// without an answer by then the caller goes on without the inhibitor.
 /// FreeBSD has no logind inhibitor, so it returns `None` and relies on
 /// `hw.acpi.lid_switch_state=NONE` keeping the machine awake instead.
-pub fn acquire_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
+pub fn acquire_sleep_inhibitor(quiet: bool) -> Option<std::os::fd::OwnedFd> {
     #[cfg(target_os = "linux")]
     {
-        acquire_within(&INHIBITOR_DBUS, acquire_sleep_inhibitor_linux)
+        acquire_within(&INHIBITOR_DBUS, quiet, move || {
+            acquire_sleep_inhibitor_linux(quiet)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = quiet;
         None
     }
 }
@@ -305,13 +350,14 @@ static INHIBITOR_DBUS: BoundedRead = BoundedRead::with_fallback(
 #[cfg(any(target_os = "linux", test))]
 fn acquire_within<T: Send + 'static>(
     bound: &BoundedRead,
+    quiet: bool,
     acquire: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
-    bound.run(acquire).flatten()
+    bound.run_with(quiet, acquire).flatten()
 }
 
 #[cfg(target_os = "linux")]
-fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
+fn acquire_sleep_inhibitor_linux(quiet: bool) -> Option<std::os::fd::OwnedFd> {
     // "delay" mode is only valid for "shutdown" and "sleep", not "handle-lid-switch".
     match inhibit(
         LOGIND_TIMEOUT,
@@ -321,7 +367,10 @@ fn acquire_sleep_inhibitor_linux() -> Option<std::os::fd::OwnedFd> {
     ) {
         Ok(fd) => Some(fd),
         Err(e) => {
-            warn!("failed to acquire sleep inhibitor: {e}");
+            log_failure(
+                quiet,
+                format_args!("failed to acquire sleep inhibitor: {e}"),
+            );
             None
         }
     }
@@ -960,6 +1009,12 @@ mod tests {
     }
 
     #[test]
+    fn test_a_repeat_inhibitor_failure_logs_at_debug() {
+        assert_eq!(failure_level(false), log::Level::Warn);
+        assert_eq!(failure_level(true), log::Level::Debug);
+    }
+
+    #[test]
     fn test_parse_lid_devd_line() {
         assert_eq!(
             parse_lid_devd_line("!system=ACPI subsystem=Lid type=notify notify=0x00"),
@@ -986,7 +1041,7 @@ mod tests {
         let (release, blocked) = mpsc::channel::<()>();
 
         let start = Instant::now();
-        let got = acquire_within(&BOUND, move || {
+        let got = acquire_within(&BOUND, false, move || {
             let _ = blocked.recv();
             Some(7)
         });
@@ -1020,7 +1075,7 @@ mod tests {
         let (release, blocked) = mpsc::channel::<()>();
         let (dropped_tx, dropped) = mpsc::channel::<()>();
 
-        let got = acquire_within(&BOUND, move || {
+        let got = acquire_within(&BOUND, false, move || {
             let _ = blocked.recv();
             Some(Inhibitor(dropped_tx))
         });
@@ -1042,7 +1097,7 @@ mod tests {
         static BOUND: BoundedRead =
             BoundedRead::with_fallback("test prompt inhibitor", "going on", Duration::from_secs(2));
         let (dropped_tx, dropped) = mpsc::channel::<()>();
-        let got = acquire_within(&BOUND, move || Some(Inhibitor(dropped_tx)));
+        let got = acquire_within(&BOUND, false, move || Some(Inhibitor(dropped_tx)));
         assert!(got.is_some());
         assert!(
             dropped.try_recv().is_err(),
