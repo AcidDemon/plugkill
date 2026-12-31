@@ -139,6 +139,7 @@ A reload does not:
 
 - Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. Use `--arm` for that
 - Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Follow such a change with `--arm`
+- Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--arm` for that
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
 - Change the control socket path, which comes from `--socket` and has no config key
 
@@ -602,7 +603,7 @@ Some things a crash does not keep, or keeps only in part:
 
 The directory must be a directory, not a symlink, owned by root and with no access for group or others. The daemon does not create or repair it: with anything else it saves nothing, loads nothing and says so in the journal and `--status`. When only the mode is wrong, it also removes the saved state, so a start after the mode is set back loads nothing older.
 
-The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this.
+The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this. On FreeBSD the saved state is on the disk that holds `/var/run`, so if that disk stalls the write of the state waits for it, and so does the next poll. A tmpfs mounted at `/var/run/plugkill-state` keeps the state off the disk.
 
 ## How it works
 
