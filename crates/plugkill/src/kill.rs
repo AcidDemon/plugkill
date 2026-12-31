@@ -1449,13 +1449,32 @@ fn config_dir_to_remove(config_path: &Path) -> Option<&Path> {
     (parent.file_name() == Some(OsStr::new("plugkill"))).then_some(parent)
 }
 
+/// Whether the directory `melt_self` would remove is a symlink, without
+/// following it.
+fn config_dir_is_symlink(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Remove the config directory, or the link in its place, and log an error if
+/// that fails.
+fn remove_config_dir(dir: &Path) {
+    if let Err(e) = fs::remove_dir_all(dir) {
+        error!("cannot remove config directory {}: {e}", dir.display());
+    }
+}
+
 /// Remove the plugkill binary, the directory holding the loaded config, and
 /// the log directory `/var/log/plugkill`.
 fn melt_self(dry_run: bool, config_path: &Path) {
     let target = config_dir_to_remove(config_path);
+    let target_is_symlink = target.is_some_and(config_dir_is_symlink);
 
     if dry_run {
         match target {
+            Some(dir) if target_is_symlink => info!(
+                "[DRY RUN] would melt self (remove binary, the symlink {} but not the directory it points to, and log directory)",
+                dir.display()
+            ),
             Some(dir) => info!(
                 "[DRY RUN] would melt self (remove binary, {} and log directory)",
                 dir.display()
@@ -1468,13 +1487,20 @@ fn melt_self(dry_run: bool, config_path: &Path) {
         return;
     }
 
-    // Emit the refusal, if any, before any removal happens: it is the one
-    // diagnostic that matters here, and it should get the most possible time
-    // to reach its destination before the log directory disappears too.
+    // Emit the refusal or symlink warning before any removal happens: they are
+    // the diagnostics that matter here, and they should get the most possible
+    // time to reach their destination before the log directory disappears too.
     if target.is_none() {
         warn!(
             "refusing to remove the config directory of {}: not a directory named plugkill",
             config_path.display()
+        );
+    } else if let Some(dir) = target
+        && target_is_symlink
+    {
+        warn!(
+            "the config directory {} is a symlink: removing the link and not the directory it points to",
+            dir.display()
         );
     }
 
@@ -1486,10 +1512,8 @@ fn melt_self(dry_run: bool, config_path: &Path) {
         error!("cannot remove own binary {}: {e}", exe.display());
     }
 
-    if let Some(dir) = target
-        && let Err(e) = fs::remove_dir_all(dir)
-    {
-        error!("cannot remove config directory {}: {e}", dir.display());
+    if let Some(dir) = target {
+        remove_config_dir(dir);
     }
 
     if let Err(e) = fs::remove_dir_all("/var/log/plugkill") {
@@ -3602,6 +3626,59 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    #[test]
+    fn test_config_dir_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.toml"), "").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(config_dir_is_symlink(&link));
+
+        let plain_parent = dir.path().join("plain");
+        fs::create_dir(&plain_parent).unwrap();
+        let plain = plain_parent.join("plugkill");
+        fs::create_dir(&plain).unwrap();
+        assert!(!config_dir_is_symlink(&plain));
+        assert!(!config_dir_is_symlink(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn test_melt_self_dry_run_removes_nothing_when_config_dir_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let cfg = real.join("config.toml");
+        fs::write(&cfg, "").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cfg_path = link.join("config.toml");
+
+        melt_self(true, &cfg_path);
+
+        assert!(fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(real.exists());
+        assert!(cfg.exists());
+    }
+
+    #[test]
+    fn test_remove_config_dir_removes_only_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let cfg = real.join("config.toml");
+        fs::write(&cfg, "keep me").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        remove_config_dir(&link);
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "keep me");
     }
 
     /// For a dry-run kill, which never powers off.
