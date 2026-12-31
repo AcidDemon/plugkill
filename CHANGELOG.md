@@ -80,6 +80,12 @@ change between minor versions, and any such change is listed here.
 - A listed folder that is a symlink is no longer followed: a kill removes
   the link and leaves its target alone, as it already did for a listed
   file. If `folders_to_remove` names a link, put the real path there.
+- Each entry of `files_to_remove` and `folders_to_remove` loads without a
+  trailing `/` or `/.`, a doubled `/` or a `/./`, so `/srv//key/` loads as
+  `/srv/key`. A listed file written with a trailing `/` or `/.` was skipped
+  by a kill before and is now shredded. A listed symlink written that way
+  is now removed and its target kept, where a kill used to follow a link to
+  a directory in `folders_to_remove` and shred what lay behind it.
 - Linux, with `watch_lid` on: when plugkill finds nothing to act on at
   logind's suspend signal, it gives its delay inhibitor back and the
   machine sleeps at once. plugkill takes a new one after the resume.
@@ -106,8 +112,8 @@ change between minor versions, and any such change is listed here.
   the same rule, and the PCI section says so.
 - `plugkill --default-config` no longer calls the shredding a secure delete:
   its comments say that the old data can stay on ZFS, btrfs or flash
-  storage, and that `melt_self` removes the config's directory only when it
-  is named `plugkill`. What a kill does has not changed.
+  storage, and that `melt_self` removes the directory of the `--config`
+  path only when it is named `plugkill`. What a kill does has not changed.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and
