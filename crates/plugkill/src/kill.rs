@@ -112,6 +112,21 @@ impl KillStart<'static> {
 /// The `record` of a kill whose record is written already.
 pub(crate) fn no_record(_: BootInstant, _: &str) {}
 
+/// Why the systemd watchdog hold will not be retried, noted for the kill
+/// sequence to log after it arms the deadline.
+static WATCHDOG_HOLD_LOST: OnceLock<String> = OnceLock::new();
+
+/// Note that no thread will retry the systemd watchdog hold, with `reason`
+/// saying why. `execute_kill_sequence` logs it after arming the deadline.
+pub(crate) fn note_watchdog_hold_lost(reason: String) {
+    let _ = WATCHDOG_HOLD_LOST.set(reason);
+}
+
+/// The watchdog hold note, if one was set.
+pub(crate) fn watchdog_hold_lost() -> Option<&'static str> {
+    WATCHDOG_HOLD_LOST.get().map(String::as_str)
+}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.
@@ -192,6 +207,10 @@ pub(crate) fn execute_kill_sequence(
         (false, s, false) => {
             error!("the kill has no deadline: its thread is not running or {s} s is too long")
         }
+    }
+
+    if let Some(note) = watchdog_hold_lost() {
+        error!("the systemd watchdog is not extended for the kill: {note}");
     }
 
     match (dry_run, stop.and(shred_for)) {

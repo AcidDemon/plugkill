@@ -1451,8 +1451,11 @@ const WATCHDOG_HOLD_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// The thread logs, never the caller: the kill deadline is armed only after
 /// this returns, and a log write can block. The thread warns only after its
 /// first resend, right before its first pause, so a hold accepted there logs
-/// only success. A dry run sends nothing. Returns the thread, if one was
-/// started; the daemon does not join it, the process ends with the kill.
+/// only success. That warning can come before the deadline is armed, because
+/// the caller does not wait for the thread. A thread that cannot be started
+/// is noted for the kill sequence, which logs it after the arming. A dry run
+/// sends nothing. Returns the thread, if one was started; the daemon does not
+/// join it, the process ends with the kill.
 fn hold_watchdog_for_kill<S, P>(
     dry_run: bool,
     send_now: impl FnOnce(&[u8]) -> std::io::Result<()>,
@@ -1470,7 +1473,8 @@ where
         Ok(()) => return None,
         Err(e) => e.to_string(),
     };
-    std::thread::Builder::new()
+    let thread_reason = reason.clone();
+    let spawned = std::thread::Builder::new()
         .name(kill::WATCHDOG_HOLD_THREAD.into())
         .spawn(move || {
             let mut warned = false;
@@ -1481,13 +1485,33 @@ where
                 }
                 let _ = send_waiting(b"WATCHDOG=1");
                 if !warned {
-                    warn!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+                    warn!(
+                        "cannot extend the systemd watchdog for the kill: {thread_reason}, retrying"
+                    );
                     warned = true;
                 }
                 pause();
             }
-        })
-        .ok()
+        });
+    record_watchdog_hold_spawn(spawned, &reason)
+}
+
+/// Take the result of starting the hold thread. If the thread could not be
+/// started, note why for the kill sequence to log after the deadline is
+/// armed.
+fn record_watchdog_hold_spawn(
+    spawned: std::io::Result<std::thread::JoinHandle<()>>,
+    reason: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            kill::note_watchdog_hold_lost(format!(
+                "the first hold was refused ({reason}) and no thread could be started to retry it: {e}"
+            ));
+            None
+        }
+    }
 }
 
 /// A core dump would put the config (shred list, kill commands) and device
@@ -7387,15 +7411,24 @@ mod tests {
     /// Run `test` alone in a fresh copy of this test binary, so the signal
     /// handlers it registers live and die with that process.
     fn spawn_child(test: &str, dir: &std::path::Path) -> ChildProcess {
-        ChildProcess(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test, "--exact", "--nocapture", "--test-threads=1"])
-                .env(CHILD_TEST, test)
-                .env(CHILD_DIR, dir)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
+        spawn_child_with_env(test, dir, &[])
+    }
+
+    fn spawn_child_with_env(
+        test: &str,
+        dir: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> ChildProcess {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test)
+            .env(CHILD_DIR, dir)
+            .stdout(std::process::Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        ChildProcess(command.spawn().unwrap())
     }
 
     /// Killed when dropped, so a failing test does not leave a child behind
@@ -7686,6 +7719,10 @@ mod tests {
                 std::io::ErrorKind::WouldBlock,
                 "wait {wait:?}"
             );
+            assert!(
+                elapsed < NOTIFY_SEND_TIMEOUT / 2,
+                "sd_notify with a wait of {wait:?} returned after {elapsed:?}"
+            );
             if !wait.is_zero() {
                 assert!(
                     elapsed >= Duration::from_millis(50),
@@ -7813,6 +7850,72 @@ mod tests {
         assert!(status.success(), "child: {status}");
     }
 
+    /// A watchdog hold that no thread can retry is noted for the kill and
+    /// logged once at error after the deadline is armed, or with no deadline.
+    #[test]
+    fn test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline() {
+        const NAME: &str =
+            "tests::test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline";
+        const NO_DEADLINE: &str = "PLUGKILL_MAIN_TEST_LOST_HOLD_NO_DEADLINE";
+        if let Some(dir) = child_dir(NAME) {
+            let no_deadline = std::env::var_os(NO_DEADLINE).is_some();
+            let deadline = Arc::new(kill::Deadline::start(&UNWIND_POWER_OFF).unwrap());
+            let records = install_recording_log(Some(Arc::clone(&deadline)));
+            let mut cfg = config::Config::default();
+            cfg.general.log_file = dir.join("plugkill.log");
+            cfg.destruction.do_sync = false;
+            if no_deadline {
+                cfg.destruction.deadline_secs = 0;
+            }
+            assert!(cfg.destruction.files_to_remove.is_empty());
+            assert!(cfg.destruction.folders_to_remove.is_empty());
+            assert!(cfg.commands.kill_commands.is_empty());
+            assert!(!cfg.destruction.melt_self);
+            assert!(!cfg.destruction.do_wipe_swap);
+            let note = "the first hold was refused (WouldBlock) and no thread could be started to retry it: fake spawn failure";
+            kill::note_watchdog_hold_lost(note.to_string());
+
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                kill::execute_kill_sequence(
+                    &cfg,
+                    &dir.join("config.toml"),
+                    "USB VIOLATION: test stick removed",
+                    &UNWIND_POWER_OFF,
+                    &|| (),
+                    Some(&deadline),
+                    kill::KillStart::unrecorded(),
+                );
+            }));
+            assert!(out.is_err(), "the fake power-off must stop the sequence");
+
+            let records = records.lock().unwrap();
+            if !no_deadline {
+                assert!(
+                    records.iter().all(|r| r.armed == Some(true)),
+                    "a log line was written before the deadline was armed: {records:?}"
+                );
+            }
+            let lost: Vec<_> = records
+                .iter()
+                .filter(|r| {
+                    r.message
+                        .contains("the systemd watchdog is not extended for the kill")
+                        && r.message.contains(note)
+                })
+                .collect();
+            assert_eq!(lost.len(), 1, "{records:?}");
+            assert_eq!(lost[0].level, log::Level::Error, "{records:?}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+        let dir = tempfile::tempdir().unwrap();
+        let status = spawn_child_with_env(NAME, dir.path(), &[(NO_DEADLINE, "1")]).wait();
+        assert!(status.success(), "child with deadline off: {status}");
+    }
+
     /// A hold accepted at the first resend logs only success, with no warning
     /// before that resend.
     #[test]
@@ -7851,8 +7954,8 @@ mod tests {
         assert!(status.success(), "child: {status}");
     }
 
-    /// A hold refused at the first resend and accepted at the second logs the
-    /// warning once before the pause, then success.
+    /// A hold refused at the first two resends and accepted at the third logs
+    /// the warning once before the first pause, then success.
     #[test]
     fn test_a_hold_refused_at_the_first_resend_logs_the_warning_once() {
         const NAME: &str = "tests::test_a_hold_refused_at_the_first_resend_logs_the_warning_once";
@@ -7861,7 +7964,7 @@ mod tests {
             let refused = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
             let reason = refused().to_string();
             let mut holds = 0;
-            let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+            let pause_records = Arc::clone(&records);
             let thread = hold_watchdog_for_kill(
                 false,
                 |_| Err(refused()),
@@ -7870,9 +7973,15 @@ mod tests {
                         return Ok(());
                     }
                     holds += 1;
-                    if holds == 1 { Err(refused()) } else { Ok(()) }
+                    if holds <= 2 { Err(refused()) } else { Ok(()) }
                 },
-                move || pause_tx.send(()).unwrap(),
+                move || {
+                    pause_records.lock().unwrap().push(RecordedLog {
+                        level: log::Level::Info,
+                        message: "pause".to_string(),
+                        armed: None,
+                    });
+                },
             )
             .expect("a refused hold must start the retry thread");
             thread.join().unwrap();
@@ -7888,6 +7997,8 @@ mod tests {
                 messages,
                 [
                     (log::Level::Warn, warning.as_str()),
+                    (log::Level::Info, "pause"),
+                    (log::Level::Info, "pause"),
                     (
                         log::Level::Info,
                         "the systemd watchdog is extended for the kill"
@@ -7895,7 +8006,6 @@ mod tests {
                 ],
                 "{records:?}"
             );
-            assert_eq!(pause_rx.iter().count(), 1);
             return;
         }
 
@@ -7987,6 +8097,32 @@ mod tests {
             || panic!("a dry run waited"),
         );
         assert!(thread.is_none(), "a dry run starts no thread");
+    }
+
+    /// When the hold thread cannot be started, the spawn error and the
+    /// refused hold are noted for the kill sequence to log after arming.
+    #[test]
+    fn test_a_failed_watchdog_hold_spawn_is_noted_for_the_kill_sequence() {
+        const NAME: &str =
+            "tests::test_a_failed_watchdog_hold_spawn_is_noted_for_the_kill_sequence";
+        if child_dir(NAME).is_some() {
+            let reason = "fake hold refusal";
+            let error = std::io::Error::other("fake spawn failure");
+            let error_text = error.to_string();
+            let thread = record_watchdog_hold_spawn(Err(error), reason);
+            assert!(thread.is_none(), "a failed spawn starts no thread");
+
+            let note = kill::watchdog_hold_lost().expect("the failed spawn was not noted");
+            assert!(note.contains(reason), "{note}");
+            assert!(note.contains(&error_text), "{note}");
+            assert!(note.contains("no thread"), "{note}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
     }
 
     #[test]
