@@ -150,6 +150,13 @@ pub(crate) fn nix_string(s: &str) -> String {
     out
 }
 
+/// Whether `nix_string` writes `s` with no control character in it. Nix has
+/// an escape for a newline, a carriage return and a tab, and none for any
+/// other control character, so `nix_string` leaves those as they are.
+pub(crate) fn nix_can_quote(s: &str) -> bool {
+    !nix_string(s).chars().any(char::is_control)
+}
+
 /// Quote a TOML basic string, always on one line: `toml::Value` writes a
 /// string that holds a newline over several, and a whitelist block has one
 /// entry per line. Every control character is escaped, so none reaches the
@@ -408,6 +415,17 @@ mod tests {
             !nix.replace("\\$", "").contains("${"),
             "interpolation left open:\n{nix}"
         );
+    }
+
+    /// Every control character but a newline, a carriage return and a tab
+    /// would stand in the quotes as it is, NUL among them.
+    #[test]
+    fn nix_can_quote_all_but_the_control_characters_it_has_no_escape_for() {
+        for c in (0..=0xa0).filter_map(char::from_u32) {
+            let value = format!("a{c}b");
+            let quotable = !c.is_control() || matches!(c, '\n' | '\r' | '\t');
+            assert_eq!(nix_can_quote(&value), quotable, "{value:?}");
+        }
     }
 
     /// Whatever the value holds, it stays on one line, and the loader reads
