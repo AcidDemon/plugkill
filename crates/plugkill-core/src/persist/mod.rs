@@ -107,8 +107,8 @@ impl From<io::Error> for PersistError {
 }
 
 /// The kernel's id of the running boot, 16 bytes. Linux has one in
-/// `/proc/sys/kernel/random/boot_id`; FreeBSD has none, and there the caller
-/// hands in `None`.
+/// `/proc/sys/kernel/random/boot_id`, FreeBSD from 13.0 on in `kern.boot_id`.
+/// For an older FreeBSD kernel the caller hands in `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BootId([u8; 16]);
 
@@ -164,6 +164,21 @@ pub fn read_boot_id(path: &Path) -> Result<BootId, PersistError> {
     File::open(path)?.take(64).read_to_string(&mut text)?;
     BootId::parse(text.trim_end())
         .ok_or_else(|| PersistError::Malformed(format!("'{}' is not a boot id", text.trim_end())))
+}
+
+/// The boot id from a read of FreeBSD's `kern.boot_id`: 16 raw bytes, and
+/// `None` from a kernel before 13.0, which has no such sysctl.
+pub fn boot_id_from_sysctl(read: io::Result<Vec<u8>>) -> Result<Option<BootId>, PersistError> {
+    match read {
+        Ok(bytes) => <[u8; 16]>::try_from(bytes.as_slice())
+            .map(|b| Some(BootId(b)))
+            .map_err(|_| PersistError::WrongSize {
+                size: bytes.len(),
+                expected: 16,
+            }),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+        Err(e) => Err(PersistError::Io(e)),
+    }
 }
 
 /// The checks of a file itself: written in this boot, and not later on the
@@ -372,6 +387,45 @@ mod tests {
             read_boot_id(&path),
             Err(PersistError::Malformed(_))
         ));
+    }
+
+    fn sysctl_error(errno: i32) -> io::Result<Vec<u8>> {
+        Err(io::Error::from_raw_os_error(errno))
+    }
+
+    #[test]
+    fn test_boot_id_from_sysctl_takes_16_bytes_as_the_id() {
+        let bytes: Vec<u8> = (1..=16).collect();
+        let id = boot_id_from_sysctl(Ok(bytes.clone())).unwrap().unwrap();
+        assert_eq!(id.as_bytes().as_slice(), bytes.as_slice());
+    }
+
+    #[test]
+    fn test_boot_id_from_sysctl_takes_no_sysctl_as_no_boot_id() {
+        assert_eq!(
+            boot_id_from_sysctl(sysctl_error(libc::ENOENT)).unwrap(),
+            None
+        );
+    }
+
+    /// The kernel refuses the first read before its random generator is
+    /// seeded.
+    #[test]
+    fn test_boot_id_from_sysctl_refuses_an_unseeded_generator() {
+        assert!(matches!(
+            boot_id_from_sysctl(sysctl_error(libc::ENXIO)),
+            Err(PersistError::Io(e)) if e.raw_os_error() == Some(libc::ENXIO)
+        ));
+    }
+
+    #[test]
+    fn test_boot_id_from_sysctl_refuses_another_length() {
+        for size in [0, 15, 17] {
+            assert!(matches!(
+                boot_id_from_sysctl(Ok(vec![7; size])),
+                Err(PersistError::WrongSize { size: s, expected: 16 }) if s == size
+            ));
+        }
     }
 
     #[test]

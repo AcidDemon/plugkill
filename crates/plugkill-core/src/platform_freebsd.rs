@@ -3,6 +3,7 @@
 //! Everything here is FreeBSD-only; the Linux backends read sysfs instead.
 
 use std::ffi::CString;
+use std::io;
 
 /// Read an integer sysctl by name, e.g. `hw.acpi.acline`.
 ///
@@ -22,6 +23,28 @@ pub fn sysctl_int(name: &str) -> Option<i64> {
         )
     };
     (ret == 0).then_some(val as i64)
+}
+
+/// Read an opaque sysctl by name, of at most `max` bytes. A longer value
+/// fails with `ENOMEM`, an absent one with `ENOENT`.
+pub fn sysctl_bytes(name: &str, max: usize) -> io::Result<Vec<u8>> {
+    let cname = CString::new(name).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let mut buf = vec![0u8; max];
+    let mut len = buf.len();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(len);
+    Ok(buf)
 }
 
 /// Read a string sysctl by name. Trailing NULs are stripped.

@@ -1456,7 +1456,8 @@ fn start_mode(saved: Option<&plugkill_core::persist::SavedState>, learn_mode: bo
     }
 }
 
-/// The running boot's id, which the two files carry. FreeBSD has none.
+/// The running boot's id, which the two files carry. A FreeBSD kernel before
+/// 13.0 has none.
 fn read_boot_id() -> Result<Option<plugkill_core::persist::BootId>, String> {
     #[cfg(target_os = "linux")]
     {
@@ -1464,7 +1465,15 @@ fn read_boot_id() -> Result<Option<plugkill_core::persist::BootId>, String> {
             .map(Some)
             .map_err(|e| e.to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        plugkill_core::persist::boot_id_from_sysctl(plugkill_core::platform_freebsd::sysctl_bytes(
+            "kern.boot_id",
+            32,
+        ))
+        .map_err(|e| format!("kern.boot_id: {e}"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     {
         Ok(None)
     }
@@ -10273,6 +10282,16 @@ mod tests {
             ..saved
         };
         assert_eq!(start_mode(Some(&learning), false), DaemonMode::Learn);
+    }
+
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_freebsd_reads_the_same_boot_id_twice() {
+        let first = read_boot_id()
+            .expect("kern.boot_id reads")
+            .expect("FreeBSD 13.0 and later has a boot id");
+        assert_ne!(first.as_bytes(), &[0; 16]);
+        assert_eq!(read_boot_id(), Ok(Some(first)));
     }
 
     /// FreeBSD's display baseline is a counter of the running process, which
