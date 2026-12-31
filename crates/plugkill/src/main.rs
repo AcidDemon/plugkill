@@ -9616,6 +9616,13 @@ mod tests {
     // --- one poll iteration, from a device change to the kill function ------
 
     type RecordedKills = Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+    type SentNotifications = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+    type UsbPassFixture = (
+        Arc<RwLock<config::Config>>,
+        Arc<RwLock<Baselines>>,
+        Arc<Mutex<DaemonState>>,
+    );
+    type RecordedKillCalls = Arc<std::sync::Mutex<Vec<(String, bool, Option<BootInstant>)>>>;
 
     /// A kill function that records its calls and returns at once, so no test
     /// reaches the real kill sequence.
@@ -9633,7 +9640,7 @@ mod tests {
         )
     }
 
-    fn recording_notify() -> (Arc<std::sync::Mutex<Vec<Vec<u8>>>>, Arc<NotifyFn>) {
+    fn recording_notify() -> (SentNotifications, Arc<NotifyFn>) {
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&sent);
         let notify: Arc<NotifyFn> = Arc::new(move |_socket, message, _wait| {
@@ -9701,11 +9708,7 @@ mod tests {
         cfg: config::Config,
         mode: DaemonMode,
         baseline: &DeviceSnapshot,
-    ) -> (
-        Arc<RwLock<config::Config>>,
-        Arc<RwLock<Baselines>>,
-        Arc<Mutex<DaemonState>>,
-    ) {
+    ) -> UsbPassFixture {
         let mut bl = empty_baselines();
         bl.usb = Some(baseline.clone());
         (
@@ -9900,13 +9903,13 @@ mod tests {
         bl.usb = Some(baseline.clone());
         let baselines = Arc::new(RwLock::new(bl));
         assert!(socket::handle_kill(&state, &config, "first peer", Some(0)).ok);
+        config.write().unwrap().general.dry_run = true;
         let recorded = on_disk(dir.path(), uid)
             .kill
             .expect("a start record holds the kill")
             .started_at();
         let readers = usb_readers(&baseline);
-        let calls: Arc<std::sync::Mutex<Vec<(String, bool, Option<BootInstant>)>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls: RecordedKillCalls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = Arc::clone(&calls);
         let kill_fn =
             move |_: &config::Config, reason: &str, dry_run: bool, start: kill::KillStart<'_>| {
@@ -9942,6 +9945,57 @@ mod tests {
             Some(recorded),
             "the kill function gets the start the record holds"
         );
+    }
+
+    #[test]
+    fn test_a_pass_writes_the_kill_start_into_the_start_record() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(usb_only_config()));
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut bl = empty_baselines();
+        bl.usb = Some(baseline.clone());
+        let baselines = Arc::new(RwLock::new(bl));
+        let readers = usb_readers(&live);
+        assert!(
+            on_disk(dir.path(), uid).kill.is_none(),
+            "the record is empty before the pass"
+        );
+        let at = ago(Duration::from_secs(7));
+        let reason = "the test's own reason";
+        let kill_fn = |_: &config::Config, _: &str, _: bool, start: kill::KillStart<'_>| {
+            assert!(
+                start.recorded.is_none(),
+                "the kill function gets no recorded start"
+            );
+            (start.record)(at, reason);
+        };
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            BootInstant::now(),
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        wait_for("the kill start in the start record", || {
+            on_disk(dir.path(), uid).kill.is_some()
+        });
+        let kill = on_disk(dir.path(), uid)
+            .kill
+            .expect("the pass wrote the kill start");
+        assert_eq!(kill.started_at(), at, "the start is the one the pass got");
+        assert_eq!(kill.reason(), reason, "the reason is the one the pass got");
     }
 
     #[test]
