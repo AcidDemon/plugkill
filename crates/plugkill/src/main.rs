@@ -3088,7 +3088,7 @@ fn warn_no_mains_supply(cfg: &config::Config, read_mains: impl FnOnce() -> bool)
     let mut lines = Vec::new();
     if cfg.general.watch_power && cfg.power.policy != PowerPolicy::Monitor && !read_mains() {
         lines.push(format!(
-            "power is watched with policy {}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills",
+            "power is watched with policy {}, but plugkill cannot read the charger on this machine: pulling it is not seen, so the power check never kills",
             cfg.power.policy
         ));
     }
@@ -5869,7 +5869,7 @@ mod tests {
             assert_eq!(
                 warn_no_mains_supply(&cfg, || false),
                 [format!(
-                    "power is watched with policy {policy}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills"
+                    "power is watched with policy {policy}, but plugkill cannot read the charger on this machine: pulling it is not seen, so the power check never kills"
                 )],
                 "{policy}"
             );
