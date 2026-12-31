@@ -47,17 +47,27 @@ impl PciSnapshot {
 
     /// First add/remove versus a baseline. Ignored selectors are already absent
     /// from both sides (filtered at enumeration), so they never show up here.
+    /// With several additions or several removals it returns the first by ID,
+    /// so a poll reports the same one as the poll before it.
     pub fn detect_changes(&self, baseline: &PciSnapshot) -> Option<PciChange> {
-        for d in &self.devices {
-            if !baseline.devices.contains(d) {
-                return Some(PciChange::Added(d.clone()));
-            }
+        let added = self
+            .devices
+            .iter()
+            .filter(|d| !baseline.devices.contains(*d))
+            .min();
+        if let Some(d) = added {
+            return Some(PciChange::Added(d.clone()));
         }
-        for d in &baseline.devices {
-            if !self.devices.contains(d) {
-                return Some(PciChange::Removed(d.clone()));
-            }
+
+        let removed = baseline
+            .devices
+            .iter()
+            .filter(|d| !self.devices.contains(*d))
+            .min();
+        if let Some(d) = removed {
+            return Some(PciChange::Removed(d.clone()));
         }
+
         None
     }
 }
@@ -73,19 +83,25 @@ fn is_ignored(selector: &str, ignore: &[String], exact: &HashSet<String>) -> boo
             .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
 }
 
-/// A full Linux (`0000:01:00.0`) or FreeBSD (`pci0:1:0:0`) selector.
-fn is_full_selector(entry: &str) -> bool {
+/// Every form `enumerate_pci` prints, and a few it never prints, which match
+/// nothing because a full selector matches exactly. Linux: `0000:01:00.0`, a
+/// domain of four to eight lowercase hex digits (a VMD domain is `10000`), a
+/// bus and slot of two lowercase hex digits, a function of `0` to `7`.
+/// FreeBSD: `pci0:1:0:0`, in decimal without leading zeros, as `pciconf -l`
+/// prints them: a domain up to 65535, a bus up to 255, a slot up to 31, a
+/// function up to 7, or up to 255 at slot 0 with ARI. The forms that are never
+/// printed stay accepted because an ignore entry that is no full selector
+/// matches as a substring, so a refused `00001:00:00.0` would hide
+/// `100001:00:00.0`.
+pub fn is_full_selector(entry: &str) -> bool {
     is_linux_selector(entry) || is_freebsd_selector(entry)
 }
 
-/// Whether one config ignore entry covers `selector`: a full selector covers
-/// only itself, a shorter entry any selector that contains it.
+/// Whether one config ignore entry covers `selector`, using the daemon's split
+/// of full selectors and shorter substring tokens.
 pub fn ignore_entry_covers(entry: &str, selector: &str) -> bool {
-    if is_full_selector(entry) {
-        entry == selector
-    } else {
-        !entry.is_empty() && selector.contains(entry)
-    }
+    let (ignore, exact) = split_ignore(&[entry.to_string()]);
+    is_ignored(selector, &ignore, &exact)
 }
 
 fn is_hex_digit(b: u8) -> bool {
@@ -99,7 +115,7 @@ fn is_linux_selector(s: &str) -> bool {
     else {
         return false;
     };
-    domain.len() >= 4
+    (4..=8).contains(&domain.len())
         && domain.bytes().all(is_hex_digit)
         && bus.len() == 2
         && bus.bytes().all(is_hex_digit)
@@ -113,19 +129,28 @@ fn is_freebsd_selector(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("pci") else {
         return false;
     };
-    let mut parts = rest.split(':');
-    let (Some(domain), Some(bus), Some(slot), Some(function), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
+    let parts: Vec<&str> = rest.split(':').collect();
+    let decimal = |p: &str, max: u32| -> Option<u32> {
+        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        if !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u32>().ok().filter(|&n| n <= max)
+    };
+    let [domain, bus, slot, function] = parts.as_slice() else {
+        return false;
+    };
+    let (Some(_), Some(_), Some(slot), Some(function)) = (
+        decimal(domain, 65535),
+        decimal(bus, 255),
+        decimal(slot, 31),
+        decimal(function, 255),
     ) else {
         return false;
     };
-    [domain, bus, slot, function]
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    slot == 0 || function <= 7
 }
 
 /// Split config ignore entries into full selectors (matched exactly) and
@@ -305,6 +330,45 @@ mod tests {
     }
 
     #[test]
+    fn test_first_added_selector_by_id_on_every_poll() {
+        let baseline = snap(&[]);
+        let ids = ["pci0:3:0:0", "pci0:1:0:0", "pci0:2:0:0"];
+
+        for _ in 0..64 {
+            let current = snap(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline),
+                Some(PciChange::Added("pci0:1:0:0".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_selector_by_id_on_every_poll() {
+        let current = snap(&[]);
+        let ids = ["pci0:3:0:0", "pci0:1:0:0", "pci0:2:0:0"];
+
+        for _ in 0..64 {
+            let baseline = snap(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline),
+                Some(PciChange::Removed("pci0:1:0:0".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_added_selector_reported_before_removed_selector_with_smaller_id() {
+        let baseline = snap(&["pci0:1:0:0"]);
+        let current = snap(&["pci0:2:0:0"]);
+
+        assert_eq!(
+            current.detect_changes(&baseline),
+            Some(PciChange::Added("pci0:2:0:0".to_string()))
+        );
+    }
+
+    #[test]
     fn test_parse_pciconf() {
         let out = "\
 hostb0@pci0:0:0:0:\tclass=0x060000 card=0x00000000 chip=0x14631022 rev=0x00
@@ -373,11 +437,48 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
     }
 
     #[test]
+    fn test_is_full_selector_accepts_every_enumerated_form() {
+        for sel in [
+            "0000:01:00.0",
+            "10000:e0:1d.0",
+            "ffffffff:ff:1f.7",
+            "pci0:0:0:0",
+            "pci0:255:31:7",
+            "pci0:0:0:255",
+            "pci0:1:0:10",
+            "pci65535:255:31:7",
+        ] {
+            assert!(is_full_selector(sel), "{sel}");
+        }
+    }
+
+    #[test]
+    fn test_is_full_selector_refuses_forms_enumeration_never_prints() {
+        for sel in [
+            "0000:0A:00.0",
+            "123456789:01:00.0",
+            "0000:01:00.8",
+            "0000:01:00.f",
+            "pci00:1:0:0",
+            "pci0:256:0:0",
+            "pci0:0:32:0",
+            "pci0:0:0:256",
+            "pci0:1:1:8",
+            "pci65536:0:0:0",
+        ] {
+            assert!(!is_full_selector(sel), "{sel}");
+        }
+    }
+
+    #[test]
     fn test_ignore_entry_covers() {
         assert!(ignore_entry_covers("0000:01:00.0", "0000:01:00.0"));
         assert!(!ignore_entry_covers("0000:01:00.0", "10000:01:00.0"));
+        assert!(!ignore_entry_covers("00001:00:00.0", "100001:00:00.0"));
         assert!(ignore_entry_covers("pci0:1:0:0", "pci0:1:0:0"));
         assert!(!ignore_entry_covers("pci0:1:0:0", "pci0:1:0:1"));
+        assert!(!ignore_entry_covers("pci0:1:0:1", "pci0:1:0:10"));
+        assert!(ignore_entry_covers("pci0:2:0", "pci0:2:0:3"));
         assert!(ignore_entry_covers("0000:01:00", "0000:01:00.1"));
         assert!(!ignore_entry_covers("", "0000:01:00.0"));
     }
@@ -397,6 +498,11 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         assert!(is_ignored("pci0:1:0:0", &ignore, &exact));
         assert!(!is_ignored("pci0:1:0:1", &ignore, &exact));
         assert!(!is_ignored("pci1:1:0:0", &ignore, &exact));
+
+        let (ignore, exact) = split_ignore(&["pci0:1:0:1".to_string()]);
+        assert!(ignore.is_empty());
+        assert!(is_ignored("pci0:1:0:1", &ignore, &exact));
+        assert!(!is_ignored("pci0:1:0:10", &ignore, &exact));
     }
 
     #[test]

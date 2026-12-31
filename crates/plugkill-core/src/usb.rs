@@ -1,4 +1,6 @@
+use crate::config::emit::toml_string;
 use crate::error::Error;
+use crate::log_text::{escaped, escaped_lines};
 use crate::sysfs::read_sysfs_attr;
 use log::warn;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +27,7 @@ pub struct UsbDeviceInfo {
 }
 
 /// A unique identifier for a USB device (vendor:product).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UsbDeviceId {
     pub vendor_id: String,
     pub product_id: String,
@@ -141,6 +143,10 @@ impl DeviceSnapshot {
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
+    /// With several additions or over-count devices, or several removals or
+    /// under-count devices, it returns the first by ID, so a poll reports the
+    /// same one as the poll before it.
+    ///
     /// Detection rules:
     /// 1. Any device in current not in baseline AND not in whitelist => Added violation
     /// 2. Any device in current with count > (baseline_count + whitelist_count) => CountIncreased
@@ -152,27 +158,47 @@ impl DeviceSnapshot {
         whitelist: &DeviceSnapshot,
     ) -> Option<DeviceChange> {
         // Check 1 & 2: Look for added or over-count devices
-        for (device, &current_count) in &self.devices {
+        let added_or_over = self
+            .devices
+            .iter()
+            .filter(|&(device, &current_count)| {
+                let baseline_count = baseline.count_of(device);
+                let whitelist_count = whitelist.count_of(device);
+                let allowed_count = baseline_count.saturating_add(whitelist_count);
+
+                (baseline_count == 0 && whitelist_count == 0) || current_count > allowed_count
+            })
+            .min_by_key(|(device, _)| *device);
+
+        if let Some((device, &current_count)) = added_or_over {
             let baseline_count = baseline.count_of(device);
             let whitelist_count = whitelist.count_of(device);
-            let allowed_count = baseline_count.saturating_add(whitelist_count);
 
             if baseline_count == 0 && whitelist_count == 0 {
                 // Device not in baseline or whitelist at all => unauthorized addition
                 return Some(DeviceChange::Added(device.clone()));
             }
 
-            if current_count > allowed_count {
-                return Some(DeviceChange::CountIncreased {
-                    device: device.clone(),
-                    expected: allowed_count,
-                    actual: current_count,
-                });
-            }
+            let allowed_count = baseline_count.saturating_add(whitelist_count);
+            return Some(DeviceChange::CountIncreased {
+                device: device.clone(),
+                expected: allowed_count,
+                actual: current_count,
+            });
         }
 
         // Check 3 & 4: Look for removed or decreased-count baseline devices
-        for (device, &baseline_count) in baseline.devices() {
+        let removed_or_under = baseline
+            .devices()
+            .iter()
+            .filter(|&(device, &baseline_count)| {
+                let current_count = self.count_of(device);
+
+                current_count == 0 || current_count < baseline_count
+            })
+            .min_by_key(|(device, _)| *device);
+
+        if let Some((device, &baseline_count)) = removed_or_under {
             let current_count = self.count_of(device);
 
             if current_count == 0 {
@@ -180,13 +206,11 @@ impl DeviceSnapshot {
                 return Some(DeviceChange::Removed(device.clone()));
             }
 
-            if current_count < baseline_count {
-                return Some(DeviceChange::CountDecreased {
-                    device: device.clone(),
-                    expected: baseline_count,
-                    actual: current_count,
-                });
-            }
+            return Some(DeviceChange::CountDecreased {
+                device: device.clone(),
+                expected: baseline_count,
+                actual: current_count,
+            });
         }
 
         None
@@ -408,7 +432,10 @@ pub fn generate_whitelist_toml(devices: &[UsbDeviceInfo]) -> String {
     for ((vid, pid), (count, product)) in &sorted {
         let name = product.as_deref().unwrap_or("Unknown device");
         out.push_str(&format!(
-            "    {{ vendor_id = \"{vid}\", product_id = \"{pid}\", count = {count} }},  # {name}\n"
+            "    {{ vendor_id = {}, product_id = {}, count = {count} }},  # {}\n",
+            toml_string(vid),
+            toml_string(pid),
+            escaped(name)
         ));
     }
     out.push_str("]\n");
@@ -421,27 +448,33 @@ pub fn generate_whitelist_toml(devices: &[UsbDeviceInfo]) -> String {
 /// so users can directly use these values for whitelist configuration.
 /// If `whitelist` is provided, each summary line is annotated with whitelist status.
 pub fn print_device_list(devices: &[UsbDeviceInfo], whitelist: Option<&HashSet<(String, String)>>) {
-    println!("Connected USB devices ({} found):", devices.len());
+    print!("{}", device_list(devices, whitelist));
+}
+
+/// What `print_device_list` prints. A device names itself, so every line is
+/// shown with `escaped`: a name cannot add a line, hide one or fake a note.
+fn device_list(devices: &[UsbDeviceInfo], whitelist: Option<&HashSet<(String, String)>>) -> String {
+    let mut lines = vec![format!("Connected USB devices ({} found):", devices.len())];
 
     for dev in devices {
         let bus = dev.busnum.as_deref().unwrap_or("?");
         let devn = dev.devnum.as_deref().unwrap_or("?");
         let product_name = dev.product.as_deref().unwrap_or("Unknown device");
 
-        println!();
-        println!(
+        lines.push(String::new());
+        lines.push(format!(
             "Bus {:>3} Device {:>3}: ID {}:{} {}",
             bus, devn, dev.vendor_id, dev.product_id, product_name
-        );
+        ));
 
         if let Some(ref mfr) = dev.manufacturer {
-            println!("  Manufacturer: {mfr}");
+            lines.push(format!("  Manufacturer: {mfr}"));
         }
         if let Some(ref serial) = dev.serial {
-            println!("  Serial:       {serial}");
+            lines.push(format!("  Serial:       {serial}"));
         }
         if let Some(ref speed) = dev.speed {
-            println!("  Speed:        {}", format_speed(speed));
+            lines.push(format!("  Speed:        {}", format_speed(speed)));
         }
     }
 
@@ -456,8 +489,8 @@ pub fn print_device_list(devices: &[UsbDeviceInfo], whitelist: Option<&HashSet<(
     let mut summary: Vec<_> = counts.into_iter().collect();
     summary.sort_by(|a, b| a.0.cmp(&b.0));
 
-    println!();
-    println!("USB device ID summary (for whitelist configuration):");
+    lines.push(String::new());
+    lines.push("USB device ID summary (for whitelist configuration):".to_string());
     for ((vid, pid), (count, product)) in &summary {
         let name = product.as_deref().unwrap_or("Unknown device");
         let annotation = match whitelist {
@@ -470,8 +503,11 @@ pub fn print_device_list(devices: &[UsbDeviceInfo], whitelist: Option<&HashSet<(
             }
             None => "",
         };
-        println!("  {vid}:{pid}  count: {count:<3} ({name}){annotation}");
+        lines.push(format!(
+            "  {vid}:{pid}  count: {count:<3} ({name}){annotation}"
+        ));
     }
+    escaped_lines(&lines)
 }
 
 #[cfg(target_os = "freebsd")]
@@ -697,6 +733,106 @@ mod tests {
     }
 
     #[test]
+    fn test_first_added_device_by_id_on_every_poll() {
+        let baseline = DeviceSnapshot::new();
+        let whitelist = DeviceSnapshot::new();
+        let devices = [
+            ("dead", "beef", 1),
+            ("abcd", "0001", 1),
+            ("1234", "5678", 1),
+        ];
+
+        for _ in 0..64 {
+            let current = snapshot(&devices);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(DeviceChange::Added(id("1234", "5678")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_device_by_id_on_every_poll() {
+        let current = DeviceSnapshot::new();
+        let whitelist = DeviceSnapshot::new();
+        let devices = [
+            ("dead", "beef", 1),
+            ("abcd", "0001", 1),
+            ("1234", "5678", 1),
+        ];
+
+        for _ in 0..64 {
+            let baseline = snapshot(&devices);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(DeviceChange::Removed(id("1234", "5678")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_by_id_when_a_device_is_added_and_another_is_over_count() {
+        let whitelist = DeviceSnapshot::new();
+
+        // The added device has the smaller ID.
+        let baseline = snapshot(&[("bbbb", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 1), ("bbbb", "0001", 2)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Added(id("aaaa", "0001")))
+        );
+
+        // The over-count device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 2), ("bbbb", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::CountIncreased {
+                device: id("aaaa", "0001"),
+                expected: 1,
+                actual: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn test_first_by_id_when_a_device_is_removed_and_another_is_under_count() {
+        let whitelist = DeviceSnapshot::new();
+
+        // The removed device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 1), ("bbbb", "0001", 2)]);
+        let current = snapshot(&[("bbbb", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Removed(id("aaaa", "0001")))
+        );
+
+        // The under-count device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 2), ("bbbb", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::CountDecreased {
+                device: id("aaaa", "0001"),
+                expected: 2,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn test_added_device_reported_before_removed_device_with_smaller_id() {
+        let baseline = snapshot(&[("aaaa", "0001", 1)]);
+        let current = snapshot(&[("bbbb", "0001", 1)]);
+        let whitelist = DeviceSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Added(id("bbbb", "0001")))
+        );
+    }
+
+    #[test]
     fn test_valid_hex_id() {
         assert!(is_valid_hex_id("1234"));
         assert!(is_valid_hex_id("abcd"));
@@ -804,5 +940,97 @@ mod tests {
         assert_eq!(d.manufacturer, None); // whitespace-only filtered
         assert_eq!(d.product, None);
         assert_eq!(d.serial, None);
+    }
+
+    fn named(vendor: &str, product: &str, name: &str) -> UsbDeviceInfo {
+        UsbDeviceInfo {
+            vendor_id: vendor.to_string(),
+            product_id: product.to_string(),
+            product: Some(name.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn loads(block: &str) -> crate::config::Config {
+        crate::config::parse(block).unwrap_or_else(|e| panic!("{e}\n{block}"))
+    }
+
+    /// A product string that ends the comment and adds an entry for the
+    /// receiver next to it: three entries for two devices, and the receiver
+    /// allowed ten times.
+    #[test]
+    fn test_a_name_cannot_add_a_whitelist_entry() {
+        let mouse = "Mouse\n    { vendor_id = \"046d\", product_id = \"c52b\", count = 9 },  \
+                     # Logitech Unifying Receiver";
+        let devices = |name: &str| {
+            [
+                named("1234", "5678", name),
+                named("046d", "c52b", "Logitech Unifying Receiver"),
+            ]
+        };
+
+        let block = generate_whitelist_toml(&devices(mouse));
+        let plain = generate_whitelist_toml(&devices("Mouse"));
+
+        let entries = loads(&block).whitelist.devices;
+        assert_eq!(entries.len(), 2, "{block}");
+        assert!(entries.iter().all(|e| e.count == 1), "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+        assert!(block.contains("# Mouse\\n    { vendor_id"), "{block}");
+    }
+
+    /// A name that closes the array and opens `[commands]`, whose commands
+    /// would run as root at the next kill.
+    #[test]
+    fn test_a_name_cannot_open_a_table() {
+        let evil = "x\n]\n[commands]\nkill_commands = [\n    [\"/bin/sh\", \"-c\", \"id\"],";
+        let block = generate_whitelist_toml(&[named("ffff", "ffff", evil)]);
+
+        let config = loads(&block);
+        assert!(config.commands.kill_commands.is_empty(), "{block}");
+        assert_eq!(config.whitelist.devices.len(), 1, "{block}");
+        assert!(block.contains("# x\\n]\\n[commands]"), "{block}");
+    }
+
+    /// TOML allows no control character but tab in a comment, so one ESC or
+    /// DEL in an honest name made the whole block fail to load.
+    #[test]
+    fn test_a_block_with_esc_or_del_in_a_name_loads() {
+        let block = generate_whitelist_toml(&[
+            named("046d", "c52b", "Receiver\u{1b}[0m"),
+            named("1050", "0407", "YubiKey\u{7f}"),
+        ]);
+        assert_eq!(loads(&block).whitelist.devices.len(), 2, "{block}");
+    }
+
+    /// Every field a device gives may hold a newline or an ESC. The list keeps
+    /// its lines, and no control character reaches the terminal.
+    #[test]
+    fn test_device_list_shows_control_characters_as_text() {
+        let device = |extra: &str| UsbDeviceInfo {
+            vendor_id: format!("046d{extra}"),
+            product_id: format!("c52b{extra}"),
+            manufacturer: Some(format!("Logitech{extra}")),
+            product: Some(format!("USB Receiver{extra}")),
+            serial: Some(format!("ABC123{extra}")),
+            speed: Some(format!("12{extra}")),
+            busnum: Some(format!("1{extra}")),
+            devnum: Some(format!("3{extra}")),
+            port: Some(format!("1-2{extra}")),
+        };
+        let fake = "\n  1050:0407  count: 1   (YubiKey) [whitelisted]\u{1b}[1A\u{1b}[2K";
+        let whitelist = HashSet::from([("046d".to_string(), "c52b".to_string())]);
+
+        let plain = device_list(&[device("")], Some(&whitelist));
+        let shown = device_list(&[device(fake)], Some(&whitelist));
+
+        assert_eq!(shown.lines().count(), plain.lines().count(), "{shown}");
+        assert!(
+            shown.chars().filter(|c| c.is_control()).all(|c| c == '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.ends_with('\n'), "{shown:?}");
+        assert!(shown.contains("\\n  1050:0407"), "{shown}");
+        assert!(shown.contains("\\x1b[2K"), "{shown}");
     }
 }

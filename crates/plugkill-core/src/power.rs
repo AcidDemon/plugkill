@@ -45,6 +45,42 @@ pub fn read_power_state() -> PowerState {
     }
 }
 
+/// Whether this machine has an AC supply plugkill can read, and so can see
+/// the charger come out. Unknown targets cannot.
+pub fn reports_mains_supply() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        reports_mains_supply_from(Path::new("/sys/class/power_supply"))
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        crate::platform_freebsd::sysctl_int("hw.acpi.acline").is_some()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        false
+    }
+}
+
+/// Whether a `Mains` supply exists under a given sysfs root, whatever its
+/// `online` reads. A directory that cannot be read has none.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn reports_mains_supply_from(sysfs_root: &Path) -> bool {
+    let entries = match fs::read_dir(sysfs_root) {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    for entry in entries.flatten() {
+        let dev_path = entry.path();
+        if let Ok(Some(supply_type)) = read_sysfs_attr(&dev_path.join("type"))
+            && supply_type == "Mains"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Map `hw.acpi.acline` (1 = AC, 0 = battery, absent = desktop/VM) to a state.
 #[cfg(any(target_os = "freebsd", test))]
 fn parse_acline(acline: Option<i64>) -> PowerState {
@@ -365,6 +401,44 @@ mod tests {
         assert_eq!(
             read_power_state_from(Path::new("/nonexistent/power_supply")),
             PowerState::Unknown
+        );
+    }
+
+    #[test]
+    fn test_reports_mains_supply_from() {
+        for online in ["1", "0"] {
+            let dir = tempfile::tempdir().unwrap();
+            create_power_supply(dir.path(), "AC0", &[("type", "Mains"), ("online", online)]);
+            assert!(
+                reports_mains_supply_from(dir.path()),
+                "Mains online {online}"
+            );
+        }
+
+        for status in ["Charging", "Discharging"] {
+            let dir = tempfile::tempdir().unwrap();
+            create_power_supply(
+                dir.path(),
+                "BAT0",
+                &[("type", "Battery"), ("status", status)],
+            );
+            assert!(!reports_mains_supply_from(dir.path()), "battery {status}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        create_power_supply(dir.path(), "usb0", &[("type", "USB"), ("online", "1")]);
+        create_power_supply(
+            dir.path(),
+            "BAT0",
+            &[("type", "Battery"), ("status", "Charging")],
+        );
+        assert!(!reports_mains_supply_from(dir.path()), "USB supply");
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!reports_mains_supply_from(empty.path()), "empty directory");
+        assert!(
+            !reports_mains_supply_from(Path::new("/nonexistent/power_supply")),
+            "missing directory"
         );
     }
 

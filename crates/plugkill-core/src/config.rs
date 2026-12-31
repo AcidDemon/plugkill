@@ -1,7 +1,9 @@
 use crate::error::Error;
 use log::warn;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 pub mod emit;
 
@@ -516,11 +518,16 @@ fn validate(config: &mut Config) -> Result<(), Error> {
         }
     }
 
-    for (i, path) in config.destruction.files_to_remove.iter().enumerate() {
+    // With a trailing "/" or "/." the kernel resolves the last component even
+    // under lstat and O_NOFOLLOW, so a listed symlink would be followed.
+    // components() drops those and doubled slashes; ".." is refused above.
+    for (i, path) in config.destruction.files_to_remove.iter_mut().enumerate() {
         validate_path(path, &format!("destruction.files_to_remove[{i}]"))?;
+        *path = path.components().collect();
     }
-    for (i, path) in config.destruction.folders_to_remove.iter().enumerate() {
+    for (i, path) in config.destruction.folders_to_remove.iter_mut().enumerate() {
         validate_path(path, &format!("destruction.folders_to_remove[{i}]"))?;
+        *path = path.components().collect();
     }
 
     if let Some(ref dev) = config.destruction.swap_device {
@@ -680,17 +687,20 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
         warn!("{problem}");
     }
 
+    if let Some(notice) = melt_self_symlink_warning(&config, path) {
+        warn!("{notice}");
+    }
+
     Ok(config)
 }
 
 const FILE_LINK_EFFECT: &str = "only the link is removed, its target is kept";
-const FOLDER_LINK_EFFECT: &str = "the directory it points to is shredded";
 
-/// Entries of `files_to_remove` and `folders_to_remove` that are symlinks
-/// right now, with the config field each one came from and what the kill
-/// sequence does with it.
+/// Entries of `files_to_remove` that are symlinks right now, with the config
+/// field each one came from and what the kill sequence does with it. The
+/// daemon warns for a symlinked entry of `folders_to_remove` itself.
 fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static str)> {
-    let files = config
+    config
         .destruction
         .files_to_remove
         .iter()
@@ -701,21 +711,7 @@ fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static 
                 p,
                 FILE_LINK_EFFECT,
             )
-        });
-    let folders = config
-        .destruction
-        .folders_to_remove
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            (
-                format!("destruction.folders_to_remove[{i}]"),
-                p,
-                FOLDER_LINK_EFFECT,
-            )
-        });
-    files
-        .chain(folders)
+        })
         .filter(|(_, p, _)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
         .map(|(field, p, effect)| (field, p.as_path(), effect))
         .collect()
@@ -768,6 +764,42 @@ fn swap_device_warning(config: &Config) -> Option<String> {
     Some(format!(
         "destruction.swap_device {device}{problem}; a kill that finds it like this wipes no swap{advice}"
     ))
+}
+
+/// The directory `melt_self` removes: the one holding the config that was
+/// loaded, so FreeBSD's `/usr/local/etc/plugkill` is not missed and a custom
+/// `--config` is not left behind.
+///
+/// `None` unless that directory is an absolute, traversal-free path whose
+/// final component is literally named `plugkill`. Both documented layouts
+/// (`/etc/plugkill`, `/usr/local/etc/plugkill`) match; anything else refuses,
+/// since this feeds a `remove_dir_all` run right before poweroff and a wrong
+/// guess (e.g. `--config /usr/local/plugkill.toml` shredding `/usr/local`)
+/// cannot be undone or even diagnosed afterward.
+pub fn config_dir_to_remove(config_path: &Path) -> Option<&Path> {
+    let parent = config_path.parent()?;
+    if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
+        return None;
+    }
+    (parent.file_name() == Some(OsStr::new("plugkill"))).then_some(parent)
+}
+
+/// Whether the directory `melt_self` would remove is a symlink, without
+/// following it.
+pub fn config_dir_is_symlink(dir: &Path) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// A warning when `melt_self` is on and the config directory it would remove
+/// is a symlink, without following it. Never an error.
+fn melt_self_symlink_warning(config: &Config, config_path: &Path) -> Option<String> {
+    let dir = config_dir_to_remove(config_path).filter(|_| config.destruction.melt_self)?;
+    config_dir_is_symlink(dir).then(|| {
+        format!(
+            "melt_self: the config directory {} is a symlink: melt_self removes the link and not the directory it points to",
+            dir.display()
+        )
+    })
 }
 
 /// The holders of the device `meta` describes, when it is a block device that
@@ -918,9 +950,9 @@ folders_to_remove = []
 # On a kill, also remove the plugkill binary, /var/log/plugkill and the
 # directory holding this config, if the path given with --config, or the
 # default path when it is omitted, is absolute, has no ".." and that
-# directory is named plugkill. The systemd journal and a syslog copy of
-# plugkill's output stay: see "What the journal keeps after a kill" in the
-# README.
+# directory is named plugkill. If that directory is a symlink, only the
+# link is removed. The systemd journal and a syslog copy of plugkill's
+# output stay: see "What the journal keeps after a kill" in the README.
 melt_self = false
 # Sync filesystems before shutdown
 do_sync = true
@@ -1242,18 +1274,68 @@ kill_commands = [
 
         assert_eq!(
             symlinked_destruction_paths(&config),
-            vec![
-                (
-                    "destruction.files_to_remove[1]".to_string(),
-                    file_link.as_path(),
-                    FILE_LINK_EFFECT
-                ),
-                (
-                    "destruction.folders_to_remove[0]".to_string(),
-                    dir_link.as_path(),
-                    FOLDER_LINK_EFFECT
-                ),
-            ]
+            vec![(
+                "destruction.files_to_remove[1]".to_string(),
+                file_link.as_path(),
+                FILE_LINK_EFFECT
+            )]
+        );
+    }
+
+    #[test]
+    fn test_a_destruction_path_with_a_trailing_slash_or_dot_loads_as_the_plain_path() {
+        let config = parse(
+            r#"
+[destruction]
+files_to_remove = ["/srv/key/", "/srv//key", "/srv/key/."]
+folders_to_remove = ["/srv/vault/", "/srv/vault/.", "/srv/vault//", "/srv//vault", "/srv/./vault"]
+"#,
+        )
+        .unwrap();
+        // PathBuf's == compares components and ignores a trailing "/".
+        let bytes = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|p| p.as_os_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bytes(&config.destruction.files_to_remove),
+            vec!["/srv/key"; 3]
+        );
+        assert_eq!(
+            bytes(&config.destruction.folders_to_remove),
+            vec!["/srv/vault"; 5]
+        );
+    }
+
+    #[test]
+    fn test_symlinked_destruction_paths_name_a_link_written_with_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        let real_dir = dir.path().join("real");
+        std::fs::write(&real_file, "").unwrap();
+        std::fs::create_dir(&real_dir).unwrap();
+        let file_link = dir.path().join("file-link");
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&real_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+
+        let config = parse(&format!(
+            "[destruction]\nfiles_to_remove = [{:?}]\nfolders_to_remove = [{:?}, {:?}]\n",
+            format!("{}/", file_link.display()),
+            format!("{}/", dir_link.display()),
+            format!("{}/.", dir_link.display()),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            symlinked_destruction_paths(&config),
+            vec![(
+                "destruction.files_to_remove[0]".to_string(),
+                file_link.as_path(),
+                FILE_LINK_EFFECT
+            )]
         );
     }
 
@@ -1286,6 +1368,118 @@ kill_commands = [
         config.destruction.do_wipe_swap = false;
         config.destruction.swap_device = Some(missing.display().to_string());
         assert_eq!(swap_device_warning(&config), None);
+    }
+
+    #[test]
+    fn test_config_dir_to_remove() {
+        assert_eq!(
+            config_dir_to_remove(Path::new("/etc/plugkill/config.toml")),
+            Some(Path::new("/etc/plugkill"))
+        );
+        // FreeBSD path from the README.
+        assert_eq!(
+            config_dir_to_remove(Path::new("/usr/local/etc/plugkill/config.toml")),
+            Some(Path::new("/usr/local/etc/plugkill"))
+        );
+        // Parent is a top-level directory, not named plugkill: refuse, that
+        // would shred /etc.
+        assert_eq!(config_dir_to_remove(Path::new("/etc/plugkill.toml")), None);
+        assert_eq!(config_dir_to_remove(Path::new("/config.toml")), None);
+        // Config path at the filesystem root itself: parent() is None.
+        assert_eq!(config_dir_to_remove(Path::new("/")), None);
+        // Two levels deep but not plugkill's own directory: refuse. A depth
+        // check alone would have accepted these and shredded someone else's
+        // directory.
+        assert_eq!(
+            config_dir_to_remove(Path::new("/usr/local/plugkill.toml")),
+            None
+        );
+        assert_eq!(
+            config_dir_to_remove(Path::new("/home/alice/plugkill.toml")),
+            None
+        );
+        assert_eq!(
+            config_dir_to_remove(Path::new("/var/lib/config.toml")),
+            None
+        );
+        // Relative paths and traversal: refuse.
+        assert_eq!(config_dir_to_remove(Path::new("config.toml")), None);
+        assert_eq!(
+            config_dir_to_remove(Path::new("etc/plugkill/config.toml")),
+            None
+        );
+        assert_eq!(
+            config_dir_to_remove(Path::new("/etc/plugkill/../../config.toml")),
+            None
+        );
+    }
+
+    #[test]
+    fn test_config_dir_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.toml"), "").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(config_dir_is_symlink(&link));
+
+        let plain_parent = dir.path().join("plain");
+        fs::create_dir(&plain_parent).unwrap();
+        let plain = plain_parent.join("plugkill");
+        fs::create_dir(&plain).unwrap();
+        assert!(!config_dir_is_symlink(&plain));
+        assert!(!config_dir_is_symlink(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn test_melt_self_symlink_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.toml"), "").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let path = link.join("config.toml");
+
+        let mut config = Config::default();
+        config.destruction.melt_self = true;
+        let expected = format!(
+            "melt_self: the config directory {} is a symlink: melt_self removes the link and not the directory it points to",
+            link.display()
+        );
+        assert_eq!(melt_self_symlink_warning(&config, &path), Some(expected));
+
+        config.destruction.melt_self = false;
+        assert_eq!(melt_self_symlink_warning(&config, &path), None);
+        config.destruction.melt_self = true;
+
+        let plain = dir.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        let plain_plugkill = plain.join("plugkill");
+        fs::create_dir(&plain_plugkill).unwrap();
+        fs::write(plain_plugkill.join("config.toml"), "").unwrap();
+        assert_eq!(
+            melt_self_symlink_warning(&config, &plain_plugkill.join("config.toml")),
+            None
+        );
+
+        let conf = dir.path().join("conf");
+        std::os::unix::fs::symlink(&real, &conf).unwrap();
+        assert_eq!(
+            melt_self_symlink_warning(&config, &conf.join("config.toml")),
+            None
+        );
+
+        assert_eq!(
+            melt_self_symlink_warning(&config, Path::new("plugkill/config.toml")),
+            None
+        );
+        assert_eq!(
+            melt_self_symlink_warning(&config, &dir.path().join("missing/plugkill/config.toml")),
+            None
+        );
     }
 
     #[cfg(target_os = "linux")]

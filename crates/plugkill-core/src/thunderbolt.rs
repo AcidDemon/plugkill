@@ -1,4 +1,6 @@
+use crate::config::emit::toml_string;
 use crate::error::Error;
+use crate::log_text::{escaped, escaped_lines};
 #[cfg(any(target_os = "linux", test))]
 use crate::sysfs::read_sysfs_attr;
 #[cfg(any(target_os = "linux", test))]
@@ -13,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// A unique identifier for a Thunderbolt device (by unique_id UUID).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThunderboltDeviceId {
     pub unique_id: String,
 }
@@ -108,21 +110,33 @@ impl ThunderboltSnapshot {
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
     /// Presence/absence by unique_id; no count logic.
+    /// With several additions or several removals it returns the first by ID,
+    /// so a poll reports the same one as the poll before it.
     pub fn detect_changes(
         &self,
         baseline: &ThunderboltSnapshot,
         whitelist: &ThunderboltSnapshot,
     ) -> Option<ThunderboltChange> {
-        for device in &self.devices {
-            if !baseline.devices.contains(device) && !whitelist.devices.contains(device) {
-                return Some(ThunderboltChange::Added(device.clone()));
-            }
+        let added = self
+            .devices
+            .iter()
+            .filter(|device| {
+                !baseline.devices.contains(*device) && !whitelist.devices.contains(*device)
+            })
+            .min();
+
+        if let Some(device) = added {
+            return Some(ThunderboltChange::Added(device.clone()));
         }
 
-        for device in &baseline.devices {
-            if !self.devices.contains(device) {
-                return Some(ThunderboltChange::Removed(device.clone()));
-            }
+        let removed = baseline
+            .devices
+            .iter()
+            .filter(|device| !self.devices.contains(*device))
+            .min();
+
+        if let Some(device) = removed {
+            return Some(ThunderboltChange::Removed(device.clone()));
         }
 
         None
@@ -332,8 +346,19 @@ pub fn print_thunderbolt_device_list(
     devices: &[ThunderboltDeviceInfo],
     whitelist: Option<&HashSet<String>>,
 ) {
-    println!();
-    println!("Connected Thunderbolt devices ({} found):", devices.len());
+    print!("{}", thunderbolt_device_list(devices, whitelist));
+}
+
+/// What `print_thunderbolt_device_list` prints, every line shown with
+/// `escaped`: a device names itself.
+fn thunderbolt_device_list(
+    devices: &[ThunderboltDeviceInfo],
+    whitelist: Option<&HashSet<String>>,
+) -> String {
+    let mut lines = vec![
+        String::new(),
+        format!("Connected Thunderbolt devices ({} found):", devices.len()),
+    ];
 
     for dev in devices {
         let device_name = dev.device_name.as_deref().unwrap_or("Unknown device");
@@ -344,14 +369,14 @@ pub fn print_thunderbolt_device_list(
             _ => "",
         };
 
-        println!();
-        println!(
+        lines.push(String::new());
+        lines.push(format!(
             "  ID {}:{} {} (unique_id: {}){}",
             dev.vendor_id, dev.device_id, device_name, dev.unique_id, auth_status
-        );
+        ));
 
         if let Some(ref vendor) = dev.vendor_name {
-            println!("    Vendor:     {vendor}");
+            lines.push(format!("    Vendor:     {vendor}"));
         }
         if let Some(ref generation) = dev.generation {
             let gen_label = match generation.as_str() {
@@ -361,13 +386,13 @@ pub fn print_thunderbolt_device_list(
                 "4" => "USB4/Thunderbolt 4",
                 other => other,
             };
-            println!("    Generation: {gen_label}");
+            lines.push(format!("    Generation: {gen_label}"));
         }
     }
 
     // Summary
-    println!();
-    println!("Thunderbolt device summary (for whitelist configuration):");
+    lines.push(String::new());
+    lines.push("Thunderbolt device summary (for whitelist configuration):".to_string());
     for dev in devices {
         let name = dev.device_name.as_deref().unwrap_or("Unknown device");
         let annotation = match whitelist {
@@ -380,8 +405,12 @@ pub fn print_thunderbolt_device_list(
             }
             None => "",
         };
-        println!("  unique_id: {}  ({name}){annotation}", dev.unique_id);
+        lines.push(format!(
+            "  unique_id: {}  ({name}){annotation}",
+            dev.unique_id
+        ));
     }
+    escaped_lines(&lines)
 }
 
 /// Generate a ready-to-paste TOML `[thunderbolt_whitelist]` block from connected devices.
@@ -390,8 +419,9 @@ pub fn generate_thunderbolt_whitelist_toml(devices: &[ThunderboltDeviceInfo]) ->
     for dev in devices {
         let name = dev.device_name.as_deref().unwrap_or("Unknown device");
         out.push_str(&format!(
-            "    {{ unique_id = \"{}\" }},  # {name}\n",
-            dev.unique_id
+            "    {{ unique_id = {} }},  # {}\n",
+            toml_string(&dev.unique_id),
+            escaped(name)
         ));
     }
     out.push_str("]\n");
@@ -453,6 +483,48 @@ mod tests {
         let whitelist = tb_snapshot(&["uuid-new"]);
 
         assert_eq!(current.detect_changes(&baseline, &whitelist), None);
+    }
+
+    #[test]
+    fn test_first_added_device_by_id_on_every_poll() {
+        let baseline = ThunderboltSnapshot::new();
+        let whitelist = ThunderboltSnapshot::new();
+        let ids = ["uuid-ccc", "uuid-aaa", "uuid-bbb"];
+
+        for _ in 0..64 {
+            let current = tb_snapshot(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(ThunderboltChange::Added(tb_id("uuid-aaa")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_device_by_id_on_every_poll() {
+        let current = ThunderboltSnapshot::new();
+        let whitelist = ThunderboltSnapshot::new();
+        let ids = ["uuid-ccc", "uuid-aaa", "uuid-bbb"];
+
+        for _ in 0..64 {
+            let baseline = tb_snapshot(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(ThunderboltChange::Removed(tb_id("uuid-aaa")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_added_device_reported_before_removed_device_with_smaller_id() {
+        let baseline = tb_snapshot(&["uuid-aaa"]);
+        let current = tb_snapshot(&["uuid-zzz"]);
+        let whitelist = ThunderboltSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(ThunderboltChange::Added(tb_id("uuid-zzz")))
+        );
     }
 
     #[test]
@@ -558,5 +630,93 @@ mod tests {
         fs::write(&not_a_dir, "").unwrap();
         assert!(enumerate_thunderbolt_devices_from(&not_a_dir).is_err());
         assert!(enumerate_thunderbolt_devices_detailed_from(&not_a_dir).is_err());
+    }
+
+    fn named(unique_id: &str, name: &str) -> ThunderboltDeviceInfo {
+        ThunderboltDeviceInfo {
+            unique_id: unique_id.to_string(),
+            device_name: Some(name.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn loads(block: &str) -> crate::config::Config {
+        crate::config::parse(block).unwrap_or_else(|e| panic!("{e}\n{block}"))
+    }
+
+    /// A device name that ends the comment and adds an entry for a dock that
+    /// is not plugged in.
+    #[test]
+    fn test_a_name_cannot_add_a_whitelist_entry() {
+        let dock = "Dock\n    { unique_id = \"d6010000-0072-0000-8031-1a1b2c3d4e5f\" },  # Dock";
+        let block = generate_thunderbolt_whitelist_toml(&[named("uuid-aaa", dock)]);
+        let plain = generate_thunderbolt_whitelist_toml(&[named("uuid-aaa", "Dock")]);
+
+        let entries = loads(&block).thunderbolt_whitelist.devices;
+        assert_eq!(entries.len(), 1, "{block}");
+        assert_eq!(entries[0].unique_id, "uuid-aaa", "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+        assert!(block.contains("# Dock\\n    { unique_id"), "{block}");
+    }
+
+    #[test]
+    fn test_a_block_with_esc_or_del_in_a_name_loads() {
+        let block = generate_thunderbolt_whitelist_toml(&[
+            named("uuid-aaa", "Dock\u{1b}[0m"),
+            named("uuid-bbb", "Dock\u{7f}"),
+        ]);
+        assert_eq!(
+            loads(&block).thunderbolt_whitelist.devices.len(),
+            2,
+            "{block}"
+        );
+    }
+
+    /// Linux prints `unique_id` as a UUID, and the emitter does not count on
+    /// that: a quote or a backslash in it would end the string.
+    #[test]
+    fn test_a_unique_id_cannot_end_its_string() {
+        let odd = "uuid\"aaa\\\n    { unique_id = \"x\" },";
+        let block =
+            generate_thunderbolt_whitelist_toml(&[named(odd, "Dock"), named("uuid-bbb", "Dock")]);
+        let plain = generate_thunderbolt_whitelist_toml(&[
+            named("uuid-aaa", "Dock"),
+            named("uuid-bbb", "Dock"),
+        ]);
+
+        let entries = loads(&block).thunderbolt_whitelist.devices;
+        let ids: Vec<&str> = entries.iter().map(|e| e.unique_id.as_str()).collect();
+        assert_eq!(ids, [odd, "uuid-bbb"], "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+    }
+
+    /// Every field a device gives may hold a newline or an ESC. The list keeps
+    /// its lines, and no control character reaches the terminal.
+    #[test]
+    fn test_device_list_shows_control_characters_as_text() {
+        let device = |extra: &str| ThunderboltDeviceInfo {
+            unique_id: format!("uuid-aaa{extra}"),
+            vendor_id: format!("0x8087{extra}"),
+            device_id: format!("0x0b27{extra}"),
+            vendor_name: Some(format!("Intel Corp.{extra}")),
+            device_name: Some(format!("Dock{extra}")),
+            authorized: Some(format!("1{extra}")),
+            generation: Some(format!("4{extra}")),
+            port: Some(format!("0-1{extra}")),
+        };
+        let fake = "\n  unique_id: uuid-bbb  (Dock) [whitelisted]\u{1b}[1A\u{1b}[2K";
+        let whitelist = HashSet::from(["uuid-aaa".to_string()]);
+
+        let plain = thunderbolt_device_list(&[device("")], Some(&whitelist));
+        let shown = thunderbolt_device_list(&[device(fake)], Some(&whitelist));
+
+        assert_eq!(shown.lines().count(), plain.lines().count(), "{shown}");
+        assert!(
+            shown.chars().filter(|c| c.is_control()).all(|c| c == '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.ends_with('\n'), "{shown:?}");
+        assert!(shown.contains("\\n  unique_id: uuid-bbb"), "{shown}");
+        assert!(shown.contains("\\x1b[2K"), "{shown}");
     }
 }
