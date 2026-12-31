@@ -73,19 +73,21 @@ fn is_ignored(selector: &str, ignore: &[String], exact: &HashSet<String>) -> boo
             .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
 }
 
-/// A full Linux (`0000:01:00.0`) or FreeBSD (`pci0:1:0:0`) selector.
-fn is_full_selector(entry: &str) -> bool {
+/// Every form `enumerate_pci` produces. Linux: `0000:01:00.0`, a domain of
+/// four to eight lowercase hex digits (a VMD domain is `10000`), then a bus
+/// and slot of two lowercase hex digits and a function of `0` to `7`. FreeBSD:
+/// `pci0:1:0:0`, domain, bus, slot and function in decimal, as `pciconf -l`
+/// prints them. With ARI the function is up to 255 at slot 0; without it a
+/// function is up to 7, and no field has a leading zero.
+pub fn is_full_selector(entry: &str) -> bool {
     is_linux_selector(entry) || is_freebsd_selector(entry)
 }
 
-/// Whether one config ignore entry covers `selector`: a full selector covers
-/// only itself, a shorter entry any selector that contains it.
+/// Whether one config ignore entry covers `selector`, using the daemon's split
+/// of full selectors and shorter substring tokens.
 pub fn ignore_entry_covers(entry: &str, selector: &str) -> bool {
-    if is_full_selector(entry) {
-        entry == selector
-    } else {
-        !entry.is_empty() && selector.contains(entry)
-    }
+    let (ignore, exact) = split_ignore(&[entry.to_string()]);
+    is_ignored(selector, &ignore, &exact)
 }
 
 fn is_hex_digit(b: u8) -> bool {
@@ -99,7 +101,7 @@ fn is_linux_selector(s: &str) -> bool {
     else {
         return false;
     };
-    domain.len() >= 4
+    (4..=8).contains(&domain.len())
         && domain.bytes().all(is_hex_digit)
         && bus.len() == 2
         && bus.bytes().all(is_hex_digit)
@@ -113,19 +115,28 @@ fn is_freebsd_selector(s: &str) -> bool {
     let Some(rest) = s.strip_prefix("pci") else {
         return false;
     };
-    let mut parts = rest.split(':');
-    let (Some(domain), Some(bus), Some(slot), Some(function), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
+    let parts: Vec<&str> = rest.split(':').collect();
+    let decimal = |p: &str, max: u32| -> Option<u32> {
+        if p.is_empty() || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        if !p.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u32>().ok().filter(|&n| n <= max)
+    };
+    let [domain, bus, slot, function] = parts.as_slice() else {
+        return false;
+    };
+    let (Some(_), Some(_), Some(slot), Some(function)) = (
+        decimal(domain, 65535),
+        decimal(bus, 255),
+        decimal(slot, 31),
+        decimal(function, 255),
     ) else {
         return false;
     };
-    [domain, bus, slot, function]
-        .iter()
-        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    slot == 0 || function <= 7
 }
 
 /// Split config ignore entries into full selectors (matched exactly) and
@@ -373,11 +384,47 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
     }
 
     #[test]
+    fn test_is_full_selector_accepts_every_enumerated_form() {
+        for sel in [
+            "0000:01:00.0",
+            "10000:e0:1d.0",
+            "ffffffff:ff:1f.7",
+            "pci0:0:0:0",
+            "pci0:255:31:7",
+            "pci0:0:0:255",
+            "pci0:1:0:10",
+            "pci65535:255:31:7",
+        ] {
+            assert!(is_full_selector(sel), "{sel}");
+        }
+    }
+
+    #[test]
+    fn test_is_full_selector_refuses_forms_enumeration_never_prints() {
+        for sel in [
+            "0000:0A:00.0",
+            "123456789:01:00.0",
+            "0000:01:00.8",
+            "0000:01:00.f",
+            "pci00:1:0:0",
+            "pci0:256:0:0",
+            "pci0:0:32:0",
+            "pci0:0:0:256",
+            "pci0:1:1:8",
+            "pci65536:0:0:0",
+        ] {
+            assert!(!is_full_selector(sel), "{sel}");
+        }
+    }
+
+    #[test]
     fn test_ignore_entry_covers() {
         assert!(ignore_entry_covers("0000:01:00.0", "0000:01:00.0"));
         assert!(!ignore_entry_covers("0000:01:00.0", "10000:01:00.0"));
         assert!(ignore_entry_covers("pci0:1:0:0", "pci0:1:0:0"));
         assert!(!ignore_entry_covers("pci0:1:0:0", "pci0:1:0:1"));
+        assert!(!ignore_entry_covers("pci0:1:0:1", "pci0:1:0:10"));
+        assert!(ignore_entry_covers("pci0:2:0", "pci0:2:0:3"));
         assert!(ignore_entry_covers("0000:01:00", "0000:01:00.1"));
         assert!(!ignore_entry_covers("", "0000:01:00.0"));
     }
@@ -397,6 +444,11 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         assert!(is_ignored("pci0:1:0:0", &ignore, &exact));
         assert!(!is_ignored("pci0:1:0:1", &ignore, &exact));
         assert!(!is_ignored("pci1:1:0:0", &ignore, &exact));
+
+        let (ignore, exact) = split_ignore(&["pci0:1:0:1".to_string()]);
+        assert!(ignore.is_empty());
+        assert!(is_ignored("pci0:1:0:1", &ignore, &exact));
+        assert!(!is_ignored("pci0:1:0:10", &ignore, &exact));
     }
 
     #[test]
