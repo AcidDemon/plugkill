@@ -10262,6 +10262,16 @@ mod tests {
         assert_eq!(start_mode(Some(&learning), false), DaemonMode::Learn);
     }
 
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_freebsd_reads_the_same_boot_id_twice() {
+        let first = read_boot_id()
+            .expect("kern.boot_id reads")
+            .expect("FreeBSD 13.0 and later has a boot id");
+        assert_ne!(first.as_bytes(), &[0; 16]);
+        assert_eq!(read_boot_id(), Ok(Some(first)));
+    }
+
     /// FreeBSD's display baseline is a counter of the running process, which
     /// a restart starts again at 0. A saved one above 0 must not come back
     /// and read as a changed display at the first poll.
