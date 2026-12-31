@@ -138,9 +138,13 @@ impl LogQueue {
         while let Ok(line) = receiver.recv() {
             let dropped = self.dropped.swap(0, Ordering::Relaxed);
             if dropped > 0 {
-                let lines = if dropped == 1 { "line" } else { "lines" };
+                let (lines, them) = if dropped == 1 {
+                    ("line", "it")
+                } else {
+                    ("lines", "them")
+                };
                 let note = format!(
-                    "plugkill log: {dropped} {lines} dropped, standard error could not take them\n"
+                    "plugkill log: {dropped} {lines} dropped, standard error could not take {them}\n"
                 );
                 write_all_fd(self.fd, note.as_bytes());
             }
@@ -408,6 +412,38 @@ mod tests {
     }
 
     #[test]
+    fn test_the_drop_line_comes_before_the_next_queued_line() {
+        let (queue, reader) = pipe_queue();
+        let writer = shared(queue);
+        let (go, wait) = mpsc::channel::<()>();
+        assert!(queue.switch_with(move |body| {
+            std::thread::Builder::new()
+                .spawn(move || {
+                    wait.recv().unwrap();
+                    body();
+                })
+                .map(|h| h.thread().clone())
+        }));
+        // The thread has not started on the queue: the last three find it full.
+        within(Duration::from_secs(5), move || {
+            for i in 0..QUEUE_LINES + 3 {
+                log(writer, &format!("line {i}\n"));
+            }
+        });
+        go.send(()).unwrap();
+        let first = within(Duration::from_secs(5), move || {
+            let mut reader = BufReader::new(reader);
+            let mut lines = [String::new(), String::new()];
+            for l in &mut lines {
+                reader.read_line(l).unwrap();
+            }
+            lines
+        });
+        assert_eq!(drop_count(&first[0]), Some(3), "{first:?}");
+        assert_eq!(first[1], "line 0\n");
+    }
+
+    #[test]
     fn test_lines_come_out_in_order_without_a_drop_line() {
         let (queue, reader) = pipe_queue();
         assert!(queue.switch_with(spawn_named));
@@ -445,15 +481,44 @@ mod tests {
     }
 
     #[test]
+    fn test_drain_waits_for_a_line_still_in_write() {
+        let (queue, reader) = pipe_queue();
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            unsafe { libc::fcntl(queue.fd, libc::F_SETPIPE_SZ, 4096) },
+            4096
+        );
+        assert!(queue.switch_with(spawn_named));
+        let writer = shared(queue);
+        // More than the pipe holds on Linux; on FreeBSD a write this long
+        // waits for the reader anyway.
+        log(writer, &format!("{}\n", "a".repeat(MAX_LINE - 1)));
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut out = vec![0u8; MAX_LINE];
+            (&reader).read_exact(&mut out).unwrap();
+        });
+        assert!(queue.drain());
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn test_drain_on_a_stuck_pipe_gives_up_once() {
         let (queue, _reader) = pipe_queue();
         assert!(queue.switch_with(spawn_named));
         let writer = shared(queue);
         let line = format!("{}\n", "x".repeat(99));
         // More than the pipe and the queue together.
-        for _ in 0..4000 {
-            log(writer, &line);
-        }
+        within(Duration::from_secs(5), move || {
+            for _ in 0..4000 {
+                log(writer, &line);
+            }
+        });
         let start = Instant::now();
         assert!(!queue.drain());
         let took = start.elapsed();
@@ -509,8 +574,13 @@ mod tests {
         let writer = shared(queue);
         log(writer, &format!("{}\n", "a".repeat(3 * MAX_LINE)));
         log(writer, "next\n");
+        // On FreeBSD a pipe write of 8,192 bytes waits for the reader.
+        let out = within(Duration::from_secs(5), move || {
+            let mut out = vec![0u8; MAX_LINE + "next\n".len()];
+            (&reader).read_exact(&mut out).unwrap();
+            out
+        });
         assert!(queue.drain());
-        let out = available(&reader);
         assert_eq!(out.len(), MAX_LINE + "next\n".len());
         assert!(out[..MAX_LINE - 1].iter().all(|&b| b == b'a'));
         assert_eq!(&out[MAX_LINE - 1..], b"\nnext\n");
