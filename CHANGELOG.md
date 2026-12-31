@@ -470,9 +470,11 @@ change between minor versions, and any such change is listed here.
   battery".
 - An allowance for a PCI device hides that device and no other. Before, an
   allowance for `0000:01:00.0` on Linux also hid `10000:01:00.0`, a device
-  behind a VMD controller: no change on that device counted while the
-  allowance lasted, and if the device was in the baseline, the next check
-  reported it as removed, a kill under `[pci] policy = "kill"`.
+  behind a VMD controller, and one for `pci0:1:0:1` on FreeBSD also hid
+  `pci0:1:0:10` to `pci0:1:0:19` and `pci0:1:0:100` to `pci0:1:0:199`: no
+  change on such a device counted while the allowance lasted, and if the
+  device was in the baseline, the next check reported it as removed, a kill
+  under `[pci] policy = "kill"`.
 
 ### Security
 
