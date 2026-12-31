@@ -47,17 +47,27 @@ impl PciSnapshot {
 
     /// First add/remove versus a baseline. Ignored selectors are already absent
     /// from both sides (filtered at enumeration), so they never show up here.
+    /// With several additions or several removals it returns the first by ID,
+    /// so a poll reports the same one as the poll before it.
     pub fn detect_changes(&self, baseline: &PciSnapshot) -> Option<PciChange> {
-        for d in &self.devices {
-            if !baseline.devices.contains(d) {
-                return Some(PciChange::Added(d.clone()));
-            }
+        let added = self
+            .devices
+            .iter()
+            .filter(|d| !baseline.devices.contains(*d))
+            .min();
+        if let Some(d) = added {
+            return Some(PciChange::Added(d.clone()));
         }
-        for d in &baseline.devices {
-            if !self.devices.contains(d) {
-                return Some(PciChange::Removed(d.clone()));
-            }
+
+        let removed = baseline
+            .devices
+            .iter()
+            .filter(|d| !self.devices.contains(*d))
+            .min();
+        if let Some(d) = removed {
+            return Some(PciChange::Removed(d.clone()));
         }
+
         None
     }
 }
@@ -317,6 +327,45 @@ mod tests {
             Some(PciChange::Removed("pci0:2:0:0".to_string()))
         );
         assert_eq!(base.detect_changes(&base), None);
+    }
+
+    #[test]
+    fn test_first_added_selector_by_id_on_every_poll() {
+        let baseline = snap(&[]);
+        let ids = ["pci0:3:0:0", "pci0:1:0:0", "pci0:2:0:0"];
+
+        for _ in 0..64 {
+            let current = snap(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline),
+                Some(PciChange::Added("pci0:1:0:0".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_selector_by_id_on_every_poll() {
+        let current = snap(&[]);
+        let ids = ["pci0:3:0:0", "pci0:1:0:0", "pci0:2:0:0"];
+
+        for _ in 0..64 {
+            let baseline = snap(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline),
+                Some(PciChange::Removed("pci0:1:0:0".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_added_selector_reported_before_removed_selector_with_smaller_id() {
+        let baseline = snap(&["pci0:1:0:0"]);
+        let current = snap(&["pci0:2:0:0"]);
+
+        assert_eq!(
+            current.detect_changes(&baseline),
+            Some(PciChange::Added("pci0:2:0:0".to_string()))
+        );
     }
 
     #[test]

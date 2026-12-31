@@ -15,7 +15,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// A unique identifier for an SD/MMC card (by serial number).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SdCardDeviceId {
     pub serial: String,
 }
@@ -102,21 +102,33 @@ impl SdCardSnapshot {
 
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
+    /// With several additions or several removals it returns the first by ID,
+    /// so a poll reports the same one as the poll before it.
     pub fn detect_changes(
         &self,
         baseline: &SdCardSnapshot,
         whitelist: &SdCardSnapshot,
     ) -> Option<SdCardChange> {
-        for device in &self.devices {
-            if !baseline.devices.contains(device) && !whitelist.devices.contains(device) {
-                return Some(SdCardChange::Added(device.clone()));
-            }
+        let added = self
+            .devices
+            .iter()
+            .filter(|device| {
+                !baseline.devices.contains(*device) && !whitelist.devices.contains(*device)
+            })
+            .min();
+
+        if let Some(device) = added {
+            return Some(SdCardChange::Added(device.clone()));
         }
 
-        for device in &baseline.devices {
-            if !self.devices.contains(device) {
-                return Some(SdCardChange::Removed(device.clone()));
-            }
+        let removed = baseline
+            .devices
+            .iter()
+            .filter(|device| !self.devices.contains(*device))
+            .min();
+
+        if let Some(device) = removed {
+            return Some(SdCardChange::Removed(device.clone()));
         }
 
         None
@@ -517,6 +529,48 @@ mod tests {
         let whitelist = sd_snapshot(&["0xdeadbeef"]);
 
         assert_eq!(current.detect_changes(&baseline, &whitelist), None);
+    }
+
+    #[test]
+    fn test_first_added_device_by_id_on_every_poll() {
+        let baseline = SdCardSnapshot::new();
+        let whitelist = SdCardSnapshot::new();
+        let serials = ["0xcccccccc", "0x11111111", "0x88888888"];
+
+        for _ in 0..64 {
+            let current = sd_snapshot(&serials);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(SdCardChange::Added(sd_id("0x11111111")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_device_by_id_on_every_poll() {
+        let current = SdCardSnapshot::new();
+        let whitelist = SdCardSnapshot::new();
+        let serials = ["0xcccccccc", "0x11111111", "0x88888888"];
+
+        for _ in 0..64 {
+            let baseline = sd_snapshot(&serials);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(SdCardChange::Removed(sd_id("0x11111111")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_added_device_reported_before_removed_device_with_smaller_id() {
+        let baseline = sd_snapshot(&["0x11111111"]);
+        let current = sd_snapshot(&["0xffffffff"]);
+        let whitelist = SdCardSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(SdCardChange::Added(sd_id("0xffffffff")))
+        );
     }
 
     #[test]

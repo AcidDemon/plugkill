@@ -457,6 +457,10 @@ first or last in its section: two entries added there conflict. -->
   until then. Before, a Thunderbolt, SD card or PCI bus whose baseline
   failed, or a USB bus whose baseline failed on reload or re-arm, stayed
   unmonitored until the next re-arm, reload or restart.
+- With two or more devices on one bus that are not allowed, every poll
+  reports the same one, the first by ID. Before, each poll reported one of
+  them at random, so the violation history alternated between them and
+  `--allow-last` allowed whichever the last poll had picked.
 - A logind or, on FreeBSD, a `pciconf` that does not answer no longer
   holds the poll loop: plugkill gives up on it after 2 seconds.
 - The swap wipe keeps a swap file and its size. On Linux `swap_device` can

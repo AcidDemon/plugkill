@@ -27,7 +27,7 @@ pub struct UsbDeviceInfo {
 }
 
 /// A unique identifier for a USB device (vendor:product).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UsbDeviceId {
     pub vendor_id: String,
     pub product_id: String,
@@ -143,6 +143,10 @@ impl DeviceSnapshot {
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
+    /// With several additions or over-count devices, or several removals or
+    /// under-count devices, it returns the first by ID, so a poll reports the
+    /// same one as the poll before it.
+    ///
     /// Detection rules:
     /// 1. Any device in current not in baseline AND not in whitelist => Added violation
     /// 2. Any device in current with count > (baseline_count + whitelist_count) => CountIncreased
@@ -154,27 +158,47 @@ impl DeviceSnapshot {
         whitelist: &DeviceSnapshot,
     ) -> Option<DeviceChange> {
         // Check 1 & 2: Look for added or over-count devices
-        for (device, &current_count) in &self.devices {
+        let added_or_over = self
+            .devices
+            .iter()
+            .filter(|&(device, &current_count)| {
+                let baseline_count = baseline.count_of(device);
+                let whitelist_count = whitelist.count_of(device);
+                let allowed_count = baseline_count.saturating_add(whitelist_count);
+
+                (baseline_count == 0 && whitelist_count == 0) || current_count > allowed_count
+            })
+            .min_by_key(|(device, _)| *device);
+
+        if let Some((device, &current_count)) = added_or_over {
             let baseline_count = baseline.count_of(device);
             let whitelist_count = whitelist.count_of(device);
-            let allowed_count = baseline_count.saturating_add(whitelist_count);
 
             if baseline_count == 0 && whitelist_count == 0 {
                 // Device not in baseline or whitelist at all => unauthorized addition
                 return Some(DeviceChange::Added(device.clone()));
             }
 
-            if current_count > allowed_count {
-                return Some(DeviceChange::CountIncreased {
-                    device: device.clone(),
-                    expected: allowed_count,
-                    actual: current_count,
-                });
-            }
+            let allowed_count = baseline_count.saturating_add(whitelist_count);
+            return Some(DeviceChange::CountIncreased {
+                device: device.clone(),
+                expected: allowed_count,
+                actual: current_count,
+            });
         }
 
         // Check 3 & 4: Look for removed or decreased-count baseline devices
-        for (device, &baseline_count) in baseline.devices() {
+        let removed_or_under = baseline
+            .devices()
+            .iter()
+            .filter(|&(device, &baseline_count)| {
+                let current_count = self.count_of(device);
+
+                current_count == 0 || current_count < baseline_count
+            })
+            .min_by_key(|(device, _)| *device);
+
+        if let Some((device, &baseline_count)) = removed_or_under {
             let current_count = self.count_of(device);
 
             if current_count == 0 {
@@ -182,13 +206,11 @@ impl DeviceSnapshot {
                 return Some(DeviceChange::Removed(device.clone()));
             }
 
-            if current_count < baseline_count {
-                return Some(DeviceChange::CountDecreased {
-                    device: device.clone(),
-                    expected: baseline_count,
-                    actual: current_count,
-                });
-            }
+            return Some(DeviceChange::CountDecreased {
+                device: device.clone(),
+                expected: baseline_count,
+                actual: current_count,
+            });
         }
 
         None
@@ -708,6 +730,106 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_first_added_device_by_id_on_every_poll() {
+        let baseline = DeviceSnapshot::new();
+        let whitelist = DeviceSnapshot::new();
+        let devices = [
+            ("dead", "beef", 1),
+            ("abcd", "0001", 1),
+            ("1234", "5678", 1),
+        ];
+
+        for _ in 0..64 {
+            let current = snapshot(&devices);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(DeviceChange::Added(id("1234", "5678")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_device_by_id_on_every_poll() {
+        let current = DeviceSnapshot::new();
+        let whitelist = DeviceSnapshot::new();
+        let devices = [
+            ("dead", "beef", 1),
+            ("abcd", "0001", 1),
+            ("1234", "5678", 1),
+        ];
+
+        for _ in 0..64 {
+            let baseline = snapshot(&devices);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(DeviceChange::Removed(id("1234", "5678")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_by_id_when_a_device_is_added_and_another_is_over_count() {
+        let whitelist = DeviceSnapshot::new();
+
+        // The added device has the smaller ID.
+        let baseline = snapshot(&[("bbbb", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 1), ("bbbb", "0001", 2)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Added(id("aaaa", "0001")))
+        );
+
+        // The over-count device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 2), ("bbbb", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::CountIncreased {
+                device: id("aaaa", "0001"),
+                expected: 1,
+                actual: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn test_first_by_id_when_a_device_is_removed_and_another_is_under_count() {
+        let whitelist = DeviceSnapshot::new();
+
+        // The removed device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 1), ("bbbb", "0001", 2)]);
+        let current = snapshot(&[("bbbb", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Removed(id("aaaa", "0001")))
+        );
+
+        // The under-count device has the smaller ID.
+        let baseline = snapshot(&[("aaaa", "0001", 2), ("bbbb", "0001", 1)]);
+        let current = snapshot(&[("aaaa", "0001", 1)]);
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::CountDecreased {
+                device: id("aaaa", "0001"),
+                expected: 2,
+                actual: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn test_added_device_reported_before_removed_device_with_smaller_id() {
+        let baseline = snapshot(&[("aaaa", "0001", 1)]);
+        let current = snapshot(&[("bbbb", "0001", 1)]);
+        let whitelist = DeviceSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(DeviceChange::Added(id("bbbb", "0001")))
+        );
     }
 
     #[test]
