@@ -7080,6 +7080,50 @@ mod tests {
         assert!(handle_violation(&state, &violation, &cfg));
     }
 
+    #[test]
+    fn test_handle_violation_remembers_the_mode_and_the_dry_run_it_ran_under() {
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        let mut cfg = config::Config::default();
+        cfg.general.dry_run = true;
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        assert!(!handle_violation(&state, &violation, &cfg));
+        state.lock().unwrap().mode = DaemonMode::Enforce;
+        assert!(handle_violation(&state, &violation, &cfg));
+
+        let mut cfg = config::Config::default();
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        handle_violation(&state, &violation, &cfg);
+        cfg.general.dry_run = true;
+        handle_violation(&state, &violation, &cfg);
+        assert_eq!(state.lock().unwrap().violations_logged, 2);
+    }
+
+    /// A kill in the start record is real under a dry-run config, so it is
+    /// never held back as a repeat. In learn mode a kill that gets recorded
+    /// makes a violation that stays new once more.
+    #[test]
+    fn test_a_recorded_kill_is_never_held_back_as_a_repeat() {
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        let mut cfg = config::Config::default();
+        cfg.general.dry_run = true;
+
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        assert!(state.lock().unwrap().recorded_kill().is_some());
+        assert!(handle_violation(&state, &violation, &cfg), "first poll");
+        assert!(handle_violation(&state, &violation, &cfg), "second poll");
+
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Learn);
+        handle_violation(&state, &violation, &cfg);
+        let mut st = state.lock().unwrap();
+        st.persist.record_kill(BootInstant::now(), "usb").unwrap();
+        drop(st);
+        handle_violation(&state, &violation, &cfg);
+        assert_eq!(state.lock().unwrap().violations_logged, 2);
+    }
+
     /// A kill from a relay peer is an event: handled each time it comes, and
     /// it does not make the poll after it forget a violation that stays.
     #[test]
@@ -7094,8 +7138,8 @@ mod tests {
         assert!(handle_violation(&state, &local, &dry_run));
         assert!(handle_violation(&state, &relay, &dry_run));
         assert!(handle_violation(&state, &relay, &dry_run));
-        let repeat = handle_violation(&state, &local, &dry_run);
-        assert!(!repeat, "the relay kills changed nothing remembered");
+        let handled = handle_violation(&state, &local, &dry_run);
+        assert!(!handled, "the relay kills changed nothing remembered");
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
         assert!(handle_violation(&state, &relay, &dry_run));
