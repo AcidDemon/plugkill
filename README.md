@@ -75,7 +75,7 @@ sudo plugkill --enforce             # switch back
 sudo plugkill --reload              # reload the config without restarting
 ```
 
-There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment.
+There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment. `--arm` re-captures baselines only when the daemon is disarmed. On an armed daemon it answers `already armed` and changes nothing: it asks for no password, so it must not accept what was plugged in since the last baseline. To take new baselines on an armed daemon, disarm it first, for example `--disarm 60`, and then `--arm`.
 
 Learning mode switched on over the socket has the same cap. `--learn` takes an optional number of seconds, at most 3600, and lasts 3600 without one; a longer time is refused. When the time is up, plugkill re-captures its baselines from whatever is connected at that moment, as when a disarm runs out, goes back to enforce mode and logs a warning. Running out of time never kills by itself. The cost is the same as after a disarm: a device plugged in during learning mode and still connected when the time is up is accepted from then on, and a device unplugged during it counts as new when it is plugged back in. `--enforce` ends learning mode sooner but keeps the baselines as they were, so a change from learning mode that is still there can kill on the next poll. Another `--learn` starts the time again. On Linux the time keeps running while the machine is suspended. `--status`, the tray menu and the dashboard show what is left, and `--status --json` has it as `learn_remaining_secs`. Learning mode started with `--learn-mode` has no time limit and lasts until `--enforce`, and a `--learn` sent to it changes nothing.
 
@@ -99,7 +99,7 @@ sudo plugkill --pair 300            # a longer window, up to 3600 seconds
 sudo plugkill --allow-last          # allow the device that caused the last violation
 ```
 
-`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. When several devices on one bus are not allowed, every poll reports the same one, the first by ID, so `--allow-last` allows that one and the next poll reports the next. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
+`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. When several devices on one bus are not allowed, every poll reports the same one, the first by ID, so `--allow-last` allows that one and the next poll reports the next. Check the selector it answers with, and `--revoke` it if it is not the device you meant. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
 
 The table holds at most 256 allowances, the most the saved state can carry. The 257th is refused: `--allow-last` says so, `--pair` opens no window while the table is full, and a window that is still open when the table fills admits nothing, so the device it would have admitted is a violation like any other, and in enforce mode a kill. A replacement for a device already in the table is never refused.
 
@@ -137,9 +137,9 @@ A reload applies:
 
 A reload does not:
 
-- Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. A baseline of battery, or closed, is kept, since the check already waits on it. Use `--arm` to take the baselines again
-- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Follow such a change with `--arm`
-- Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--arm` for that
+- Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. A baseline of battery, or closed, is kept, since the check already waits on it. Use `--disarm` and then `--arm` to take the baselines again
+- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Make such a change while disarmed: `--disarm` for longer than the change takes, the change, `--reload`, and `--arm` once the daemon log says `configuration reloaded successfully`. The daemon applies a reload at its next poll, and a re-arm before that, by `--arm` or by the disarm running out, takes the baselines under the old filters
+- Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--disarm` and then `--arm` for that
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
 - Change the control socket path, which comes from `--socket` and has no config key
 
@@ -605,7 +605,7 @@ Some things a crash does not keep, or keeps only in part:
 
 The directory must be a directory, not a symlink, owned by root and with no access for group or others. The daemon does not create or repair it: with anything else it saves nothing, loads nothing and says so in the journal and `--status`. When only the mode is wrong, it also removes the saved state, so a start after the mode is set back loads nothing older.
 
-The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this. On FreeBSD the saved state is on the disk that holds `/var/run`, so if that disk stalls the write of the state waits for it, and so does the next poll. A tmpfs mounted at `/var/run/plugkill-state` keeps the state off the disk.
+The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this. On FreeBSD the saved state is on the disk that holds `/var/run`, so if that disk stalls, the write of the state waits for it, and so does the next poll. A tmpfs mounted at `/var/run/plugkill-state` keeps the state off the disk.
 
 ### A kill that had started
 
