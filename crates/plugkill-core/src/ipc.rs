@@ -1,5 +1,5 @@
 use crate::allowances::DeviceRef;
-use crate::config::emit::{nix_string, toml_string};
+use crate::config::emit::{nix_can_quote, nix_string, toml_string};
 use crate::log_text::escaped;
 use crate::sdcard::{self, SdCardDeviceInfo};
 use crate::thunderbolt::{self, ThunderboltDeviceInfo};
@@ -627,7 +627,10 @@ fn format_status(data: &serde_json::Value) -> String {
     }
     let allowed = allowance_list(data);
     if !allowed.is_empty() {
-        let selectors: Vec<&str> = allowed.iter().map(|a| text(a, "selector")).collect();
+        let selectors: Vec<_> = allowed
+            .iter()
+            .map(|a| escaped(text(a, "selector")))
+            .collect();
         out.push(format!("Allowances: {}", selectors.join(", ")));
     }
 
@@ -849,8 +852,15 @@ fn allowance_nix(bus: &ByBus) -> String {
             )
         })
         .collect();
-    let thunderbolt: Vec<String> = bus
+    // A value Nix cannot quote would carry its control character to the
+    // terminal. Its device is left out, and a comment at the end says why.
+    let (thunderbolt, thunderbolt_left_out): (Vec<_>, Vec<_>) = bus
         .thunderbolt
+        .iter()
+        .partition(|d| nix_can_quote(&d.unique_id));
+    let (sdcard, sdcard_left_out): (Vec<_>, Vec<_>) =
+        bus.sdcard.iter().partition(|d| nix_can_quote(&d.serial));
+    let thunderbolt: Vec<String> = thunderbolt
         .iter()
         .map(|d| {
             nix_item(
@@ -859,8 +869,7 @@ fn allowance_nix(bus: &ByBus) -> String {
             )
         })
         .collect();
-    let sdcard: Vec<String> = bus
-        .sdcard
+    let sdcard: Vec<String> = sdcard
         .iter()
         .map(|d| {
             nix_item(
@@ -885,6 +894,20 @@ fn allowance_nix(bus: &ByBus) -> String {
             out.push_str(&format!("  {item}\n"));
         }
         out.push_str("];\n");
+    }
+    let left_out = thunderbolt_left_out
+        .iter()
+        .map(|d| format!("thunderbolt:{}", d.unique_id))
+        .chain(
+            sdcard_left_out
+                .iter()
+                .map(|d| format!("sdcard:{}", d.serial)),
+        );
+    for selector in left_out {
+        out.push_str(&format!(
+            "# not written: {} holds a control character Nix cannot quote\n",
+            escaped(&selector)
+        ));
     }
     out.push_str(&display_note(bus, "# "));
     out
@@ -913,32 +936,35 @@ fn display_note(bus: &ByBus, comment: &str) -> String {
 /// Render a successful response envelope. `send_command` has already turned an
 /// `ok: false` envelope into an error, so only the success shapes get here.
 fn print_human_response(line: &str) {
+    print!("{}", human_response(line));
+}
+
+/// What `print_human_response` prints. The message of `allow_last` and
+/// `revoke` holds a selector, and a Thunderbolt or SD selector is text the
+/// device reported.
+fn human_response(line: &str) -> String {
     let Ok(resp) = serde_json::from_str::<serde_json::Value>(line) else {
-        println!("{line}");
-        return;
+        return format!("{line}\n");
     };
 
     let Some(data) = resp.get("data") else {
-        println!("OK");
-        return;
+        return "OK\n".to_string();
     };
 
     // Status response (has "armed" field)
     if data.get("armed").and_then(|v| v.as_bool()).is_some() {
-        println!("{}", format_status(data));
-        return;
+        return format!("{}\n", format_status(data));
     }
 
     // Action responses (have "message" field)
     if let Some(msg) = data.get("message").and_then(|v| v.as_str()) {
-        println!("{msg}");
-        return;
+        return format!("{}\n", escaped(msg));
     }
 
     // Fallback: pretty-print as JSON
-    if let Ok(pretty) = serde_json::to_string_pretty(data) {
-        println!("{pretty}");
-    }
+    serde_json::to_string_pretty(data)
+        .map(|pretty| pretty + "\n")
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1016,6 +1042,23 @@ mod tests {
         let req = serde_json::json!({"command": "disarm", "timeout_secs": 60});
 
         assert!(send_command(&path, &req, false).is_ok());
+    }
+
+    /// The daemon answers `allow_last` with `allowed <selector>` and `revoke`
+    /// with `revoked <selector>`.
+    #[test]
+    fn test_human_response_shows_control_characters_in_a_message_as_text() {
+        let shown = |message: &str| {
+            human_response(
+                &serde_json::json!({"ok": true, "data": {"message": message}}).to_string(),
+            )
+        };
+
+        assert_eq!(shown("allowed usb:1d6b:0002"), "allowed usb:1d6b:0002\n");
+        assert_eq!(
+            shown("revoked sdcard:0xdead\nbeef\u{1b}[2J"),
+            "revoked sdcard:0xdead\\nbeef\\x1b[2J\n"
+        );
     }
 
     #[test]
@@ -1536,6 +1579,118 @@ mod tests {
         );
     }
 
+    /// `nix` in braces, as nix reads it, or `None` where nix is not installed
+    /// or cannot run here.
+    fn nix_eval(nix: &str) -> Option<serde_json::Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("allowances.nix");
+        std::fs::write(&path, format!("{{\n{nix}}}\n")).unwrap();
+        let out = match std::process::Command::new("nix-instantiate")
+            .args(["--eval", "--strict", "--json"])
+            .arg(&path)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => panic!("running nix-instantiate: {e}"),
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            // As in config::emit: only a complaint about the text is a verdict.
+            assert!(
+                !err.contains("syntax error") && !err.contains("undefined variable"),
+                "nix-instantiate rejected:\n{nix}\n{err}"
+            );
+            return None;
+        }
+        Some(serde_json::from_slice(&out.stdout).unwrap())
+    }
+
+    /// Nix has no escape for ESC or a C1 character, so the device is left out
+    /// of what the user pastes, and the comment says which one.
+    #[test]
+    fn test_allowance_nix_leaves_out_a_value_nix_cannot_quote() {
+        let list = [
+            allowance("thunderbolt:uuid-aaa", "Dock", None),
+            allowance("thunderbolt:uuid-\u{9b}2J", "Dock", None),
+            allowance("sdcard:0xdeadbeef", "SanDisk", None),
+            allowance("sdcard:\u{1b}[2J", "SanDisk", None),
+        ];
+        let nix = render_allowances(&list, AllowanceOutput::Nix);
+
+        assert!(!nix.chars().any(|c| c.is_control() && c != '\n'), "{nix:?}");
+        let not_written: Vec<&str> = nix
+            .lines()
+            .filter(|l| l.contains("# not written:"))
+            .collect();
+        assert_eq!(
+            not_written,
+            [
+                "# not written: thunderbolt:uuid-\\u{9b}2J holds a control character Nix cannot quote",
+                "# not written: sdcard:\\x1b[2J holds a control character Nix cannot quote",
+            ],
+            "{nix}"
+        );
+        let Some(got) = nix_eval(&nix) else { return };
+        let settings = &got["services"]["plugkill"]["settings"];
+        assert_eq!(
+            settings["thunderbolt_whitelist"]["devices"],
+            serde_json::json!([{"unique_id": "uuid-aaa"}]),
+            "{nix}"
+        );
+        assert_eq!(
+            settings["sdcard_whitelist"]["devices"],
+            serde_json::json!([{"serial": "0xdeadbeef"}]),
+            "{nix}"
+        );
+    }
+
+    /// An empty list pasted into the config would replace the one there.
+    #[test]
+    fn test_allowance_nix_writes_no_list_for_a_bus_whose_every_device_is_left_out() {
+        let list = [
+            allowance("usb:1d6b:0002", "Kingston DataTraveler", None),
+            allowance("sdcard:\u{1b}[2J", "SanDisk", None),
+        ];
+        let nix = render_allowances(&list, AllowanceOutput::Nix);
+
+        assert!(!nix.contains("sdcard_whitelist"), "{nix}");
+        assert!(
+            nix.contains(
+                "# not written: sdcard:\\x1b[2J holds a control character Nix cannot quote\n"
+            ),
+            "{nix}"
+        );
+        let Some(got) = nix_eval(&nix) else { return };
+        let settings = &got["services"]["plugkill"]["settings"];
+        assert_eq!(
+            settings["whitelist"]["devices"][0]["vendor_id"], "1d6b",
+            "{nix}"
+        );
+        assert_eq!(settings.get("sdcard_whitelist"), None, "{nix}");
+    }
+
+    /// A newline, a carriage return and a tab have an escape in Nix.
+    #[test]
+    fn test_allowance_nix_writes_a_serial_nix_can_quote() {
+        let serial = "0x12\"34\\${x}\n\r\t56";
+        let list = [allowance(&format!("sdcard:{serial}"), "SanDisk", None)];
+        let nix = render_allowances(&list, AllowanceOutput::Nix);
+
+        assert!(
+            nix.starts_with("services.plugkill.settings.sdcard_whitelist.devices = [\n"),
+            "{nix}"
+        );
+        assert!(!nix.contains("# not written"), "{nix}");
+        let Some(got) = nix_eval(&nix) else { return };
+        assert_eq!(
+            got.pointer("/services/plugkill/settings/sdcard_whitelist/devices/0/serial")
+                .and_then(|v| v.as_str()),
+            Some(serial),
+            "{nix}"
+        );
+    }
+
     #[test]
     fn test_format_status_shows_allowances_and_an_open_pairing_window() {
         let data = serde_json::json!({
@@ -1549,6 +1704,27 @@ mod tests {
 
         assert!(out.contains("Pairing:    window closes in 42s"), "{out}");
         assert!(out.contains("Allowances: usb:1d6b:0002"), "{out}");
+    }
+
+    /// A Thunderbolt or SD selector is text the device reported.
+    #[test]
+    fn test_format_status_shows_control_characters_in_a_selector_as_text() {
+        let status = |selector: &str| {
+            format_status(&serde_json::json!({
+                "armed": true, "mode": "enforce",
+                "allowances": [allowance(selector, "SanDisk", None)],
+                "violations_logged": 0
+            }))
+        };
+        let plain = status("sdcard:0xdeadbeef");
+        let odd = status("sdcard:0xdead\nbeef\u{1b}[2J");
+
+        assert_eq!(odd.lines().count(), plain.lines().count(), "{odd}");
+        assert!(
+            odd.lines()
+                .any(|l| l == "Allowances: sdcard:0xdead\\nbeef\\x1b[2J"),
+            "{odd}"
+        );
     }
 
     /// A reply from an armed daemon in enforce mode that has polled and
