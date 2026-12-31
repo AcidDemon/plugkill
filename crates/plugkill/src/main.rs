@@ -186,6 +186,19 @@ struct Cli {
     socket_group: Option<String>,
 }
 
+fn take_over(
+    mut state: DaemonState,
+    saved: Option<&plugkill_core::persist::SavedState>,
+    from_saved: &daemon_state::FromSaved,
+    clocks: SleepClocks,
+) -> (DaemonState, PollWake) {
+    if let Some(saved) = saved {
+        state.restore(saved, from_saved, clocks);
+    }
+    let wake = PollWake::resuming(state.network_down_suspends, state.network_down_held);
+    (state, wake)
+}
+
 fn main() {
     let notify_socket = std::env::var_os("NOTIFY_SOCKET");
     // SAFETY: remove_var races with every other thread that reads or writes
@@ -573,14 +586,14 @@ fn main() {
     // means nothing to a client with its own cwd. Falls back to the argument
     // when the file is not there yet.
     let config_path = std::fs::canonicalize(&cli.config).unwrap_or_else(|_| cli.config.clone());
-    let mut initial_state = DaemonState::new(initial_mode, config_path, persist);
-    if let Some(s) = &saved {
-        initial_state.restore(s, &from_saved, SleepClocks::now());
-    }
-    let wake = Arc::new(PollWake::resuming(
-        initial_state.network_down_suspends,
-        initial_state.network_down_held,
-    ));
+    let initial_state = DaemonState::new(initial_mode, config_path, persist);
+    let (initial_state, wake) = take_over(
+        initial_state,
+        saved.as_ref(),
+        &from_saved,
+        SleepClocks::now(),
+    );
+    let wake = Arc::new(wake);
     let daemon_state = Arc::new(Mutex::new(initial_state));
 
     // Capture the baselines the saved state did not give back.
@@ -7949,6 +7962,11 @@ mod tests {
                     records.iter().all(|r| r.armed == Some(true)),
                     "a log line was written before the deadline was armed: {records:?}"
                 );
+            } else {
+                assert!(
+                    records.iter().all(|r| r.armed == Some(false)),
+                    "the deadline was armed with deadline_secs = 0: {records:?}"
+                );
             }
             let lost: Vec<_> = records
                 .iter()
@@ -9397,9 +9415,13 @@ mod tests {
             let mut persist = begin(self.dir.path(), self.uid);
             let saved = persist.load(BootInstant::now()).expect("the state loads");
             let restored = daemon_state::restore_baselines(&saved, &self.config, DISPLAY_RESTORED);
-            let mut st = DaemonState::new(saved.mode, PathBuf::new(), persist);
-            st.restore(&saved, &daemon_state::FromSaved::of(&restored), clocks);
-            let wake = PollWake::resuming(st.network_down_suspends, st.network_down_held);
+            let st = DaemonState::new(saved.mode, PathBuf::new(), persist);
+            let (st, wake) = take_over(
+                st,
+                Some(&saved),
+                &daemon_state::FromSaved::of(&restored),
+                clocks,
+            );
             let fixture = (
                 Arc::new(RwLock::new(self.config.clone())),
                 Arc::new(RwLock::new(restored)),
