@@ -28,7 +28,7 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BANNER: &str = concat!(
     "Plugkill ",
@@ -735,9 +735,16 @@ fn main() {
     };
 
     // Acquire sleep inhibitor if lid monitoring is enabled
+    let mut inhibitor_retry = InhibitorRetry::default();
     let mut sleep_inhibitor = if cfg.general.watch_lid {
-        warn_short_inhibit_delay(&cfg);
-        take_sleep_inhibitor()
+        let (inhibitor, line) = start_lid_watch(
+            &mut inhibitor_retry,
+            Instant::now(),
+            take_sleep_inhibitor,
+            || warn_short_inhibit_delay(&cfg),
+        );
+        log_inhibitor(line);
+        inhibitor
     } else {
         None
     };
@@ -872,6 +879,8 @@ fn main() {
                 load_config: load_config.as_ref(),
                 baseline_failures: &mut baseline_failures,
                 sleep_inhibitor: &mut sleep_inhibitor,
+                inhibitor_retry: &mut inhibitor_retry,
+                monotonic_now: Instant::now(),
                 notify_socket: notify_socket.as_deref(),
                 notify_warned: &mut notify_warned,
                 notify: &notify,
@@ -906,6 +915,8 @@ struct PollRuntime<'a, T> {
     load_config: &'a socket::LoadConfig,
     baseline_failures: &'a mut BaselineFailures,
     sleep_inhibitor: &'a mut Option<T>,
+    inhibitor_retry: &'a mut InhibitorRetry,
+    monotonic_now: Instant,
     notify_socket: Option<&'a OsStr>,
     notify_warned: &'a mut bool,
     notify: &'a Arc<NotifyFn>,
@@ -930,6 +941,8 @@ fn poll_once<T>(
         load_config,
         baseline_failures,
         sleep_inhibitor,
+        inhibitor_retry,
+        monotonic_now,
         notify_socket,
         notify_warned,
         notify,
@@ -995,6 +1008,15 @@ fn poll_once<T>(
         now,
     );
 
+    // The checkers hold read locks internally; the violation is processed
+    // below with none of them held.
+    let going_to_sleep = wake.take_going_to_sleep();
+    let mut resumed = wake.take_resumed();
+    // Also on a pass that skips the checks, so a sleep is seen whenever
+    // it happens.
+    let suspends = wake.suspends(SleepClocks::now());
+    let mut suspend_ended = wake.take_suspend_ended();
+
     // Handle config reload
     {
         let mut st = daemon_state.lock().unwrap();
@@ -1039,7 +1061,20 @@ fn poll_once<T>(
                     let old_cfg = std::mem::replace(&mut *config_arc.write().unwrap(), new_cfg);
                     info!("configuration reloaded successfully");
                     if lid_switched_on && sleep_inhibitor.is_none() {
-                        *sleep_inhibitor = take_inhibitor();
+                        let line = retry_sleep_inhibitor(
+                            sleep_inhibitor,
+                            inhibitor_retry,
+                            monotonic_now,
+                            true,
+                            resumed,
+                            suspends.running.is_some(),
+                            suspend_ended,
+                            true,
+                            take_inhibitor,
+                        );
+                        log_inhibitor(line);
+                        resumed = false;
+                        suspend_ended = false;
                     }
                     for change in lowered {
                         warn!("{change}");
@@ -1079,18 +1114,22 @@ fn poll_once<T>(
     // without a restart. Both returns below hand it to the wait in `main`.
     let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
 
-    // The checkers hold read locks internally; the violation is processed
-    // below with none of them held.
-    let going_to_sleep = wake.take_going_to_sleep();
-    let resumed = wake.take_resumed();
-    // Also on a pass that skips the checks, so a sleep is seen whenever
-    // it happens.
-    let suspends = wake.suspends(SleepClocks::now());
     let watch_lid = config_arc.read().unwrap().general.watch_lid;
     let violation = match poll_action(remote_kill, is_armed) {
         PollAction::Skip => {
             release_unless_killing(sleep_inhibitor, going_to_sleep, false);
-            retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+            let line = retry_sleep_inhibitor(
+                sleep_inhibitor,
+                inhibitor_retry,
+                monotonic_now,
+                watch_lid,
+                resumed,
+                suspends.running.is_some(),
+                suspend_ended,
+                false,
+                take_inhibitor,
+            );
+            log_inhibitor(line);
             daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
             ping_watchdog(notify_socket, notify_warned);
             return sleep_duration;
@@ -1162,7 +1201,18 @@ fn poll_once<T>(
             warn!("[DRY RUN] continuing patrol");
         }
     }
-    retake_after_resume(sleep_inhibitor, resumed, watch_lid, take_inhibitor);
+    let line = retry_sleep_inhibitor(
+        sleep_inhibitor,
+        inhibitor_retry,
+        monotonic_now,
+        watch_lid,
+        resumed,
+        suspends.running.is_some(),
+        suspend_ended,
+        false,
+        take_inhibitor,
+    );
+    log_inhibitor(line);
 
     // After the checks, never before them: the save can wait for the
     // state lock while a socket command writes.
@@ -1625,6 +1675,8 @@ struct WakeState {
     suspends_taken: u64,
     /// The suspend that is running, if one is. Its number is `suspends`.
     suspend: Option<RunningSuspend>,
+    /// A suspend ended without a resume signal since the last take.
+    suspend_ended: bool,
     resumed: bool,
     /// Lets a test send its event only once the waiter is parked.
     #[cfg(test)]
@@ -1687,6 +1739,7 @@ impl PollWake {
                 awake_at_first_signal: st.suspend.map_or(clocks.awake, |s| s.awake_at_first_signal),
                 slept_at_signal: clocks.slept,
             });
+            st.suspend_ended = false;
         } else {
             st.suspend = None;
         }
@@ -1697,7 +1750,10 @@ impl PollWake {
     /// The suspend watch may have missed a signal. A running suspend ends;
     /// true if there was one.
     fn on_watch_lost(&self) -> bool {
-        self.lock().suspend.take().is_some()
+        let mut st = self.lock();
+        let ended = st.suspend.take().is_some();
+        st.suspend_ended |= ended;
+        ended
     }
 
     /// The suspend count, and whether that suspend is still running at
@@ -1706,11 +1762,17 @@ impl PollWake {
         let mut st = self.lock();
         if st.suspend.is_some_and(|s| suspend_over(s, clocks)) {
             st.suspend = None;
+            st.suspend_ended = true;
         }
         Suspends {
             count: st.suspends,
             running: st.suspend,
         }
+    }
+
+    /// Whether a suspend ended without a resume signal since the last call.
+    fn take_suspend_ended(&self) -> bool {
+        std::mem::take(&mut self.lock().suspend_ended)
     }
 
     /// Wait until `timeout` has passed or an event has come since the last
@@ -1787,26 +1849,161 @@ fn record_kill_in_background(
     }
 }
 
+/// How long after a failed try, or a suspend that ends without a resume
+/// signal, the daemon waits before asking logind for the inhibitor again.
+const INHIBITOR_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// The sleep inhibitor retry state carried between poll passes, on the
+/// monotonic clock.
+#[derive(Default)]
+struct InhibitorRetry {
+    next_try: Option<Instant>,
+    failed: bool,
+}
+
+impl InhibitorRetry {
+    fn due(&self, now: Instant) -> bool {
+        self.next_try.is_some_and(|at| now >= at)
+    }
+
+    fn schedule(&mut self, now: Instant) {
+        self.next_try = now.checked_add(INHIBITOR_RETRY_DELAY);
+    }
+}
+
 /// The startup's sleep inhibitor, also taken when a reload switches lid
 /// watching on. Gives up after `LOGIND_TIMEOUT` and goes on without one.
 fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
-    match lid::acquire_sleep_inhibitor() {
-        Some(fd) => {
-            info!("acquired logind sleep inhibitor for lid monitoring");
-            Some(fd)
-        }
-        None => {
-            #[cfg(target_os = "linux")]
-            warn!(
-                "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
-            );
-            #[cfg(target_os = "freebsd")]
-            info!(
-                "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend"
-            );
-            None
-        }
+    lid::acquire_sleep_inhibitor()
+}
+
+/// One line about a sleep inhibitor try, returned so a test can read its
+/// level and text without a logger.
+#[derive(Debug, PartialEq, Eq)]
+struct InhibitorLog {
+    level: log::Level,
+    text: String,
+}
+
+/// The line for one try at the sleep inhibitor. The first failure of an
+/// outage warns; later ones are debug. The first success after a failure
+/// says the daemon holds the inhibitor again.
+fn inhibitor_log(granted: bool, failed_before: bool) -> InhibitorLog {
+    if granted {
+        let (level, text) = if failed_before {
+            (
+                log::Level::Info,
+                "the daemon holds the logind sleep inhibitor again",
+            )
+        } else {
+            (
+                log::Level::Info,
+                "acquired logind sleep inhibitor for lid monitoring",
+            )
+        };
+        return InhibitorLog {
+            level,
+            text: text.to_string(),
+        };
     }
+    #[cfg(target_os = "linux")]
+    let (level, text) = (
+        if failed_before {
+            log::Level::Debug
+        } else {
+            log::Level::Warn
+        },
+        "failed to acquire sleep inhibitor; lid close may not be detected before suspend",
+    );
+    #[cfg(target_os = "freebsd")]
+    let (level, text) = (
+        if failed_before {
+            log::Level::Debug
+        } else {
+            log::Level::Info
+        },
+        "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend",
+    );
+    InhibitorLog {
+        level,
+        text: text.to_string(),
+    }
+}
+
+fn log_inhibitor(line: Option<InhibitorLog>) {
+    let Some(line) = line else { return };
+    match line.level {
+        log::Level::Debug => log::debug!("{}", line.text),
+        log::Level::Info => info!("{}", line.text),
+        log::Level::Warn => warn!("{}", line.text),
+        log::Level::Error => error!("{}", line.text),
+        log::Level::Trace => log::trace!("{}", line.text),
+    }
+}
+
+/// Ask logind for the sleep inhibitor when the daemon holds none, watching
+/// lid is on, and no suspend is running. A try happens on a resume, when the
+/// retry time has come, or when `force` marks a reload that switched lid
+/// watching on. A failed try and a suspend that ends without a resume signal
+/// set the next try 30 seconds later.
+#[allow(clippy::too_many_arguments)]
+fn retry_sleep_inhibitor<T>(
+    inhibitor: &mut Option<T>,
+    retry: &mut InhibitorRetry,
+    now: Instant,
+    watch_lid: bool,
+    resumed: bool,
+    suspend_running: bool,
+    suspend_ended: bool,
+    force: bool,
+    take: impl FnOnce() -> Option<T>,
+) -> Option<InhibitorLog> {
+    if !watch_lid || suspend_running {
+        return None;
+    }
+    if suspend_ended && !resumed {
+        retry.schedule(now);
+        return None;
+    }
+    if inhibitor.is_some() || !(resumed || force || retry.due(now)) {
+        return None;
+    }
+    let failed_before = retry.failed;
+    let taken = take();
+    let line = inhibitor_log(taken.is_some(), failed_before);
+    if taken.is_some() {
+        *inhibitor = taken;
+        retry.failed = false;
+        retry.next_try = None;
+    } else {
+        retry.failed = true;
+        retry.schedule(now);
+    }
+    Some(line)
+}
+
+/// Take the inhibitor at startup, then warn about logind's delay limit. A
+/// failed try leaves the retry time set for the poll loop.
+fn start_lid_watch<T>(
+    retry: &mut InhibitorRetry,
+    now: Instant,
+    take: impl FnOnce() -> Option<T>,
+    warn_delay: impl FnOnce(),
+) -> (Option<T>, Option<InhibitorLog>) {
+    let mut inhibitor = None;
+    let line = retry_sleep_inhibitor(
+        &mut inhibitor,
+        retry,
+        now,
+        true,
+        false,
+        false,
+        false,
+        true,
+        take,
+    );
+    warn_delay();
+    (inhibitor, line)
 }
 
 /// After a check that took the going-to-sleep flag. logind holds the suspend
@@ -1816,19 +2013,6 @@ fn take_sleep_inhibitor() -> Option<std::os::fd::OwnedFd> {
 fn release_unless_killing<T>(inhibitor: &mut Option<T>, going_to_sleep: bool, kill: bool) {
     if going_to_sleep && !kill && inhibitor.take().is_some() {
         info!("nothing to act on before the suspend, sleep inhibitor given back");
-    }
-}
-
-/// After the first check since a resume, take the delay inhibitor again. When
-/// that fails the daemon goes on without it, and the next resume tries again.
-fn retake_after_resume<T>(
-    inhibitor: &mut Option<T>,
-    resumed: bool,
-    watch_lid: bool,
-    take: impl FnOnce() -> Option<T>,
-) {
-    if resumed && watch_lid && inhibitor.is_none() {
-        *inhibitor = take();
     }
 }
 
@@ -1862,10 +2046,11 @@ fn inhibit_delay_warning(limit_usec: u64, deadline_secs: u64) -> Option<String> 
     if deadline_secs == 0 || limit_usec >= deadline_secs.saturating_mul(1_000_000) {
         return None;
     }
+    let recommended_secs = deadline_secs.saturating_add(5);
     Some(format!(
         "logind's InhibitDelayMaxSec is {:.1}s, shorter than the kill deadline of {deadline_secs}s: \
          a kill that starts as the machine goes to sleep may be frozen halfway. \
-         Raise InhibitDelayMaxSec in logind.conf to at least {deadline_secs}",
+         Raise InhibitDelayMaxSec in logind.conf to at least {recommended_secs}",
         limit_usec as f64 / 1e6
     ))
 }
@@ -5520,41 +5705,101 @@ mod tests {
 
         let (held, _) = watched_inhibitor();
         let mut inhibitor = None;
-        retake_after_resume(&mut inhibitor, true, true, || held);
+        let mut retry = InhibitorRetry::default();
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            Instant::now(),
+            true,
+            true,
+            false,
+            false,
+            false,
+            || held,
+        )
+        .expect("a try");
+        assert_eq!(line.level, log::Level::Info);
         assert!(inhibitor.is_some());
     }
 
     #[test]
-    fn test_a_failed_retake_is_tried_again_at_the_next_resume() {
+    fn test_a_failed_retake_is_tried_again_thirty_seconds_later() {
         let mut inhibitor: Option<WatchedInhibitor> = None;
+        let mut retry = InhibitorRetry::default();
+        let t0 = Instant::now();
         let mut calls = 0;
-        retake_after_resume(&mut inhibitor, true, true, || {
-            calls += 1;
-            None
-        });
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            || {
+                calls += 1;
+                None
+            },
+        )
+        .expect("a try");
+        assert_eq!(line.level, log::Level::Warn);
         assert!(inhibitor.is_none());
 
-        retake_after_resume(&mut inhibitor, false, true, || {
-            calls += 1;
-            None
-        });
-        assert_eq!(calls, 1, "only a resume takes it again");
+        retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0 + Duration::from_secs(29),
+            true,
+            false,
+            false,
+            false,
+            false,
+            || {
+                calls += 1;
+                None
+            },
+        );
+        assert_eq!(calls, 1, "not due yet");
 
         let (held, _) = watched_inhibitor();
-        retake_after_resume(&mut inhibitor, true, true, || {
-            calls += 1;
-            held
-        });
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0 + Duration::from_secs(30),
+            true,
+            false,
+            false,
+            false,
+            false,
+            || {
+                calls += 1;
+                held
+            },
+        )
+        .expect("the retry is due");
         assert_eq!(calls, 2);
+        assert_eq!(line.level, log::Level::Info);
+        assert!(line.text.contains("again"), "{}", line.text);
         assert!(inhibitor.is_some());
     }
 
     #[test]
     fn test_a_resume_does_not_take_a_second_inhibitor() {
         let (mut inhibitor, dropped) = watched_inhibitor();
-        retake_after_resume(&mut inhibitor, true, true, || {
-            panic!("an inhibitor is already held")
-        });
+        let mut retry = InhibitorRetry::default();
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            Instant::now(),
+            true,
+            true,
+            false,
+            false,
+            false,
+            || panic!("an inhibitor is already held"),
+        );
+        assert_eq!(line, None);
         assert!(inhibitor.is_some());
         assert!(!dropped.load(Ordering::SeqCst));
     }
@@ -5562,7 +5807,19 @@ mod tests {
     #[test]
     fn test_without_watch_lid_a_resume_takes_nothing() {
         let mut inhibitor: Option<WatchedInhibitor> = None;
-        retake_after_resume(&mut inhibitor, true, false, || panic!("watch_lid is off"));
+        let mut retry = InhibitorRetry::default();
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            Instant::now(),
+            false,
+            true,
+            false,
+            false,
+            false,
+            || panic!("watch_lid is off"),
+        );
+        assert_eq!(line, None);
         assert!(inhibitor.is_none());
         // With watch_lid off none is held, so a sleep check has none to give back.
         release_unless_killing(&mut inhibitor, true, false);
@@ -5581,8 +5838,21 @@ mod tests {
 
         let (held, dropped) = watched_inhibitor();
         let mut inhibitor = None;
+        let mut retry = InhibitorRetry::default();
         release_unless_killing(&mut inhibitor, going_to_sleep, false);
-        retake_after_resume(&mut inhibitor, resumed, true, || held);
+        let line = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            Instant::now(),
+            true,
+            resumed,
+            false,
+            false,
+            false,
+            || held,
+        )
+        .expect("a try");
+        assert_eq!(line.level, log::Level::Info);
         assert!(inhibitor.is_some());
         assert!(!dropped.load(Ordering::SeqCst));
     }
@@ -5591,7 +5861,8 @@ mod tests {
     fn test_inhibit_delay_warning_only_below_the_deadline() {
         let warning = inhibit_delay_warning(5_000_000, 30).expect("5 s is below 30 s");
         assert!(warning.contains("5.0s"), "{warning}");
-        assert!(warning.contains("30s"), "{warning}");
+        assert!(warning.contains("kill deadline of 30s"), "{warning}");
+        assert!(warning.contains("at least 35"), "{warning}");
         assert!(inhibit_delay_warning(29_999_999, 30).is_some());
         assert_eq!(inhibit_delay_warning(30_000_000, 30), None);
         assert_eq!(inhibit_delay_warning(35_000_000, 30), None);
@@ -10191,21 +10462,23 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_poll_pass(
+    fn run_poll_pass_with(
         now: BootInstant,
+        monotonic_now: Instant,
         config: &Arc<RwLock<config::Config>>,
         baselines: &Arc<RwLock<Baselines>>,
         state: &Arc<Mutex<DaemonState>>,
         readers: &DeviceReaders,
         kill_fn: &dyn Fn(&config::Config, &str, bool, kill::KillStart<'_>),
         sleep_inhibitor: &mut Option<WatchedInhibitor>,
+        inhibitor_retry: &mut InhibitorRetry,
         wake: &PollWake,
         notify: &Arc<NotifyFn>,
+        take_inhibitor: &dyn Fn() -> Option<WatchedInhibitor>,
     ) -> Duration {
         let cli = Cli::parse_from(["plugkill"]);
         let load_config: Arc<socket::LoadConfig> =
             Arc::new(|| Err(Error::Config("reload not used in this test".to_string())));
-        let take = || None::<WatchedInhibitor>;
         let mut failures = BaselineFailures::default();
         let mut notified_warned = false;
         poll_once(
@@ -10220,12 +10493,44 @@ mod tests {
                 load_config: load_config.as_ref(),
                 baseline_failures: &mut failures,
                 sleep_inhibitor,
+                inhibitor_retry,
+                monotonic_now,
                 notify_socket: None,
                 notify_warned: &mut notified_warned,
                 notify,
                 wake,
-                take_inhibitor: &take,
+                take_inhibitor,
             },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_poll_pass(
+        now: BootInstant,
+        config: &Arc<RwLock<config::Config>>,
+        baselines: &Arc<RwLock<Baselines>>,
+        state: &Arc<Mutex<DaemonState>>,
+        readers: &DeviceReaders,
+        kill_fn: &dyn Fn(&config::Config, &str, bool, kill::KillStart<'_>),
+        sleep_inhibitor: &mut Option<WatchedInhibitor>,
+        wake: &PollWake,
+        notify: &Arc<NotifyFn>,
+    ) -> Duration {
+        let take = || None::<WatchedInhibitor>;
+        let mut retry = InhibitorRetry::default();
+        run_poll_pass_with(
+            now,
+            Instant::now(),
+            config,
+            baselines,
+            state,
+            readers,
+            kill_fn,
+            sleep_inhibitor,
+            &mut retry,
+            wake,
+            notify,
+            &take,
         )
     }
 
@@ -10773,6 +11078,324 @@ mod tests {
         assert_eq!(
             on_disk.starts, 0,
             "the skip path sets the count of starts back to zero"
+        );
+    }
+
+    /// A disarmed pass with lid watching on, a stand-in for logind and a
+    /// monotonic clock the test sets. A disarmed pass runs no checks, so no
+    /// test here reaches the real logind.
+    struct RetryRig {
+        config: Arc<RwLock<config::Config>>,
+        baselines: Arc<RwLock<Baselines>>,
+        state: Arc<Mutex<DaemonState>>,
+        readers: DeviceReaders,
+        wake: PollWake,
+        inhibitor: Option<WatchedInhibitor>,
+        retry: InhibitorRetry,
+        take_calls: Arc<std::sync::atomic::AtomicUsize>,
+        grant: Arc<AtomicBool>,
+        t_boot: BootInstant,
+        t0: Instant,
+    }
+
+    impl RetryRig {
+        fn new(watch_lid: bool) -> Self {
+            let mut cfg = usb_only_config();
+            cfg.general.watch_lid = watch_lid;
+            let baseline = snapshot_of(&[]);
+            let mut bl = empty_baselines();
+            bl.usb = Some(baseline.clone());
+            bl.lid = Some(LidState::Open);
+            let t_boot = BootInstant::now();
+            let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+            st.armed = false;
+            st.disarm_until = Some(after(t_boot, 3600));
+            Self {
+                config: Arc::new(RwLock::new(cfg)),
+                baselines: Arc::new(RwLock::new(bl)),
+                state: Arc::new(Mutex::new(st)),
+                readers: usb_readers(&baseline),
+                wake: PollWake::default(),
+                inhibitor: None,
+                retry: InhibitorRetry::default(),
+                take_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                grant: Arc::new(AtomicBool::new(false)),
+                t_boot,
+                t0: Instant::now(),
+            }
+        }
+
+        fn at(&self, secs: u64) -> Instant {
+            self.t0 + Duration::from_secs(secs)
+        }
+
+        fn calls(&self) -> usize {
+            self.take_calls.load(Ordering::SeqCst)
+        }
+
+        fn pass_at(&mut self, monotonic_now: Instant) -> Duration {
+            let calls = Arc::clone(&self.take_calls);
+            let grant = Arc::clone(&self.grant);
+            let take = move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if grant.load(Ordering::SeqCst) {
+                    let (held, _) = watched_inhibitor();
+                    held
+                } else {
+                    None
+                }
+            };
+            let notify = no_notify();
+            let (_, kill_fn) = recording_kill();
+            run_poll_pass_with(
+                self.t_boot,
+                monotonic_now,
+                &self.config,
+                &self.baselines,
+                &self.state,
+                &self.readers,
+                &kill_fn,
+                &mut self.inhibitor,
+                &mut self.retry,
+                &self.wake,
+                &notify,
+                &take,
+            )
+        }
+    }
+
+    #[test]
+    fn test_a_pass_retries_a_failed_take_after_a_resume_thirty_seconds_later() {
+        let mut rig = RetryRig::new(true);
+        rig.wake.on_prepare_for_sleep(false);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1);
+        assert!(rig.inhibitor.is_none());
+
+        let t = rig.at(29);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1, "not due yet");
+        assert!(rig.inhibitor.is_none());
+
+        rig.grant.store(true, Ordering::SeqCst);
+        let t = rig.at(30);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 2);
+        assert!(rig.inhibitor.is_some(), "holds the inhibitor again");
+    }
+
+    #[test]
+    fn test_a_failed_take_at_start_is_tried_again_thirty_seconds_later() {
+        let mut rig = RetryRig::new(true);
+        let t0 = rig.t0;
+        let calls = Arc::clone(&rig.take_calls);
+        let (inhibitor, line) = start_lid_watch(
+            &mut rig.retry,
+            t0,
+            || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                None::<WatchedInhibitor>
+            },
+            || {},
+        );
+        assert!(inhibitor.is_none());
+        let line = line.expect("a failed try logs");
+        assert_eq!(line.level, log::Level::Warn);
+        assert_eq!(
+            line.text,
+            "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
+        );
+        assert_eq!(rig.calls(), 1);
+
+        let t = rig.at(29);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1, "not due yet");
+        rig.grant.store(true, Ordering::SeqCst);
+        let t = rig.at(30);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 2);
+        assert!(rig.inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_no_pass_asks_while_a_suspend_is_running() {
+        let mut rig = RetryRig::new(true);
+        rig.wake.on_prepare_for_sleep(false);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1, "a failed try sets the retry time");
+
+        rig.grant.store(true, Ordering::SeqCst);
+        rig.wake.on_prepare_for_sleep(true);
+        let t = rig.at(60);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1, "not after more than 30 seconds either");
+        assert!(rig.inhibitor.is_none());
+    }
+
+    #[test]
+    fn test_the_pass_that_gives_the_inhibitor_back_does_not_take_it_again() {
+        let mut rig = RetryRig::new(true);
+        rig.grant.store(true, Ordering::SeqCst);
+        rig.retry.next_try = Some(rig.t0);
+        let (held, dropped) = watched_inhibitor();
+        rig.inhibitor = held;
+        rig.wake.on_prepare_for_sleep(true);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert!(rig.inhibitor.is_none());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the inhibitor was given back"
+        );
+        assert_eq!(rig.calls(), 0, "and not asked for again on that pass");
+    }
+
+    #[test]
+    fn test_a_suspend_that_ends_without_a_resume_is_retried_thirty_seconds_later() {
+        let mut rig = RetryRig::new(true);
+        rig.grant.store(true, Ordering::SeqCst);
+        rig.wake.on_prepare_for_sleep(true);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 0);
+
+        assert!(rig.wake.on_watch_lost());
+        let t = rig.at(1);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 0, "no try at once");
+        assert!(rig.inhibitor.is_none());
+
+        let t = rig.at(30);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 0, "not before 30 seconds after the end");
+        let t = rig.at(31);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1);
+        assert!(rig.inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_no_pass_asks_without_watch_lid_or_while_holding_one() {
+        let mut off = RetryRig::new(false);
+        off.grant.store(true, Ordering::SeqCst);
+        off.retry.next_try = Some(off.t0);
+        off.wake.on_prepare_for_sleep(false);
+        let t = off.at(0);
+        off.pass_at(t);
+        assert_eq!(off.calls(), 0);
+        assert!(off.inhibitor.is_none());
+
+        let mut held = RetryRig::new(true);
+        held.grant.store(true, Ordering::SeqCst);
+        held.retry.next_try = Some(held.t0);
+        held.inhibitor = watched_inhibitor().0;
+        let t = held.at(0);
+        held.pass_at(t);
+        assert_eq!(held.calls(), 0);
+        assert!(held.inhibitor.is_some());
+    }
+
+    #[test]
+    fn test_one_warning_for_an_outage_then_info_on_recovery() {
+        let mut inhibitor: Option<WatchedInhibitor> = None;
+        let mut retry = InhibitorRetry::default();
+        let t0 = Instant::now();
+        let first = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0,
+            true,
+            true,
+            false,
+            false,
+            false,
+            || None,
+        )
+        .expect("a failed try");
+        assert_eq!(first.level, log::Level::Warn);
+        assert_eq!(
+            first.text,
+            "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
+        );
+
+        let second = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0 + Duration::from_secs(30),
+            true,
+            false,
+            false,
+            false,
+            false,
+            || None,
+        )
+        .expect("a later failed try");
+        assert_eq!(second.level, log::Level::Debug);
+        assert_eq!(second.text, first.text);
+
+        let (held, _) = watched_inhibitor();
+        let third = retry_sleep_inhibitor(
+            &mut inhibitor,
+            &mut retry,
+            t0 + Duration::from_secs(60),
+            true,
+            false,
+            false,
+            false,
+            false,
+            || held,
+        )
+        .expect("the recovery");
+        assert_eq!(third.level, log::Level::Info);
+        assert!(third.text.contains("again"), "{}", third.text);
+        assert!(inhibitor.is_some());
+        assert!(!retry.failed);
+    }
+
+    #[test]
+    fn test_a_pass_asks_for_the_inhibitor_when_the_retry_time_has_come() {
+        let mut rig = RetryRig::new(true);
+        rig.grant.store(true, Ordering::SeqCst);
+        rig.retry.next_try = Some(rig.t0);
+        let t = rig.at(0);
+        rig.pass_at(t);
+        assert_eq!(rig.calls(), 1, "the pass asked logind");
+        assert!(rig.inhibitor.is_some(), "and holds the inhibitor");
+    }
+
+    #[test]
+    fn test_start_asks_for_the_inhibitor_before_the_delay_warning() {
+        let events = RefCell::new(Vec::new());
+        let mut retry = InhibitorRetry::default();
+        let (inhibitor, line) = start_lid_watch(
+            &mut retry,
+            Instant::now(),
+            || {
+                events.borrow_mut().push("take");
+                None::<WatchedInhibitor>
+            },
+            || events.borrow_mut().push("warn"),
+        );
+        assert!(inhibitor.is_none());
+        assert_eq!(line.expect("a failed try logs").level, log::Level::Warn);
+        assert_eq!(events.into_inner(), ["take", "warn"]);
+    }
+
+    #[test]
+    fn test_a_suspend_ended_by_the_clocks_reports_ended() {
+        let wake = PollWake::default();
+        wake.on_prepare_for_sleep_at(true, at(1, 0));
+        assert!(!wake.take_suspend_ended());
+        assert!(wake.suspends(at(2, 0)).running.is_some());
+        assert!(wake.suspends(at(2, 2)).running.is_none());
+        assert!(wake.take_suspend_ended());
+        assert!(!wake.take_suspend_ended());
+        wake.on_prepare_for_sleep_at(true, at(10, 0));
+        assert!(
+            !wake.take_suspend_ended(),
+            "a new suspend clears the old end"
         );
     }
 }
