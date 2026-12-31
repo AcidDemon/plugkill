@@ -588,6 +588,12 @@ first or last in its section: two entries added there conflict. -->
   longer add a line of its own to the log. A message of several lines, such
   as a TOML error at start, is now one line with `\n` in it. A log line
   longer than 8192 bytes ends with ` [cut]`.
+- The direction marks and the line and paragraph separators in a name are
+  shown as text too, such as `\u{202e}` for the right-to-left override, in
+  what plugkill prints and in the logs of plugkill and plugkill-relay. They
+  are not control characters, but a terminal or an editor may draw the rest
+  of a line in another order after a direction mark, and an editor may draw
+  a separator as a line break.
 - plugkill-relay does not start when the folder of its `notify_socket`
   belongs to another user or gives other users any access, because that
   user could put a socket of their own in its place. The folder must have
