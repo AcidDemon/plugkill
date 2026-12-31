@@ -402,6 +402,9 @@ change between minor versions, and any such change is listed here.
   name a swap file, which is overwritten in place. Before, a kill cut a
   swap file to 0 bytes and then wrote until the filesystem was full. On
   FreeBSD a regular file is refused.
+- On ext4 with `data=journal` and a kernel before 6.6 (measured on 6.1),
+  the swap wipe of a swap file and the shredder now get the overwrite into
+  the file's own blocks before the power-off.
 - The swap wipe no longer creates a `swap_device` that does not exist.
   Before, `dd` created a file there, and under `/dev` on Linux that file
   lies in RAM. A directory, a FIFO, a socket, a character device on Linux
