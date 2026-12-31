@@ -640,7 +640,9 @@ fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i3
 
 #[cfg(test)]
 mod tests {
-    use super::{CARD_BORDER, CARD_PADDING, Lamp, TILE_PADDING, WELL_PADDING, beside, light_theme};
+    use super::{
+        CARD_BORDER, CARD_PADDING, Lamp, TILE_PADDING, TILE_TEXT, WELL_PADDING, beside, light_theme,
+    };
     use gtk::gdk::RGBA;
     use std::collections::BTreeSet;
 
@@ -827,6 +829,7 @@ mod tests {
     /// measures them. "Network" with "2 down" takes all of the room.
     #[test]
     fn test_a_reading_goes_beside_its_name_only_when_both_fit() {
+        assert_eq!(TILE_TEXT, 98);
         for (name, name_px, value, value_px, lamp, fits) in [
             ("Power", 40, "on battery", 60, Lamp::On, false),
             ("Display", 48, "watching", 53, Lamp::On, false),
@@ -883,5 +886,30 @@ mod tests {
         );
         assert_eq!(widths(".well"), [format!("padding: {WELL_PADDING}px")]);
         assert_eq!(widths(".tile"), [format!("padding: {TILE_PADDING}px")]);
+    }
+
+    /// Catppuccin presses a button with a ripple: its background grows from
+    /// a size of 0%, and a transition fades the image. Left on a key, the
+    /// first frame of a press shows the card through it.
+    #[test]
+    fn test_the_keys_take_no_press_effect_or_fade_from_the_theme() {
+        let all = declarations(STYLE);
+        let (reset, ..) = all
+            .iter()
+            .find(|(_, p, v)| p == "background-image" && v == "none")
+            .expect("the rule that resets the keys");
+        for (property, value) in [
+            ("background-size", "auto"),
+            ("background-position", "0 0"),
+            ("background-repeat", "repeat"),
+            ("animation", "none"),
+            ("transition", "none"),
+        ] {
+            assert!(
+                all.iter()
+                    .any(|(s, p, v)| s == reset && p == property && v == value),
+                "{property}: {value} is not in {reset}"
+            );
+        }
     }
 }

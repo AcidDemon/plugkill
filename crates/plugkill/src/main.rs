@@ -520,7 +520,9 @@ fn main() {
         .filter_map(|((_, label), on)| on.then_some(*label))
         .collect();
     info!("monitoring buses: {}", active_buses.join(", "));
+    warn_no_mains_supply(&cfg, power::reports_mains_supply);
     warn_monitor_only(&cfg);
+    warn_folders_to_remove(&cfg);
 
     // On the record, so the journal can answer afterwards whether this machine
     // was asking for a password.
@@ -950,7 +952,9 @@ fn main() {
                         // policy leaves monitor: re-baselining an armed bus
                         // would accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
+                        warn_no_mains_supply(&cfg, power::reports_mains_supply);
                         warn_monitor_only(&cfg);
+                        warn_folders_to_remove(&cfg);
                         check_swap_tools(&cfg);
                         if cfg.general.watch_lid {
                             warn_short_inhibit_delay(&cfg);
@@ -3243,12 +3247,90 @@ fn warn_waiting_checks(cfg: &config::Config, bl: &Baselines) -> Vec<String> {
     waiting
 }
 
+/// Warn when power is watched with a policy that kills but this machine has
+/// no AC supply to read, so pulling the charger can never be seen. Returns
+/// the lines it logged.
+fn warn_no_mains_supply(cfg: &config::Config, read_mains: impl FnOnce() -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if cfg.general.watch_power && cfg.power.policy != PowerPolicy::Monitor && !read_mains() {
+        lines.push(format!(
+            "power is watched with policy {}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills",
+            cfg.power.policy
+        ));
+    }
+    for line in &lines {
+        warn!("{line}");
+    }
+    lines
+}
+
 /// Warn for each bus that is switched on with policy `monitor`: it logs a
 /// change and never kills for it, which a `watch_*` flag alone does not say.
 fn warn_monitor_only(cfg: &config::Config) {
     for bus in socket::monitor_only_buses(cfg) {
         warn!("{bus} is watched with policy monitor: a change is logged, never killed for");
     }
+}
+
+/// Warn for each entry of `folders_to_remove` that a kill may not shred as
+/// listed: a symlink, or a folder in a directory that somebody other than
+/// root can write to. Only logs, the config is used as it is.
+fn warn_folders_to_remove(cfg: &config::Config) {
+    for line in folder_warnings(&cfg.destruction.folders_to_remove) {
+        warn!("{line}");
+    }
+}
+
+fn folder_warnings(folders: &[PathBuf]) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut lines = Vec::new();
+    for folder in folders {
+        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(folder)
+                .or_else(|_| std::fs::read_link(folder))
+                .unwrap_or_default();
+            lines.push(format!(
+                "folders_to_remove lists {}, a symlink to {}: a kill removes the link and leaves its target alone, list {} to have it shredded",
+                folder.display(),
+                target.display(),
+                target.display()
+            ));
+        }
+        let Some(parent) = folder.parent() else {
+            continue;
+        };
+        let Ok(parent_meta) = std::fs::metadata(parent) else {
+            continue;
+        };
+        if let Some(why) = writable_by_others(parent_meta.uid(), parent_meta.mode()) {
+            lines.push(format!(
+                "{}, which holds {} from folders_to_remove, can be written by somebody other than root ({why}): whoever can write there can swap the folder for another one before a kill",
+                parent.display(),
+                folder.display()
+            ));
+        }
+    }
+    lines
+}
+
+/// Why somebody other than root can write to a directory with owner `uid`
+/// and mode `mode`, or `None` if only root can.
+fn writable_by_others(uid: u32, mode: u32) -> Option<String> {
+    let mut why = Vec::new();
+    if uid != 0 {
+        why.push(format!("its owner is uid {uid}"));
+    }
+    let perms = mode & 0o7777;
+    if mode & 0o020 != 0 {
+        why.push(format!("its mode {perms:04o} has the group write bit"));
+    }
+    if mode & 0o002 != 0 {
+        why.push(format!("its mode {perms:04o} has the other write bit"));
+    }
+    (!why.is_empty()).then(|| why.join(", "))
 }
 
 /// One line for each change from `old` to `new` that lowers protection, for
@@ -5946,6 +6028,28 @@ mod tests {
     }
 
     #[test]
+    fn test_a_power_check_that_cannot_see_the_charger_warns() {
+        let none = Vec::<String>::new();
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let cfg = power_config(policy, 0);
+            assert_eq!(
+                warn_no_mains_supply(&cfg, || false),
+                [format!(
+                    "power is watched with policy {policy}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills"
+                )],
+                "{policy}"
+            );
+            assert_eq!(warn_no_mains_supply(&cfg, || true), none, "{policy}");
+
+            let mut off = power_config(policy, 0);
+            off.general.watch_power = false;
+            assert_eq!(warn_no_mains_supply(&off, || false), none, "{policy}");
+        }
+        let monitor = power_config(PowerPolicy::Monitor, 0);
+        assert_eq!(warn_no_mains_supply(&monitor, || false), none);
+    }
+
+    #[test]
     fn test_a_battery_baseline_under_a_policy_that_kills_warns() {
         let warned = |policy: PowerPolicy, watched: bool, baseline: PowerState| {
             let mut cfg = power_config(policy, 0);
@@ -6332,6 +6436,25 @@ mod tests {
             let fired = poll_lid(&fixture, LidState::Closed);
             assert_eq!(fired.is_some(), lid_to == Kill, "{case}: {fired:?}");
         }
+    }
+
+    /// Switches power and lid off: without the `watch_*` guards the reload writes
+    /// a reading back into the cleared baseline, and a later reload skips capture.
+    #[test]
+    fn test_a_reload_that_switches_power_and_lid_off_leaves_no_baseline() {
+        let fixture = grace_fixture(
+            power_and_lid_config(PowerPolicy::Monitor, LidPolicy::Monitor),
+            |bl| {
+                bl.power = Some(PowerState::Ac);
+                bl.lid = Some(LidState::Open);
+            },
+        );
+        let mut off = power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill);
+        off.general.watch_power = false;
+        off.general.watch_lid = false;
+        reload_to(off, &fixture, PowerState::Ac, LidState::Open);
+        let bl = fixture.1.read().unwrap();
+        assert_eq!((bl.power, bl.lid), (None, None));
     }
 
     /// The round trip trigger-once, monitor, trigger-once takes the power
@@ -8710,5 +8833,113 @@ mod tests {
                 .map(|v| v.description),
             None
         );
+    }
+
+    #[test]
+    fn test_writable_by_others() {
+        for (uid, mode, warns) in [
+            (0, 0o40755, false),
+            (0, 0o40775, true),
+            (0, 0o40757, true),
+            (1000, 0o40755, true),
+        ] {
+            assert_eq!(
+                writable_by_others(uid, mode).is_some(),
+                warns,
+                "uid {uid}, mode {mode:o}"
+            );
+        }
+        assert_eq!(
+            writable_by_others(1000, 0o40757).unwrap(),
+            "its owner is uid 1000, its mode 0757 has the other write bit"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_symlinked_folder_and_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+
+        let lines = folder_warnings(&[real.clone(), link.clone()]);
+
+        let target = std::fs::canonicalize(&vault).unwrap();
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.contains("a symlink")).collect();
+        assert_eq!(symlink_lines.len(), 1, "{lines:?}");
+        assert!(
+            symlink_lines[0].starts_with(&format!(
+                "folders_to_remove lists {}, a symlink to {}:",
+                link.display(),
+                target.display()
+            )),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_symlinked_folder_listed_with_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let cfg = config::parse(&format!(
+            "[destruction]\nfolders_to_remove = [{:?}, {:?}]\n",
+            format!("{}/", link.display()),
+            format!("{}/.", link.display())
+        ))
+        .unwrap();
+
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+
+        let target = std::fs::canonicalize(&vault).unwrap();
+        let start = format!(
+            "folders_to_remove lists {}, a symlink to {}:",
+            link.display(),
+            target.display()
+        );
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.starts_with(&start)).collect();
+        assert_eq!(symlink_lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
+    fn test_folder_warnings_skip_a_path_or_parent_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(folder_warnings(&[missing.clone(), missing.join("vault")]).is_empty());
+    }
+
+    /// A folder in a directory the user owns is the usual config: it is
+    /// warned about and still loads.
+    #[test]
+    fn test_a_folder_in_a_users_directory_loads_with_a_warning() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let toml = format!(
+            "[destruction]\nfolders_to_remove = [{:?}]\n",
+            vault.display().to_string()
+        );
+        let cfg = config::parse(&toml).unwrap();
+        assert_eq!(cfg.destruction.folders_to_remove, vec![vault.clone()]);
+
+        warn_folders_to_remove(&cfg);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with(&format!(
+                    "{}, which holds {} from folders_to_remove, can be written by somebody other than root (its owner is uid",
+                    dir.path().display(),
+                    vault.display()
+                )),
+                "{lines:?}"
+            );
+        }
     }
 }
