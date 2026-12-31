@@ -2080,18 +2080,18 @@ fn warn_short_inhibit_delay(cfg: &config::Config) {
     let _ = cfg;
 }
 
-/// The warning for a logind delay limit of `limit_usec` microseconds, shorter
-/// than a kill deadline of `deadline_secs`. None when the limit is long
-/// enough, or the deadline is off.
+/// The warning for a logind delay limit of `limit_usec` microseconds, less
+/// than a kill deadline of `deadline_secs` plus 5 seconds. None when the limit
+/// is long enough, or the deadline is off.
 #[cfg(any(target_os = "linux", test))]
 fn inhibit_delay_warning(limit_usec: u64, deadline_secs: u64) -> Option<String> {
-    if deadline_secs == 0 || limit_usec >= deadline_secs.saturating_mul(1_000_000) {
+    let recommended_secs = deadline_secs.saturating_add(5);
+    if deadline_secs == 0 || limit_usec >= recommended_secs.saturating_mul(1_000_000) {
         return None;
     }
-    let recommended_secs = deadline_secs.saturating_add(5);
     Some(format!(
-        "logind's InhibitDelayMaxSec is {:.1}s, shorter than the kill deadline of {deadline_secs}s: \
-         a kill that starts as the machine goes to sleep may be frozen halfway. \
+        "logind's InhibitDelayMaxSec is {:.1}s, less than the kill deadline of {deadline_secs}s plus 5 seconds: \
+         a kill that starts as the machine goes to sleep may be frozen before the machine is off. \
          Raise InhibitDelayMaxSec in logind.conf to at least {recommended_secs}",
         limit_usec as f64 / 1e6
     ))
@@ -5937,13 +5937,26 @@ mod tests {
     }
 
     #[test]
-    fn test_inhibit_delay_warning_only_below_the_deadline() {
-        let warning = inhibit_delay_warning(5_000_000, 30).expect("5 s is below 30 s");
-        assert!(warning.contains("5.0s"), "{warning}");
-        assert!(warning.contains("kill deadline of 30s"), "{warning}");
-        assert!(warning.contains("at least 35"), "{warning}");
-        assert!(inhibit_delay_warning(29_999_999, 30).is_some());
-        assert_eq!(inhibit_delay_warning(30_000_000, 30), None);
+    fn test_inhibit_delay_warning_below_deadline_plus_five_seconds() {
+        for (limit_usec, shown) in [
+            (5_000_000, "5.0s"),
+            (29_999_999, "30.0s"),
+            (30_000_000, "30.0s"),
+            (34_999_999, "35.0s"),
+        ] {
+            let warning = inhibit_delay_warning(limit_usec, 30);
+            assert!(
+                warning.is_some(),
+                "{limit_usec} us must warn for a deadline of 30 s"
+            );
+            let warning = warning.unwrap();
+            assert!(warning.contains(shown), "{warning}");
+            assert!(
+                warning.contains("kill deadline of 30s plus 5 seconds"),
+                "{warning}"
+            );
+            assert!(warning.contains("at least 35"), "{warning}");
+        }
         assert_eq!(inhibit_delay_warning(35_000_000, 30), None);
         assert_eq!(
             inhibit_delay_warning(0, 0),

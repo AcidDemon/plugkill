@@ -125,12 +125,14 @@ first or last in its section: two entries added there conflict. -->
   `services.logind.settings.Login.InhibitDelayMaxSec` to `deadline_secs`
   plus 5, 35 by default, with `lib.mkDefault`, so that such a kill runs to
   its end before the machine sleeps. Off NixOS, set `InhibitDelayMaxSec` to
-  at least `deadline_secs` in `/etc/systemd/logind.conf.d/plugkill.conf`,
-  as the README shows. logind takes the new value at the next boot. The
-  limit applies to the delay inhibitors of every program, at a shutdown as
-  well as at a suspend, so a slow program can then hold either that long.
-  plugkill warns at start and on reload while logind's limit is shorter
-  than `deadline_secs`.
+  at least `deadline_secs` plus 5 in
+  `/etc/systemd/logind.conf.d/plugkill.conf`, as the README shows.
+  logind takes the new value at the next boot, or at once with
+  `systemctl reload systemd-logind`. The limit applies to the delay
+  inhibitors of every program, at a shutdown as well as at a suspend, so
+  a slow program can then hold either that long. plugkill warns at start
+  and on reload while logind's limit is shorter than `deadline_secs`
+  plus 5 seconds.
 - An entry of `[pci] ignore` that is a full selector, `0000:01:00.0` on
   Linux or `pci0:1:0:0` on FreeBSD, matches only that device. Before, it
   matched every selector that contains it, so `0000:01:00.0` also hid
@@ -486,8 +488,9 @@ first or last in its section: two entries added there conflict. -->
   outage logs at warning, later failures at debug, and the first success
   after a failure logs that it holds one again. At start plugkill asks
   for the inhibitor before reading `InhibitDelayMaxSec` for the warning,
-  so a slow logind no longer delays the request, and the warning names
-  `deadline_secs` plus 5 seconds, the value the NixOS module sets.
+  so a slow logind no longer delays the request. The warning now comes
+  below `deadline_secs` plus 5 seconds, where it came below
+  `deadline_secs`, and names that value, which the NixOS module sets.
 - A logind or, on FreeBSD, a `pciconf` that does not answer no longer
   holds the poll loop: plugkill gives up on it after 2 seconds.
 - The swap wipe keeps a swap file and its size. On Linux `swap_device` can
