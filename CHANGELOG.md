@@ -197,7 +197,9 @@ first or last in its section: two entries added there conflict. -->
   suspend off. After a resume plugkill checks at once. A network link that
   goes down after the suspend signal gets its whole `grace_secs` from the
   resume, where it used to run out during the sleep and kill at the resume.
-  It starts again once: a second suspend before the link is back kills.
+  It starts again once: a second suspend before the link is back kills. If
+  the state cannot be written when a network grace period that waited for
+  the end of a suspend starts again, it fires instead.
 - Linux: a kill that has started blocks sleep. With `watch_lid` on, a kill
   that starts on the way to sleep has logind's `InhibitDelayMaxSec` before
   the machine sleeps, 5 seconds by default and `deadline_secs` plus 5 under
