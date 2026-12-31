@@ -1111,6 +1111,7 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
     } else {
         info!("received exit signal, shutting down gracefully");
     }
+    st.stopping = true;
     st.remove_saved();
     drop(st);
     socket::cleanup_socket(socket_path);
@@ -8293,6 +8294,28 @@ mod tests {
 
         let kill = on_disk(dir.path(), uid).kill.expect("the record stays");
         assert_eq!(kill.reason(), "peer lost power");
+    }
+
+    /// No poll follows a deliberate stop, so a kill that comes in after it
+    /// is refused, queues nothing and writes no record. The relay powers the
+    /// machine off on the refusal.
+    #[test]
+    fn test_a_kill_that_comes_in_after_a_deliberate_stop_is_refused() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let cfg = Arc::new(RwLock::new(config::Config::default()));
+
+        stop_patrol(&dir.path().join("plugkill.sock"), &state);
+        let resp = socket::handle_kill(&state, &cfg, "peer lost power", Some(0));
+
+        assert!(!resp.ok, "a stopping daemon accepted a kill");
+        assert!(resp.error.unwrap().contains("stopping"));
+        assert_eq!(state.lock().unwrap().kill_pending, None);
+        let start_record = dir.path().join(plugkill_core::persist::START_FILE_NAME);
+        assert!(
+            !start_record.exists(),
+            "a record was written after the stop"
+        );
     }
 
     /// A kill a peer sent and the daemon accepted, and a daemon that dies

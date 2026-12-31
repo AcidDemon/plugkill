@@ -1624,9 +1624,9 @@ fn handle_revoke_all(state: &Arc<Mutex<DaemonState>>, peer_uid: Option<u32>) -> 
 /// violation does. A kill in the start record runs for real even when a
 /// reload switches dry run on before the poll.
 ///
-/// Refuses in two cases, both of which make the relay fall back to a direct
+/// Refuses in three cases, all of which make the relay fall back to a direct
 /// poweroff rather than leaving the request silently unhonored:
-/// non-root peers, and learn mode.
+/// non-root peers, a daemon that is stopping, and learn mode.
 pub(crate) fn handle_kill(
     state: &Arc<Mutex<DaemonState>>,
     config: &Arc<RwLock<Config>>,
@@ -1643,6 +1643,13 @@ pub(crate) fn handle_kill(
     // Before the state lock: the lock order is config, baselines, state.
     let dry_run = config.read().unwrap().general.dry_run;
     let mut st = state.lock().unwrap();
+
+    // No poll follows a deliberate stop, and the start record is no longer
+    // written, so an accepted kill would never run.
+    if st.stopping {
+        error!("refused the kill because the daemon is stopping: {reason}");
+        return Response::err("daemon is stopping, refusing remote kill");
+    }
 
     // Learn mode does not suppress a peer's kill. Unlike a local violation it
     // carries no uncalibrated-baseline false-positive risk, and swallowing it
@@ -3237,6 +3244,22 @@ mod tests {
             s.violations_logged, 1,
             "the refused kill must still be recorded locally"
         );
+    }
+
+    /// A stopping daemon refuses a kill, and a caller that is not root is
+    /// told only that it is not root.
+    #[test]
+    fn test_handle_kill_refused_while_stopping_after_the_authorization() {
+        let st = state();
+        st.lock().unwrap().stopping = true;
+
+        let not_root = handle_kill(&st, &default_config(), "test", Some(1000));
+        let root = handle_kill(&st, &default_config(), "test", Some(0));
+
+        assert!(not_root.error.unwrap().contains("root"));
+        assert!(!root.ok);
+        assert!(root.error.unwrap().contains("stopping"));
+        assert!(st.lock().unwrap().kill_pending.is_none());
     }
 
     /// The relay used to poll `status` and read a learn-mode violation seen
