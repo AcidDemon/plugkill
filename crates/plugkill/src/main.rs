@@ -6533,11 +6533,17 @@ mod tests {
     fn test_a_real_kill_logs_the_violation_only_after_arming_the_deadline() {
         const NAME: &str =
             "tests::test_a_real_kill_logs_the_violation_only_after_arming_the_deadline";
-        if child_dir(NAME).is_some() {
+        if let Some(dir) = child_dir(NAME) {
             let deadline = Arc::new(kill::Deadline::start(&UNWIND_POWER_OFF).unwrap());
             let records = install_recording_log(Some(Arc::clone(&deadline)));
             let mut cfg = config::Config::default();
+            cfg.general.log_file = dir.join("plugkill.log");
             cfg.destruction.do_sync = false;
+            assert!(cfg.destruction.files_to_remove.is_empty());
+            assert!(cfg.destruction.folders_to_remove.is_empty());
+            assert!(cfg.commands.kill_commands.is_empty());
+            assert!(!cfg.destruction.melt_self);
+            assert!(!cfg.destruction.do_wipe_swap);
             let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
             let description = "USB VIOLATION: test stick removed";
 
@@ -6552,7 +6558,7 @@ mod tests {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 kill::execute_kill_sequence(
                     &cfg,
-                    std::path::Path::new("/nonexistent/config.toml"),
+                    &dir.join("config.toml"),
                     description,
                     &UNWIND_POWER_OFF,
                     &|| (),
@@ -6562,17 +6568,16 @@ mod tests {
             assert!(out.is_err(), "the fake power-off must stop the sequence");
 
             let records = records.lock().unwrap();
+            assert!(
+                records.iter().all(|r| r.armed == Some(true)),
+                "a log line was written before the deadline was armed: {records:?}"
+            );
             let violations: Vec<_> = records
                 .iter()
                 .filter(|r| r.message.contains(description))
                 .collect();
             assert_eq!(violations.len(), 1, "{records:?}");
             assert_eq!(violations[0].level, log::Level::Error, "{records:?}");
-            assert_eq!(
-                violations[0].armed,
-                Some(true),
-                "the violation line was written before the deadline was armed"
-            );
             return;
         }
 
@@ -6611,6 +6616,60 @@ mod tests {
                 )],
                 "{records:?}"
             );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// A hold refused at the first resend and accepted at the second logs the
+    /// warning once before the pause, then success.
+    #[test]
+    fn test_a_hold_refused_at_the_first_resend_logs_the_warning_once() {
+        const NAME: &str = "tests::test_a_hold_refused_at_the_first_resend_logs_the_warning_once";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let refused = || std::io::Error::from(std::io::ErrorKind::WouldBlock);
+            let reason = refused().to_string();
+            let mut holds = 0;
+            let (pause_tx, pause_rx) = std::sync::mpsc::channel::<()>();
+            let thread = hold_watchdog_for_kill(
+                false,
+                |_| Err(refused()),
+                move |message| {
+                    if message != WATCHDOG_HOLD_FOR_KILL {
+                        return Ok(());
+                    }
+                    holds += 1;
+                    if holds == 1 { Err(refused()) } else { Ok(()) }
+                },
+                move || pause_tx.send(()).unwrap(),
+            )
+            .expect("a refused hold must start the retry thread");
+            thread.join().unwrap();
+
+            let records = records.lock().unwrap();
+            let messages: Vec<_> = records
+                .iter()
+                .map(|r| (r.level, r.message.as_str()))
+                .collect();
+            let warning =
+                format!("cannot extend the systemd watchdog for the kill: {reason}, retrying");
+            assert_eq!(
+                messages,
+                [
+                    (log::Level::Warn, warning.as_str()),
+                    (
+                        log::Level::Info,
+                        "the systemd watchdog is extended for the kill"
+                    ),
+                ],
+                "{records:?}"
+            );
+            assert_eq!(pause_rx.iter().count(), 1);
             return;
         }
 
