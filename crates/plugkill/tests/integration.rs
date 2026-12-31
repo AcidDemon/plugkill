@@ -580,6 +580,48 @@ fn test_the_freebsd_start_loads_no_state_it_could_not_remove() {
     }
 }
 
+/// A start through the FreeBSD script removes the start record only at
+/// boot, when /etc/rc sets `autoboot` to yes, or to no when it comes up from
+/// single user. A start by hand keeps the record and goes on with its kill.
+/// Runs the script's own `plugkill_precmd` on a temporary state directory.
+#[test]
+fn test_the_freebsd_start_removes_the_start_record_at_boot_only() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rc = fs::read_to_string(root.join("freebsd/rc.d/plugkill")).unwrap();
+    let start = rc.find("plugkill_precmd() {").unwrap();
+    let precmd = &rc[start..start + rc[start..].find("\n}\n").unwrap() + 2];
+    let keeps_the_record = |autoboot: Option<&str>| {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("state.json"), "{}").unwrap();
+        fs::write(dir.path().join("starts"), "kill").unwrap();
+        let autoboot = autoboot.map_or(String::new(), |a| format!("autoboot={a}\n"));
+        let script = format!(
+            "warn() {{ :; }}\ninstall() {{ return 0; }}\n{autoboot}state_dir='{}'\n\
+             command_args=plugkill\nrc_flags=\n{precmd}\n\
+             plugkill_precmd\nprintf '%s' \"$command_args\"",
+            dir.path().display()
+        );
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env_remove("autoboot")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let args = String::from_utf8(out.stdout).unwrap();
+        assert!(!args.contains("--state-dir"), "{args}");
+        assert!(!dir.path().join("state.json").exists());
+        dir.path().join("starts").exists()
+    };
+
+    assert!(!keeps_the_record(Some("yes")), "an autoboot kept it");
+    assert!(
+        !keeps_the_record(Some("no")),
+        "a boot from single user kept it"
+    );
+    assert!(keeps_the_record(None), "a start by hand removed it");
+}
+
 #[test]
 fn test_readme_general_block_matches_default_config() {
     let output = Command::cargo_bin("plugkill")

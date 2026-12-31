@@ -16,7 +16,10 @@
 # The daemon saves its state in /var/run/plugkill-state, so a restart by
 # daemon(8) after a crash picks up where it left off. That restart does not
 # run this script. A start through this script is a deliberate one and
-# begins with a fresh baseline, so it removes the saved state first.
+# begins with a fresh baseline, so it removes the state file first. The
+# start record in /var/run/plugkill-state/starts is removed only at boot: a
+# start or restart by hand keeps it, and goes on with a kill it holds. To
+# call that kill off, remove the file before the next start.
 
 . /etc/rc.subr
 
@@ -48,10 +51,18 @@ plugkill_precmd() {
     rc_flags=""
     install -d -m 0700 -o root -g wheel "${state_dir}" ||
         warn "cannot make ${state_dir}, plugkill runs without a saved state"
+    # FreeBSD has no boot ID, so only this removal keeps a start record from
+    # an earlier boot away from the daemon. /etc/rc sets autoboot at boot,
+    # also when it comes up from single user; service(8) clears the
+    # environment, so a start by hand sees it empty.
+    saved="${state_dir}/state.json"
+    if [ -n "${autoboot}" ]; then
+        saved="${saved} ${state_dir}/starts"
+    fi
     # A state that cannot be removed must not be loaded: point the daemon at
     # a directory that fails its check, so it loads and saves nothing.
     # A second --state-dir would stop the daemon from starting at all.
-    if ! rm -f "${state_dir}/state.json" "${state_dir}/starts"; then
+    if ! rm -f ${saved}; then
         warn "cannot remove the saved state in ${state_dir}, plugkill runs without a saved state"
         case " ${command_args} " in
         *" --state-dir "* | *" --state-dir="*) ;;

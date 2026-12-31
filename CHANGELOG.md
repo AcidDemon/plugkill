@@ -75,6 +75,11 @@ first or last in its section: two entries added there conflict. -->
   compares against the saved baselines, so that change is a violation.
   Allowances, a pairing window, disarm, the mode and a running grace
   period carry over a crash too. On FreeBSD the display baseline does not.
+- On FreeBSD the rc script removes the record of a started kill only at
+  boot. `service plugkill start` and `service plugkill restart` keep it
+  and go on with the kill, as a start under systemd does. To call the
+  kill off, remove `/var/run/plugkill-state/starts` after the stop and
+  before the next start.
 - A kill goes on at the next start when the daemon dies during it, by
   SIGKILL or by a crash that is not a panic, whatever the config and the
   command line say now. Its deadline counts from the recorded start, and
