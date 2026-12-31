@@ -138,7 +138,7 @@ A reload applies:
 A reload does not:
 
 - Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. A baseline of battery, or closed, is kept, since the check already waits on it. Use `--disarm` and then `--arm` to take the baselines again
-- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Disarm before such a change and re-arm once the reload has been applied: `--disarm`, the change, `--reload`, `--arm`
+- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Make such a change while disarmed: `--disarm` for longer than the change takes, the change, `--reload`, and `--arm` once the daemon log says `configuration reloaded successfully`. The daemon applies a reload at its next poll, and a re-arm before that, by `--arm` or by the disarm running out, takes the baselines under the old filters
 - Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--disarm` and then `--arm` for that
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
 - Change the control socket path, which comes from `--socket` and has no config key
