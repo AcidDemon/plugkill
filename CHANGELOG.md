@@ -132,6 +132,13 @@ change between minor versions, and any such change is listed here.
   while the queue is half full. The power-off command of plugkill-relay
   gets the same, with `/dev/null` as standard input, and is killed after
   5 seconds; before, the relay waited for it without a limit.
+- A real kill logs the violation's description once, in
+  `KILL SEQUENCE INITIATED: ...` at error, after the kill deadline is
+  armed. Before, the description had a line of its own at error, and
+  `KILL SEQUENCE INITIATED: ...` followed at info. A journal alert or
+  filter that looks for `KILL SEQUENCE INITIATED` at info, or for the line
+  that held only the description, has to change. A filter on the description
+  at error still matches. Learning mode and a dry run log as before.
 - A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
   is in, and a kill that pass starts runs to its end. A second signal ends
   the daemon at once, unless a kill has started. Stopping while armed logs
@@ -212,19 +219,19 @@ change between minor versions, and any such change is listed here.
   reload that lowers protection logs a warning for each such change, such
   as `reload switched dry_run on`, `reload stopped watching USB` or
   `reload switched the kill deadline off`.
-- NixOS module: the plugkill unit has `Restart=always`, a watchdog of 30
-  seconds, 120 s to stop and `LimitCORE=0`, is exempt from the OOM killer,
-  and lets plugkill lock its memory. It puts `swapoff` and `dd` on the
-  unit's `PATH` for `do_wipe_swap`. A destruction path that does not exist
-  no longer keeps the unit from starting. The build fails when
-  `services.plugkill.settings.destruction` names a path under `/tmp` or
-  `/var/tmp`: the unit has its own `/tmp`, so plugkill would shred its
-  empty copy and leave the real file. Move such paths elsewhere.
+- NixOS module: the plugkill unit has `Restart=always`, a watchdog of
+  `deadline_secs` plus 30 seconds, 120 s to stop and `LimitCORE=0`, is
+  exempt from the OOM killer, and lets plugkill lock its memory. It puts
+  `swapoff` and `dd` on the unit's `PATH` for `do_wipe_swap`. A destruction
+  path that does not exist no longer keeps the unit from starting. The build
+  fails when `services.plugkill.settings.destruction` names a path under
+  `/tmp` or `/var/tmp`: the unit has its own `/tmp`, so plugkill would shred
+  its empty copy and leave the real file. Move such paths elsewhere.
 - plugkill locks its memory at start, which it can do only when
   `LimitMEMLOCK` is unlimited. Otherwise it logs a warning and runs on
   without the lock, and the kill path may be paged out. Off NixOS, copy the
   new lines of the example unit in the README into your unit:
-  `Restart=always`, `WatchdogSec=30` with `NotifyAccess=main` and
+  `Restart=always`, `WatchdogSec=60` with `NotifyAccess=main` and
   `WatchdogSignal=SIGKILL`, `LimitCORE=0`, `TimeoutStopSec=120`,
   `OOMScoreAdjust=-1000`, `LimitNOFILE=4096` and `LimitMEMLOCK=infinity`.
 - Under systemd, plugkill pings the watchdog on every round of its poll
@@ -233,7 +240,10 @@ change between minor versions, and any such change is listed here.
   at most. When a kill starts, plugkill moves the watchdog's limit a day
   out, so that the watchdog does not end the kill. When that message does
   not go through at once, the kill starts all the same, and a thread sends
-  it again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
+  it again until it is taken. Until then the watchdog counts from the last
+  ping, so `WatchdogSec` has to be at least 30 s above `deadline_secs`, or
+  it can restart the daemon before the deadline powers the machine off. The
+  NixOS module sets it that way. plugkill takes `NOTIFY_SOCKET` out of its
   environment at start, so the kill commands and the other programs it
   starts do not get it.
 - FreeBSD rc scripts: the output of plugkill and plugkill-relay goes to
