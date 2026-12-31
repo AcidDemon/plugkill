@@ -107,6 +107,11 @@ pub struct DaemonState {
     pub power_trigger_once_fired: bool,
     /// When network link went down (for grace period tracking).
     pub network_link_down_at: Option<BootInstant>,
+    /// The suspend count when the network grace started or started again.
+    pub network_down_suspends: u64,
+    /// The network grace started while suspending and waits for the end of
+    /// that suspend to start again.
+    pub network_down_held: bool,
     /// When lid was closed (for grace period tracking).
     pub lid_close_at: Option<BootInstant>,
     /// Set only while the power checker holds back a violation for
@@ -146,6 +151,8 @@ impl DaemonState {
             power_unplug_at: None,
             power_trigger_once_fired: false,
             network_link_down_at: None,
+            network_down_suspends: 0,
+            network_down_held: false,
             lid_close_at: None,
             power_grace: None,
             network_grace: None,
@@ -161,6 +168,13 @@ impl DaemonState {
     #[cfg(test)]
     pub fn new_for_test(mode: DaemonMode) -> Self {
         Self::new(mode, PathBuf::new())
+    }
+
+    /// Forget a link that went down, with its suspend count and its mark.
+    pub fn clear_network_down(&mut self) {
+        self.network_link_down_at = None;
+        self.network_down_suspends = 0;
+        self.network_down_held = false;
     }
 
     /// Record a violation at the head of the history, dropping the oldest past

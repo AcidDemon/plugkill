@@ -6,7 +6,7 @@ use clap::Parser;
 use daemon_state::{DaemonState, Grace, Mutex, RwLock, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
-use plugkill_core::clock::BootInstant;
+use plugkill_core::clock::{BootInstant, SleepClocks};
 use plugkill_core::config::{
     self, DisplayPolicy, LidPolicy, NetworkPolicy, PciPolicy, PowerPolicy,
 };
@@ -748,13 +748,20 @@ fn main() {
     let wake = Arc::new(PollWake::default());
     lid::watch_sleep({
         let wake = Arc::clone(&wake);
-        move |going_to_sleep| {
-            if going_to_sleep {
-                info!("the system is going to sleep, a running grace period ends now");
-            } else {
-                info!("the system has resumed, checking now");
+        move |event| match event {
+            lid::SleepEvent::PrepareForSleep(going_to_sleep) => {
+                if going_to_sleep {
+                    info!("the system is going to sleep, a running grace period ends now");
+                } else {
+                    info!("the system has resumed, checking now");
+                }
+                wake.on_prepare_for_sleep(going_to_sleep);
             }
-            wake.on_prepare_for_sleep(going_to_sleep);
+            lid::SleepEvent::Lost => {
+                if wake.on_watch_lost() {
+                    info!("lost track of logind during a suspend, the suspend counts as over");
+                }
+            }
         }
     });
 
@@ -905,6 +912,9 @@ fn main() {
         // below with none of them held.
         let going_to_sleep = wake.take_going_to_sleep();
         let resumed = wake.take_resumed();
+        // Also on a pass that skips the checks, so a sleep is seen whenever
+        // it happens.
+        let suspends = wake.suspends(SleepClocks::now());
         let watch_lid = config_arc.read().unwrap().general.watch_lid;
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
@@ -932,13 +942,8 @@ fn main() {
                         .map(|d| Violation::event("power", d))
                     })
                     .or_else(|| {
-                        check_network_violation(
-                            &config_arc,
-                            &baselines,
-                            &daemon_state,
-                            going_to_sleep,
-                        )
-                        .map(|d| Violation::event("network", d))
+                        check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
+                            .map(|d| Violation::event("network", d))
                     })
                     .or_else(|| {
                         check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
@@ -1207,7 +1212,8 @@ fn poll_action(remote_kill: Option<String>, is_armed: bool) -> PollAction {
 /// How the suspend watch reaches the poll loop. A suspend or a resume cuts
 /// the loop's wait short. A suspend also makes the next check end every
 /// grace that is already counting down, and a lid grace that would start
-/// on that check, since no countdown can run while the machine sleeps.
+/// on that check, since no countdown can run while the machine sleeps. The
+/// network checker gets the suspend count instead of the one-check flag.
 #[derive(Default)]
 struct PollWake {
     state: std::sync::Mutex<WakeState>,
@@ -1217,11 +1223,49 @@ struct PollWake {
 #[derive(Default)]
 struct WakeState {
     woken: bool,
-    going_to_sleep: bool,
+    /// logind's `PrepareForSleep(true)` signals so far.
+    suspends: u64,
+    /// `suspends` at the last `take_going_to_sleep`.
+    suspends_taken: u64,
+    /// The suspend that is running, if one is. Its number is `suspends`.
+    suspend: Option<RunningSuspend>,
     resumed: bool,
     /// Lets a test send its event only once the waiter is parked.
     #[cfg(test)]
     waiting: bool,
+}
+
+/// The clock readings a running suspend is measured against.
+#[derive(Debug, Clone, Copy)]
+struct RunningSuspend {
+    /// The monotonic clock at the first `true` of this suspend.
+    awake_at_first_signal: Duration,
+    /// The boot clock's lead on the monotonic clock at the latest `true`.
+    slept_at_signal: Duration,
+}
+
+/// How long a suspend may run awake before it counts as over, for a suspend
+/// that is announced and never happens.
+const SUSPEND_AWAKE_LIMIT: Duration = Duration::from_secs(300);
+
+/// A growth of the boot clock's lead above this is a sleep.
+const SLEEP_SEEN_ABOVE: Duration = Duration::from_secs(1);
+
+/// What the network checker needs to know about suspends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Suspends {
+    /// logind's `PrepareForSleep(true)` signals so far.
+    count: u64,
+    /// Whether suspend number `count` is still running.
+    running: bool,
+}
+
+/// Whether a suspend has ended by the clocks: the machine has slept since
+/// the signal, or it has been awake for `SUSPEND_AWAKE_LIMIT` since the
+/// first signal.
+fn suspend_over(suspend: RunningSuspend, now: SleepClocks) -> bool {
+    now.slept.saturating_sub(suspend.slept_at_signal) > SLEEP_SEEN_ABOVE
+        || now.awake.saturating_sub(suspend.awake_at_first_signal) >= SUSPEND_AWAKE_LIMIT
 }
 
 impl PollWake {
@@ -1229,11 +1273,42 @@ impl PollWake {
     /// A resume leaves the flag set when no check took it before the machine
     /// slept, so the first check after the resume still sees the suspend.
     fn on_prepare_for_sleep(&self, going_to_sleep: bool) {
+        self.on_prepare_for_sleep_at(going_to_sleep, SleepClocks::now());
+    }
+
+    fn on_prepare_for_sleep_at(&self, going_to_sleep: bool, clocks: SleepClocks) {
         let mut st = self.lock();
         st.woken = true;
-        st.going_to_sleep |= going_to_sleep;
+        if going_to_sleep {
+            st.suspends += 1;
+            st.suspend = Some(RunningSuspend {
+                awake_at_first_signal: st.suspend.map_or(clocks.awake, |s| s.awake_at_first_signal),
+                slept_at_signal: clocks.slept,
+            });
+        } else {
+            st.suspend = None;
+        }
         st.resumed |= !going_to_sleep;
         self.woken.notify_all();
+    }
+
+    /// The suspend watch may have missed a signal. A running suspend ends;
+    /// true if there was one.
+    fn on_watch_lost(&self) -> bool {
+        self.lock().suspend.take().is_some()
+    }
+
+    /// The suspend count, and whether that suspend is still running at
+    /// `clocks`. A suspend that the clocks show over ends here.
+    fn suspends(&self, clocks: SleepClocks) -> Suspends {
+        let mut st = self.lock();
+        if st.suspend.is_some_and(|s| suspend_over(s, clocks)) {
+            st.suspend = None;
+        }
+        Suspends {
+            count: st.suspends,
+            running: st.suspend.is_some(),
+        }
     }
 
     /// Wait until `timeout` has passed or an event has come since the last
@@ -1257,10 +1332,12 @@ impl PollWake {
     }
 
     /// Whether the machine is about to sleep. True for one check per
-    /// suspend: a power or network grace that starts after it counts down
-    /// as usual.
+    /// suspend: a power grace that starts after it counts down as usual.
     fn take_going_to_sleep(&self) -> bool {
-        std::mem::take(&mut self.lock().going_to_sleep)
+        let mut st = self.lock();
+        let moved = st.suspends != st.suspends_taken;
+        st.suspends_taken = st.suspends;
+        moved
     }
 
     /// Whether the machine has resumed since the last call.
@@ -1970,7 +2047,7 @@ fn check_network_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
-    going_to_sleep: bool,
+    suspends: Suspends,
 ) -> Option<String> {
     check_network_violation_with(
         network::enumerate_interfaces,
@@ -1978,7 +2055,7 @@ fn check_network_violation(
         baselines,
         daemon_state,
         BootInstant::now,
-        going_to_sleep,
+        suspends,
     )
 }
 
@@ -1991,7 +2068,7 @@ fn check_network_violation_with(
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     clock: impl Fn() -> BootInstant,
-    going_to_sleep: bool,
+    suspends: Suspends,
 ) -> Option<String> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_network {
@@ -2024,7 +2101,7 @@ fn check_network_violation_with(
             let mut st = daemon_state.lock().unwrap();
             if st.network_link_down_at.is_some() {
                 info!("network link restored during grace period");
-                st.network_link_down_at = None;
+                st.clear_network_down();
             }
             st.network_grace = None;
             return None;
@@ -2053,20 +2130,46 @@ fn check_network_violation_with(
         let reason = format!("link down on {}", change.interface);
         match st.network_link_down_at {
             None => {
+                st.network_link_down_at = Some(now);
+                st.network_down_suspends = suspends.count;
+                st.network_down_held = suspends.running;
+                if suspends.running {
+                    info!(
+                        "network link down on {} while suspending, grace period ({}s) starts when the suspend is over",
+                        change.interface, cfg.network.grace_secs
+                    );
+                    st.network_grace = None;
+                    return None;
+                }
                 info!(
                     "network link down on {}, grace period started ({}s)",
                     change.interface, cfg.network.grace_secs
                 );
-                st.network_link_down_at = Some(now);
                 if let Some(until) = grace_until(now, grace, now) {
                     st.network_grace = Some(Grace { until, reason });
                     return None;
                 }
             }
             Some(down_time) => {
-                if !ends_for_sleep(going_to_sleep, &st.network_grace)
-                    && let Some(until) = grace_until(down_time, grace, now)
-                {
+                // A suspend signal since the grace started or started again
+                // ends it, held or not.
+                let suspended = suspends.count != st.network_down_suspends;
+                if st.network_down_held && !suspended {
+                    if suspends.running {
+                        st.network_grace = None;
+                        return None;
+                    }
+                    st.network_link_down_at = Some(now);
+                    st.network_down_held = false;
+                    info!(
+                        "the suspend is over, network grace period on {} starts again ({}s)",
+                        change.interface, cfg.network.grace_secs
+                    );
+                    if let Some(until) = grace_until(now, grace, now) {
+                        st.network_grace = Some(Grace { until, reason });
+                        return None;
+                    }
+                } else if !suspended && let Some(until) = grace_until(down_time, grace, now) {
                     st.network_grace = Some(Grace { until, reason });
                     return None;
                 }
@@ -2074,6 +2177,7 @@ fn check_network_violation_with(
         }
     } else if st.network_link_down_at.is_none() {
         st.network_link_down_at = Some(clock());
+        st.network_down_suspends = suspends.count;
     }
     st.network_grace = None;
 
@@ -2573,7 +2677,7 @@ fn capture_baselines_with(
         warn_network_baseline(&snapshot, &cfg.network.interfaces);
         bl.network = Some(snapshot);
         let mut st = daemon_state.lock().unwrap();
-        st.network_link_down_at = None;
+        st.clear_network_down();
         st.network_grace = None;
     }
     if cfg.general.watch_lid && !(only_missing && bl.lid.is_some()) {
@@ -3903,7 +4007,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
-            false,
+            Suspends::default(),
         );
         assert_eq!(fired, None, "the grace period holds the kill back");
         assert!(state.lock().unwrap().network_grace.is_some());
@@ -3914,7 +4018,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
-            false,
+            Suspends::default(),
         );
         assert_eq!(fired, None);
         let st = state.lock().unwrap();
@@ -3930,7 +4034,7 @@ mod tests {
             &baselines,
             &state,
             BootInstant::now,
-            false,
+            Suspends::default(),
         );
         assert_eq!(fired, None);
         assert!(
@@ -3958,7 +4062,7 @@ mod tests {
             &baselines,
             &state,
             move || after(t0, 61),
-            false,
+            Suspends::default(),
         );
 
         assert!(fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
@@ -4175,36 +4279,16 @@ mod tests {
                 &baselines,
                 &state,
                 move || now,
-                going_to_sleep,
+                // The first suspend signal, and that suspend is running.
+                Suspends {
+                    count: u64::from(going_to_sleep),
+                    running: going_to_sleep,
+                },
             )
         };
         assert_eq!(check(t0, false), None);
         assert!(state.lock().unwrap().network_grace.is_some());
         assert!(check(after(t0, 1), true).is_some_and(|d| d.starts_with("NETWORK VIOLATION")));
-    }
-
-    /// Only a countdown that was already running ends. A link that goes
-    /// down after the event, as network managers do before a suspend,
-    /// starts its grace as usual.
-    #[test]
-    fn test_a_grace_that_starts_on_the_sleep_check_counts_down() {
-        let mut cfg = config::Config::default();
-        cfg.general.watch_network = true;
-        cfg.network.policy = NetworkPolicy::Kill;
-        cfg.network.grace_secs = 60;
-        let (config, baselines, state) =
-            grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
-
-        let fired = check_network_violation_with(
-            |_| net(&[("eth0", "down")]),
-            &config,
-            &baselines,
-            &state,
-            BootInstant::now,
-            true,
-        );
-        assert_eq!(fired, None);
-        assert!(state.lock().unwrap().network_grace.is_some());
     }
 
     #[test]
@@ -4222,6 +4306,325 @@ mod tests {
             "no check took the flag before the resume"
         );
         assert!(!wake.take_going_to_sleep());
+    }
+
+    /// Clock readings: `awake` seconds on the monotonic clock, and the boot
+    /// clock `slept` seconds ahead of it.
+    fn at(awake: u64, slept: u64) -> SleepClocks {
+        SleepClocks {
+            awake: Duration::from_secs(awake),
+            slept: Duration::from_secs(slept),
+        }
+    }
+
+    /// A watched network link with `[network] policy = "kill"`, and a suspend
+    /// watch fed with clock readings. The boot clock of a check is `t0` plus
+    /// both readings.
+    struct SuspendRig {
+        config: Arc<RwLock<config::Config>>,
+        baselines: Arc<RwLock<Baselines>>,
+        state: Arc<Mutex<DaemonState>>,
+        wake: PollWake,
+        t0: BootInstant,
+    }
+
+    impl SuspendRig {
+        fn new(grace_secs: u64) -> Self {
+            let mut cfg = config::Config::default();
+            cfg.general.watch_network = true;
+            cfg.network.policy = NetworkPolicy::Kill;
+            cfg.network.grace_secs = grace_secs;
+            let (config, baselines, state) =
+                grace_fixture(cfg, |bl| bl.network = Some(net(&[("eth0", "up")])));
+            Self {
+                config,
+                baselines,
+                state,
+                wake: PollWake::default(),
+                t0: BootInstant::now(),
+            }
+        }
+
+        fn signal(&self, going_to_sleep: bool, clocks: SleepClocks) {
+            self.wake.on_prepare_for_sleep_at(going_to_sleep, clocks);
+        }
+
+        fn boot(&self, clocks: SleepClocks) -> BootInstant {
+            self.t0.checked_add(clocks.awake + clocks.slept).unwrap()
+        }
+
+        /// One pass of the loop at `clocks` that finds eth0 `operstate`.
+        fn check(&self, operstate: &'static str, clocks: SleepClocks) -> Option<String> {
+            let now = self.boot(clocks);
+            check_network_violation_with(
+                move |_| net(&[("eth0", operstate)]),
+                &self.config,
+                &self.baselines,
+                &self.state,
+                move || now,
+                self.wake.suspends(clocks),
+            )
+        }
+
+        fn deadline(&self) -> Option<BootInstant> {
+            self.state
+                .lock()
+                .unwrap()
+                .network_grace
+                .as_ref()
+                .map(|g| g.until)
+        }
+
+        fn held(&self) -> bool {
+            self.state.lock().unwrap().network_down_held
+        }
+    }
+
+    fn is_network_violation(fired: Option<String>) -> bool {
+        fired.is_some_and(|d| d.starts_with("NETWORK VIOLATION"))
+    }
+
+    #[test]
+    fn test_suspend_over_on_a_sleep_of_more_than_a_second() {
+        let s = RunningSuspend {
+            awake_at_first_signal: Duration::from_secs(10),
+            slept_at_signal: Duration::from_secs(5),
+        };
+        assert!(!suspend_over(s, at(20, 6)), "1 s is not a sleep");
+        let just_over = SleepClocks {
+            awake: Duration::from_secs(20),
+            slept: Duration::new(6, 1),
+        };
+        assert!(suspend_over(s, just_over));
+        assert!(
+            !suspend_over(s, at(20, 0)),
+            "a lead that shrank is no sleep"
+        );
+    }
+
+    #[test]
+    fn test_suspend_over_after_300_seconds_awake() {
+        let s = RunningSuspend {
+            awake_at_first_signal: Duration::from_secs(10),
+            slept_at_signal: Duration::ZERO,
+        };
+        assert!(!suspend_over(s, at(309, 0)));
+        assert!(suspend_over(s, at(310, 0)));
+    }
+
+    #[test]
+    fn test_suspends_count_the_true_signals_only() {
+        let wake = PollWake::default();
+        assert_eq!(wake.suspends(at(0, 0)), Suspends::default());
+        wake.on_prepare_for_sleep_at(true, at(1, 0));
+        assert_eq!(
+            wake.suspends(at(2, 0)),
+            Suspends {
+                count: 1,
+                running: true
+            }
+        );
+        wake.on_prepare_for_sleep_at(false, at(3, 0));
+        assert_eq!(
+            wake.suspends(at(4, 0)),
+            Suspends {
+                count: 1,
+                running: false
+            }
+        );
+        wake.on_prepare_for_sleep_at(true, at(5, 0));
+        assert_eq!(
+            wake.suspends(at(6, 0)),
+            Suspends {
+                count: 2,
+                running: true
+            }
+        );
+    }
+
+    #[test]
+    fn test_a_lost_watch_ends_a_running_suspend() {
+        let wake = PollWake::default();
+        assert!(!wake.on_watch_lost(), "no suspend to end");
+        wake.on_prepare_for_sleep_at(true, at(1, 0));
+        assert!(wake.on_watch_lost());
+        assert!(!wake.suspends(at(2, 0)).running);
+        assert_eq!(wake.suspends(at(2, 0)).count, 1);
+    }
+
+    /// A link that goes down while suspending waits, past `grace_secs`, and
+    /// gets its whole grace period from the check that sees the resume.
+    #[test]
+    fn test_a_link_down_while_suspending_waits_and_starts_again_at_the_resume() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(rig.held());
+        assert_eq!(rig.deadline(), None, "status shows no countdown");
+
+        assert_eq!(rig.check("down", at(200, 0)), None, "past grace_secs");
+        assert!(rig.held());
+        assert_eq!(rig.deadline(), None);
+
+        rig.signal(false, at(201, 3600));
+        assert_eq!(rig.check("down", at(202, 3600)), None);
+        assert!(!rig.held());
+        assert_eq!(rig.deadline(), Some(after(rig.boot(at(202, 3600)), 60)));
+
+        assert_eq!(rig.check("down", at(261, 3600)), None);
+        assert!(is_network_violation(rig.check("down", at(262, 3600))));
+    }
+
+    /// C5: the clocks show the sleep before `PrepareForSleep(false)` comes.
+    /// The grace starts again once, and neither a second check nor the late
+    /// `false` starts it again.
+    #[test]
+    fn test_a_sleep_read_from_the_clocks_starts_the_grace_again_once() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(rig.held());
+
+        assert_eq!(rig.check("down", at(12, 3600)), None);
+        let deadline = Some(after(rig.boot(at(12, 3600)), 60));
+        assert_eq!(rig.deadline(), deadline);
+        assert!(!rig.held());
+
+        assert_eq!(rig.check("down", at(30, 3600)), None);
+        assert_eq!(rig.deadline(), deadline, "a second check");
+        rig.signal(false, at(31, 3600));
+        assert_eq!(rig.check("down", at(32, 3600)), None);
+        assert_eq!(rig.deadline(), deadline, "a late false");
+
+        assert!(is_network_violation(rig.check("down", at(72, 3600))));
+    }
+
+    /// C5: a suspend that is announced and never happens ends 300 s after
+    /// its first signal. A second signal does not move that end.
+    #[test]
+    fn test_a_suspend_that_never_happens_ends_300_seconds_after_its_first_signal() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        rig.signal(true, at(200, 0));
+        assert_eq!(rig.check("down", at(201, 0)), None);
+        assert!(rig.held());
+
+        assert_eq!(rig.check("down", at(309, 0)), None);
+        assert!(rig.held());
+        assert_eq!(rig.deadline(), None);
+
+        assert_eq!(rig.check("down", at(310, 0)), None);
+        assert!(!rig.held());
+        assert_eq!(rig.deadline(), Some(after(rig.boot(at(310, 0)), 60)));
+        assert!(is_network_violation(rig.check("down", at(370, 0))));
+    }
+
+    /// C5: `true`, the link goes down, `false` and `true` with no check
+    /// between them. The held grace of the first suspend fires.
+    #[test]
+    fn test_a_held_grace_fires_at_a_second_suspend_no_check_saw_begin() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(rig.held());
+        rig.signal(false, at(20, 0));
+        rig.signal(true, at(21, 0));
+        assert!(is_network_violation(rig.check("down", at(22, 0))));
+    }
+
+    /// C5: the check that starts a held grace again does not fire it, also
+    /// on a pass where power and lid get the going-to-sleep flag. Here the
+    /// signal came after the pass took the flag and before it read the
+    /// count.
+    #[test]
+    fn test_the_check_that_starts_a_grace_again_does_not_fire_it() {
+        let rig = SuspendRig::new(60);
+        assert!(!rig.wake.take_going_to_sleep());
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(rig.held());
+
+        assert!(rig.wake.take_going_to_sleep(), "power and lid get the flag");
+        assert_eq!(rig.check("down", at(12, 3600)), None);
+        assert_eq!(rig.deadline(), Some(after(rig.boot(at(12, 3600)), 60)));
+    }
+
+    /// A grace that started again is an ordinary one: the next suspend
+    /// signal ends it.
+    #[test]
+    fn test_a_grace_that_started_again_fires_at_the_next_suspend() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        rig.signal(false, at(20, 3600));
+        assert_eq!(rig.check("down", at(21, 3600)), None);
+        assert!(rig.deadline().is_some());
+
+        rig.signal(true, at(30, 3600));
+        assert!(is_network_violation(rig.check("down", at(31, 3600))));
+    }
+
+    /// C5: a grace that is counting down when the suspend signal comes ends
+    /// there and fires, as before.
+    #[test]
+    fn test_a_grace_counting_before_the_signal_fires_at_the_signal() {
+        let rig = SuspendRig::new(60);
+        assert_eq!(rig.check("down", at(0, 0)), None);
+        assert!(!rig.held());
+        assert!(rig.deadline().is_some());
+        rig.signal(true, at(1, 0));
+        assert!(is_network_violation(rig.check("down", at(2, 0))));
+    }
+
+    /// C5: with `grace_secs = 0` a link that goes down while suspending
+    /// fires at once.
+    #[test]
+    fn test_without_a_grace_a_link_down_while_suspending_fires_at_once() {
+        let rig = SuspendRig::new(0);
+        rig.signal(true, at(10, 0));
+        assert!(is_network_violation(rig.check("down", at(11, 0))));
+    }
+
+    /// A link that comes back clears the grace, the mark and the stored
+    /// count, while suspending and after the resume.
+    #[test]
+    fn test_a_link_back_clears_the_held_grace() {
+        let rig = SuspendRig::new(60);
+        let cleared = |rig: &SuspendRig| {
+            let st = rig.state.lock().unwrap();
+            st.network_link_down_at.is_none()
+                && st.network_grace.is_none()
+                && !st.network_down_held
+                && st.network_down_suspends == 0
+        };
+
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(!cleared(&rig));
+        assert_eq!(rig.check("up", at(12, 0)), None);
+        assert!(cleared(&rig), "back while suspending");
+
+        assert_eq!(rig.check("down", at(13, 0)), None);
+        assert!(rig.held());
+        rig.signal(false, at(14, 3600));
+        assert_eq!(rig.check("down", at(15, 3600)), None);
+        assert!(rig.deadline().is_some());
+        assert_eq!(rig.check("up", at(16, 3600)), None);
+        assert!(cleared(&rig), "back after the resume");
+    }
+
+    /// The suspend watch lost logind during a suspend: the held grace starts
+    /// again at the next check.
+    #[test]
+    fn test_a_lost_watch_starts_a_held_grace_again() {
+        let rig = SuspendRig::new(60);
+        rig.signal(true, at(10, 0));
+        assert_eq!(rig.check("down", at(11, 0)), None);
+        assert!(rig.held());
+        assert!(rig.wake.on_watch_lost());
+        assert_eq!(rig.check("down", at(12, 0)), None);
+        assert!(!rig.held());
+        assert_eq!(rig.deadline(), Some(after(rig.boot(at(12, 0)), 60)));
     }
 
     /// Stands in for the inhibitor's descriptor and records being dropped,
@@ -4556,7 +4959,7 @@ mod tests {
                 &baselines,
                 &state,
                 move || at,
-                false,
+                Suspends::default(),
             )
         };
 
@@ -4680,7 +5083,7 @@ mod tests {
                 &baselines,
                 &state,
                 BootInstant::now,
-                false,
+                Suspends::default(),
             )
         };
 
