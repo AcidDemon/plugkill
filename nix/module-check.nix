@@ -74,6 +74,11 @@ let
     (withDestruction { deadline_secs = deadline; })
     .config.systemd.services.plugkill.serviceConfig.TimeoutStopSec;
 
+  watchdogSec =
+    deadline:
+    (withDestruction { deadline_secs = deadline; })
+    .config.systemd.services.plugkill.serviceConfig.WatchdogSec;
+
   inTmp = withDestruction { files_to_remove = [ "/tmp/key.gpg" "/var/tmp" "/tmpfoo/ok" ]; };
   inTmpFailed = failedAssertions inTmp;
   tmpMessage = lib.findFirst (m: lib.hasInfix "/tmp/key.gpg" m) null inTmpFailed;
@@ -98,7 +103,9 @@ let
       "-/dev/sda2"
     ]) "destruction paths lack the '-' prefix: ${toString sc.ReadWritePaths}")
     (expect (sc.Restart == "always") "Restart is ${sc.Restart}")
-    (expect (sc.WatchdogSec == 30) "WatchdogSec")
+    (expect (sc.WatchdogSec == 60) "WatchdogSec is ${toString sc.WatchdogSec} for the default deadline")
+    (expect (watchdogSec 60 == 90) "WatchdogSec is ${toString (watchdogSec 60)} for deadline_secs = 60")
+    (expect (watchdogSec 0 == 30) "WatchdogSec is ${toString (watchdogSec 0)} for deadline_secs = 0")
     (expect (sc.NotifyAccess == "main") "NotifyAccess")
     (expect (sc.WatchdogSignal == "SIGKILL") "WatchdogSignal")
     (expect (sc.LimitCORE == 0) "LimitCORE")

@@ -450,7 +450,7 @@ Type=simple
 ExecStart=/usr/local/bin/plugkill --config /etc/plugkill/config.toml --socket-group plugkill
 Restart=always
 RestartSec=5
-WatchdogSec=30
+WatchdogSec=60
 NotifyAccess=main
 WatchdogSignal=SIGKILL
 LimitCORE=0
@@ -480,6 +480,8 @@ UMask=0077
 [Install]
 WantedBy=multi-user.target
 ```
+
+`WatchdogSec` has to be larger than `deadline_secs`, because the watchdog counts from the last ping before a kill started while the deadline counts from the arming, and a watchdog that expires first restarts the daemon before the deadline powers the machine off. With the default `deadline_secs` of 30, `WatchdogSec=60` costs a hung poll loop being noticed after 60 s instead of 30 s; if you raise `deadline_secs`, raise `WatchdogSec` to at least 30 s more than it.
 
 A kill blocks SIGTERM, so a `systemctl poweroff` or a press of the power key during one waits `TimeoutStopSec` and then ends the daemon with SIGKILL, wherever the kill has got to. 120 s covers the default `deadline_secs` of 30: if you raise `deadline_secs`, raise `TimeoutStopSec` to at least 30 s more than it. The shutdown job has a limit of its own: `poweroff.target`, `reboot.target` and `halt.target` set `JobTimeoutSec=30min` with a forced power-off, reboot or halt, so a shutdown ends a kill 30 minutes after the shutdown started, whatever `TimeoutStopSec` says. With `deadline_secs = 0` nothing else limits the kill, and a shutdown cuts the kill off 120 s after the shutdown started.
 
