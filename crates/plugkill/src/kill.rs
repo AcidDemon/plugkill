@@ -7,6 +7,7 @@ use nix::unistd::{Pid, UnlinkatFlags, unlinkat};
 use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{Config, swap_target};
 use plugkill_core::error::Error;
+use plugkill_core::log_queue;
 use plugkill_core::relay_notify;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
@@ -132,7 +133,11 @@ pub(crate) fn execute_kill_sequence(
 
     notify_relay(config, reason);
 
-    info!("KILL SEQUENCE INITIATED: {reason}");
+    if dry_run {
+        info!("KILL SEQUENCE INITIATED: {reason}");
+    } else {
+        error!("KILL SEQUENCE INITIATED: {reason}");
+    }
 
     match (dry_run, deadline_secs, armed) {
         (true, 0, _) => info!("[DRY RUN] the kill deadline is off (deadline_secs = 0)"),
@@ -252,7 +257,7 @@ impl Deadline {
     }
 
     #[cfg(test)]
-    fn is_armed(&self) -> bool {
+    pub(crate) fn is_armed(&self) -> bool {
         self.due.get().is_some()
     }
 }
@@ -1608,8 +1613,10 @@ impl PowerOff for SystemPowerOff {
 }
 
 /// Take the machine down. Tries every method in [`METHODS`] in order, pauses,
-/// and starts again, for as long as the machine keeps running.
+/// and starts again, for as long as the machine keeps running. Gives the
+/// queued log lines a short time first, once and not for each round.
 pub(crate) fn power_off(power: &dyn PowerOff) -> ! {
+    log_queue::drain();
     escalate(power, true, METHODS)
 }
 
@@ -1713,6 +1720,9 @@ enum OnPanic {
     Abort,
     /// Power off from the panicking thread.
     PowerOff,
+    /// Power off from the panicking deadline thread the way that thread does:
+    /// [`DEADLINE_METHODS`], with no log line for each.
+    PowerOffLikeDeadline,
     /// Return from the hook. The thread unwinds and ends, gives its locks back
     /// poisoned, and the kill thread goes on to its own power-off.
     Unwind,
@@ -1723,10 +1733,11 @@ enum OnPanic {
 /// set when this thread panicked before: a panic during an unwind cannot
 /// unwind, and Rust aborts the process once the hook returns.
 ///
-/// The watchdog hold thread powers off as well: until systemd accepts the
-/// hold, its pings keep the watchdog from killing the daemon in the middle of
-/// the kill. The hook cannot tell whether the hold was accepted, so a panic
-/// after that, in the thread's last log line, powers off too.
+/// The watchdog hold thread powers off too, through `power_off`: until
+/// systemd accepts the hold, its pings keep the watchdog from killing the
+/// daemon in the middle of the kill. The hook cannot tell whether the hold
+/// was accepted, so a panic after that, in the thread's last log line, powers
+/// off too.
 ///
 /// The known exception is a thread that catches a panic and goes on, as the
 /// zbus executor thread and the threads of the `blocking` pool do with each
@@ -1742,7 +1753,7 @@ fn on_panic(
         None => OnPanic::Abort,
         Some(kill) if kill == id => OnPanic::PowerOff,
         // Nobody else enforces the deadline.
-        Some(_) if name == Some(DEADLINE_THREAD) => OnPanic::PowerOff,
+        Some(_) if name == Some(DEADLINE_THREAD) => OnPanic::PowerOffLikeDeadline,
         // Nobody else keeps the watchdog from ending the kill.
         Some(_) if name == Some(WATCHDOG_HOLD_THREAD) => OnPanic::PowerOff,
         Some(_) if nested => OnPanic::PowerOff,
@@ -1771,11 +1782,16 @@ pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
                 error!("panic on thread {name} during the kill sequence, powering off: {info}");
                 power_off(power);
             }
+            OnPanic::PowerOffLikeDeadline => {
+                error!("panic on thread {name} during the kill sequence, powering off: {info}");
+                escalate(power, false, DEADLINE_METHODS);
+            }
             OnPanic::Unwind => {
                 error!("panic on thread {name} during the kill sequence, the kill goes on: {info}");
             }
             OnPanic::Abort => {
                 error!("panic on thread {name}, aborting: {info}");
+                log_queue::drain();
                 std::process::abort();
             }
         }
@@ -3823,7 +3839,9 @@ mod tests {
         }
     }
 
-    /// Payload a fake's `pause` unwinds with to get out of [`power_off`].
+    /// Payload a fake unwinds with to stop an escalation: a fake's `pause` to
+    /// get out of [`power_off`], or its `attempt` to get out of
+    /// [`wait_for_deadline`].
     struct StopEscalation;
 
     /// Every method fails, except the command, which "succeeds" without the
@@ -3881,27 +3899,6 @@ mod tests {
         );
     }
 
-    /// Every method fails. Records the calls and stops the loop after `rounds`
-    /// rounds.
-    struct AllFailingPowerOff {
-        calls: std::sync::Mutex<Vec<PowerOffMethod>>,
-        pauses: std::sync::atomic::AtomicUsize,
-        rounds: usize,
-    }
-
-    impl PowerOff for AllFailingPowerOff {
-        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
-            self.calls.lock().unwrap().push(method);
-            Err("refused".to_string())
-        }
-
-        fn pause(&self) {
-            if self.pauses.fetch_add(1, Ordering::SeqCst) + 1 == self.rounds {
-                std::panic::resume_unwind(Box::new(StopEscalation));
-            }
-        }
-    }
-
     /// Runs the deadline thread's body with the deadline already due, and
     /// returns the unwind its fake uses to stop it.
     fn run_due_deadline(power: &dyn PowerOff) -> std::thread::Result<()> {
@@ -3914,7 +3911,7 @@ mod tests {
 
     #[test]
     fn test_the_deadline_tries_every_method_in_its_own_order() {
-        let fake = AllFailingPowerOff {
+        let fake = FailingPowerOff {
             calls: std::sync::Mutex::new(Vec::new()),
             pauses: std::sync::atomic::AtomicUsize::new(0),
             rounds: 3,
@@ -4427,7 +4424,7 @@ mod tests {
         assert_eq!(on_panic(Some(kill), kill, socket, false), OnPanic::PowerOff);
         assert_eq!(
             on_panic(Some(kill), other, deadline, false),
-            OnPanic::PowerOff
+            OnPanic::PowerOffLikeDeadline
         );
         assert_eq!(on_panic(Some(kill), other, hold, false), OnPanic::PowerOff);
         assert_eq!(on_panic(Some(kill), other, socket, false), OnPanic::Unwind);
@@ -4531,6 +4528,130 @@ mod tests {
         assert!(!stdout.contains("still running"), "{stdout}");
     }
 
+    /// Says each method it is asked for and fails it, and "powers off" by
+    /// exiting with [`POWERED_OFF`] at the end of the first round.
+    struct RecordingPowerOff;
+
+    impl PowerOff for RecordingPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            println!("hook asked for {method:?}");
+            Err("fake failure".to_string())
+        }
+
+        fn pause(&self) {
+            println!("end of round");
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// The hook on the deadline thread tries the methods as that thread does,
+    /// with the command last.
+    #[test]
+    fn test_a_panic_on_the_deadline_thread_uses_the_deadline_order() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_deadline_thread_uses_the_deadline_order";
+        if is_child(NAME) {
+            install_panic_hook(&RecordingPowerOff);
+            let deadline = Deadline::start(&PanickingPowerOff).unwrap();
+            mark_kill_started();
+            assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        let asked: Vec<_> = stdout
+            .split("hook asked for ")
+            .skip(1)
+            .map(|rest| rest.lines().next().unwrap())
+            .collect();
+        let expected: Vec<_> = DEADLINE_METHODS.iter().map(|m| format!("{m:?}")).collect();
+        assert_eq!(asked, expected, "{stdout}");
+        assert_ne!(DEADLINE_METHODS, METHODS);
+        assert!(stdout.contains("end of round"), "{stdout}");
+    }
+
+    /// With standard error a pipe that nobody reads and the log queue on, the
+    /// kill sequence still gets to the power-off. Without the queue its first
+    /// log line would wait for good.
+    #[test]
+    fn test_a_kill_with_a_stuck_log_reaches_the_power_off() {
+        const NAME: &str = "kill::tests::test_a_kill_with_a_stuck_log_reaches_the_power_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            assert!(log_queue::switch());
+            // Far more than the pipe and the queue together hold.
+            let filler = "x".repeat(200);
+            for i in 0..5000 {
+                info!("filler {i} {filler}");
+            }
+            println!("the log is stuck");
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let mut config = Config::default();
+            config.general.dry_run = false;
+            config.general.log_file = dir.join("plugkill.log");
+            config.destruction.do_sync = false;
+            assert!(config.destruction.files_to_remove.is_empty());
+            assert!(config.destruction.folders_to_remove.is_empty());
+            assert!(config.commands.kill_commands.is_empty());
+            assert!(!config.destruction.melt_self);
+            assert!(!config.destruction.do_wipe_swap);
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &ExitingPowerOff,
+                &|| (),
+                None,
+            );
+            unreachable!();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .env(CHILD_DIR, dir.path())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the kill did not reach the power-off within 30 s");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert_eq!(status.code(), Some(POWERED_OFF), "{status:?}: {stdout}");
+        assert!(stdout.contains("the log is stuck"), "{stdout}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
+        let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
+        assert!(log.contains("KILL: test violation"), "{log}");
+    }
     /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a
     /// refused hold, panics in its send, and the hook powers off while the
     /// kill thread is still busy. This also fails if the thread gets another

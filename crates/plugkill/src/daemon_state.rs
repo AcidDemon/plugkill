@@ -1,9 +1,14 @@
+use log::{error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::clock::BootInstant;
-use plugkill_core::state::DaemonMode;
+use plugkill_core::config::Config;
+use plugkill_core::persist::{
+    self, BootId, BusState as SavedBus, SavedBuses, SavedPairing, SavedState, StartRecord,
+};
+use plugkill_core::state::{Baselines, DaemonMode, DeviceNames};
 use std::collections::VecDeque;
 use std::convert::Infallible;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -107,6 +112,11 @@ pub struct DaemonState {
     pub power_trigger_once_fired: bool,
     /// When network link went down (for grace period tracking).
     pub network_link_down_at: Option<BootInstant>,
+    /// The suspend count when the network grace started or started again.
+    pub network_down_suspends: u64,
+    /// The network grace started while suspending and waits for the end of
+    /// that suspend to start again.
+    pub network_down_held: bool,
     /// When lid was closed (for grace period tracking).
     pub lid_close_at: Option<BootInstant>,
     /// Set only while the power checker holds back a violation for
@@ -117,7 +127,8 @@ pub struct DaemonState {
     pub network_grace: Option<Grace>,
     /// Same contract as `power_grace`, for the lid closing.
     pub lid_grace: Option<Grace>,
-    /// Devices accepted for this uptime only. Memory only, never on disk.
+    /// Devices accepted for this boot. Saved in the state file, which a
+    /// deliberate stop removes.
     pub allowances: AllowanceTable,
     /// An open pairing window, or None.
     pub pairing: Option<PairingWindow>,
@@ -126,12 +137,16 @@ pub struct DaemonState {
     pub config_path: PathBuf,
     /// What the detector reported, newest first, capped at `HISTORY_LEN`. The
     /// head is what `allow_last` promotes (B4, B5); the whole deque is what the
-    /// `violations` command returns (E1, E2).
+    /// `violations` command returns (E1, E2). Not saved: after a restart
+    /// `allow_last` has nothing to promote.
     violations: VecDeque<(u64, Violation)>,
+    /// The state file and the start record. Behind the state lock, so there
+    /// is one writer of either file at a time.
+    pub persist: Persist,
 }
 
 impl DaemonState {
-    pub fn new(mode: DaemonMode, config_path: PathBuf) -> Self {
+    pub fn new(mode: DaemonMode, config_path: PathBuf, persist: Persist) -> Self {
         Self {
             armed: true,
             mode,
@@ -146,6 +161,8 @@ impl DaemonState {
             power_unplug_at: None,
             power_trigger_once_fired: false,
             network_link_down_at: None,
+            network_down_suspends: 0,
+            network_down_held: false,
             lid_close_at: None,
             power_grace: None,
             network_grace: None,
@@ -154,13 +171,26 @@ impl DaemonState {
             pairing: None,
             config_path,
             violations: VecDeque::new(),
+            persist,
         }
     }
 
-    /// Same, for tests that do not care which config file was loaded.
+    /// Same, for tests that do not care which config file was loaded. Saves
+    /// nothing.
     #[cfg(test)]
     pub fn new_for_test(mode: DaemonMode) -> Self {
-        Self::new(mode, PathBuf::new())
+        Self::new(
+            mode,
+            PathBuf::new(),
+            Persist::off("no state directory in this test".to_string()),
+        )
+    }
+
+    /// Forget a link that went down, with its suspend count and its mark.
+    pub fn clear_network_down(&mut self) {
+        self.network_link_down_at = None;
+        self.network_down_suspends = 0;
+        self.network_down_held = false;
     }
 
     /// Record a violation at the head of the history, dropping the oldest past
@@ -261,9 +291,11 @@ impl DaemonState {
     /// violation it would otherwise be. `has_identity` is `DISPLAY_IDENTITY` at
     /// the poll loop; a parameter so the non-Linux refusal is testable (G12).
     ///
-    /// An error when the window's expiry cannot be built. The window closes
-    /// then too, since it would fail the same way on every later device, and
-    /// the caller keeps the violation.
+    /// An error when the window's expiry cannot be built, or when the table of
+    /// allowances is full. The window closes then too, since it would fail the
+    /// same way on every later device, and the caller keeps the violation: a
+    /// device accepted and never saved would be accepted until a crash and a
+    /// violation after it.
     pub fn admit_paired(
         &mut self,
         id: DeviceRef,
@@ -282,7 +314,9 @@ impl DaemonState {
         self.pairing = None;
         let allowance = Allowance::new(id, Grant::Paired, now, window.ttl)
             .map_err(|e| format!("cannot admit {selector}: {e}"))?;
-        self.allowances.add(allowance.with_name(name.clone()));
+        self.allowances
+            .add(allowance.with_name(name.clone()))
+            .map_err(|e| format!("cannot admit {selector}: {e}"))?;
         log::info!(
             "paired {selector}{}, pairing window closed",
             name.as_deref().map_or(String::new(), |n| format!(" ({n})"))
@@ -305,6 +339,553 @@ impl DaemonState {
         .filter_map(|(bus, grace)| grace.map(|g| (bus, g)))
         .min_by_key(|(_, g)| g.until)
     }
+
+    /// What goes into the state file: this state, the baselines and the
+    /// settings each baseline was taken under. `now` is `written_at`, read
+    /// after the locks were taken, so nothing granted under them is later.
+    pub fn saved_state(&self, cfg: &Config, bl: &Baselines, now: BootInstant) -> SavedState {
+        let g = &cfg.general;
+        SavedState {
+            boot_id: self.persist.boot_id,
+            written_at: now,
+            buses: SavedBuses {
+                usb: saved_bus(g.watch_usb, &bl.usb),
+                thunderbolt: saved_bus(g.watch_thunderbolt, &bl.thunderbolt),
+                sdcard: saved_bus(g.watch_sdcard, &bl.sdcard),
+                power: saved_bus(g.watch_power, &bl.power),
+                network: saved_bus(g.watch_network, &bl.network),
+                network_interfaces: cfg.network.interfaces.clone(),
+                lid: saved_bus(g.watch_lid, &bl.lid),
+                pci: saved_bus(g.watch_pci, &bl.pci),
+                pci_ignore: cfg.pci.ignore.clone(),
+                display: saved_bus(g.watch_display, &bl.display),
+                display_ignore: cfg.display.ignore.clone(),
+            },
+            names: bl.names.clone(),
+            allowances: self.allowances.iter().cloned().collect(),
+            pairing: self.pairing.map(|w| SavedPairing {
+                until: w.until,
+                ttl: w.ttl,
+            }),
+            armed: self.armed,
+            disarm_until: self.disarm_until,
+            rebaseline_pending: self.rebaseline_pending,
+            mode: self.mode,
+            learn_until: self.learn_until,
+            power_unplug_at: self.power_unplug_at,
+            network_link_down_at: self.network_link_down_at,
+            lid_close_at: self.lid_close_at,
+            power_trigger_once_fired: self.power_trigger_once_fired,
+        }
+    }
+
+    /// Take over a loaded state. `from_saved` says which baselines the start
+    /// restored: a grace period goes on from its saved start only on a bus
+    /// that kept its baseline, as `capture_baselines` clears it for a new one.
+    pub fn restore(&mut self, saved: &SavedState, from_saved: &FromSaved) {
+        self.armed = saved.armed;
+        self.disarm_until = saved.disarm_until;
+        self.mode = saved.mode;
+        self.learn_until = saved.learn_until;
+        self.pairing = saved.pairing.map(|p| PairingWindow {
+            until: p.until,
+            ttl: p.ttl,
+        });
+        for allowance in &saved.allowances {
+            // The loader refuses more than the table holds.
+            if let Err(e) = self.allowances.add(allowance.clone()) {
+                error!("saved allowance {} not restored: {e}", allowance.id);
+            }
+        }
+        if from_saved.power {
+            self.power_unplug_at = saved.power_unplug_at;
+            self.power_trigger_once_fired = saved.power_trigger_once_fired;
+        }
+        if from_saved.network {
+            self.network_link_down_at = saved.network_link_down_at;
+        }
+        if from_saved.lid {
+            self.lid_close_at = saved.lid_close_at;
+        }
+    }
+
+    /// Write the state file if what it would hold has changed since the last
+    /// write. The caller holds the config, baselines and state locks, in that
+    /// order, from reading what goes in until the rename is done. A write that
+    /// fails removes the state file: an old one could bring back an allowance
+    /// that was revoked. `Err` carries what `not_saved` says.
+    pub fn save_locked(
+        &mut self,
+        cfg: &Config,
+        bl: &Baselines,
+        now: BootInstant,
+    ) -> Result<(), String> {
+        let Some(dir) = self.persist.dir.clone() else {
+            return Err(self.persist.not_saved().unwrap_or_default());
+        };
+        let state = self.saved_state(cfg, bl, now);
+        let p = &mut self.persist;
+        if p.saving == Saving::Saved && p.unchanged(&state) {
+            return Ok(());
+        }
+        match persist::save_state(&dir, &state) {
+            Ok(()) => {
+                if matches!(p.saving, Saving::Failed(_)) {
+                    p.journal(log::Level::Info, "the state is saved again".to_string());
+                }
+                p.saving = Saving::Saved;
+                p.last_saved = Some(state);
+                Ok(())
+            }
+            Err(e) => {
+                let why = e.to_string();
+                let removed = persist::remove_state(&dir);
+                // One line when saving starts to fail, not one per poll.
+                if !matches!(p.saving, Saving::Failed(_)) {
+                    p.journal(
+                        log::Level::Error,
+                        format!("the state is {NOT_SAVED}: {why}; the state file is removed"),
+                    );
+                    if let Err(e) = removed {
+                        p.journal(
+                            log::Level::Error,
+                            format!("cannot remove the state file in {}: {e}", dir.display()),
+                        );
+                    }
+                }
+                p.saving = Saving::Failed(why);
+                p.last_saved = None;
+                Err(p.not_saved().unwrap_or_default())
+            }
+        }
+    }
+
+    /// A poll has run through: save the state, then set the count of starts
+    /// back to zero. The reset is skipped while the start record holds a
+    /// kill.
+    pub fn finish_poll_locked(&mut self, cfg: &Config, bl: &Baselines, now: BootInstant) {
+        // A failed save has logged and removed the file already.
+        let _ = self.save_locked(cfg, bl, now);
+        self.persist.reset_starts();
+    }
+
+    /// The reason the state is not saved at this moment, or `None` when the
+    /// state file holds it.
+    pub fn not_saved(&self) -> Option<String> {
+        self.persist.not_saved()
+    }
+
+    /// What this start did with the state file.
+    pub fn start_load(&self) -> &StartLoad {
+        &self.persist.start
+    }
+
+    /// A deliberate stop: remove both files, and write neither again, so a
+    /// socket command answered during the shutdown cannot bring one back.
+    pub fn remove_saved(&mut self) {
+        let Some(dir) = self.persist.dir.take() else {
+            return;
+        };
+        self.persist.saving = Saving::Off("the daemon is stopping".to_string());
+        for (what, removed) in [
+            ("state file", persist::remove_state(&dir)),
+            ("start record", persist::remove_start_record(&dir)),
+        ] {
+            if let Err(e) = removed {
+                error!("cannot remove the {what} in {}: {e}", dir.display());
+            }
+        }
+        info!("removed the saved state: the next start takes fresh baselines");
+    }
+}
+
+fn saved_bus<B: Clone>(watched: bool, baseline: &Option<B>) -> SavedBus<B> {
+    SavedBus {
+        watched,
+        baseline: baseline.clone(),
+    }
+}
+
+/// Starts in a row without a completed poll that still load the state file.
+/// The next one does not, so a saved state that crashes the daemon does not
+/// crash it for ever.
+pub const MAX_STARTS_WITHOUT_POLL: u64 = 3;
+
+/// What a command's answer and `status` say while the state is not saved.
+pub const NOT_SAVED: &str = "not saved: a crash now starts with a fresh baseline";
+
+/// What this start did with the state file, as `status` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartLoad {
+    Loaded,
+    /// Fresh baselines, and why: no state file, or a reason it was not read.
+    Fresh(String),
+    /// A state file that was not loaded, and why.
+    Unreadable(String),
+}
+
+impl StartLoad {
+    pub fn key(&self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Fresh(_) => "fresh",
+            Self::Unreadable(_) => "unreadable",
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Loaded => None,
+            Self::Fresh(why) | Self::Unreadable(why) => Some(why),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Saving {
+    NotYet,
+    Saved,
+    Failed(String),
+    /// Nothing is saved in this run, and why.
+    Off(String),
+}
+
+/// The state directory, the one copy of the start record, and whether the
+/// state file holds the state as it is now.
+pub struct Persist {
+    /// `None` when nothing is loaded or saved in this run.
+    dir: Option<PathBuf>,
+    owner: u32,
+    boot_id: Option<BootId>,
+    /// Every write of the start record is a full rewrite of this copy, under
+    /// the state lock.
+    record: StartRecord,
+    may_load: bool,
+    start: StartLoad,
+    saving: Saving,
+    last_saved: Option<SavedState>,
+    reset_failed: bool,
+    /// What `journal` logged, for the tests that count lines.
+    #[cfg(test)]
+    logged: Vec<String>,
+}
+
+impl Persist {
+    fn journal(&mut self, level: log::Level, line: String) {
+        log::log!(level, "{line}");
+        #[cfg(test)]
+        self.logged.push(line);
+    }
+
+    /// Nothing loaded, nothing saved, for `why`.
+    pub fn off(why: String) -> Self {
+        Self {
+            dir: None,
+            owner: 0,
+            boot_id: None,
+            record: StartRecord {
+                boot_id: None,
+                starts: 0,
+                kill: None,
+            },
+            may_load: false,
+            start: StartLoad::Fresh(why.clone()),
+            saving: Saving::Off(why),
+            last_saved: None,
+            reset_failed: false,
+            #[cfg(test)]
+            logged: Vec::new(),
+        }
+    }
+
+    /// The first step of a start, before the config is loaded: check the
+    /// directory, read the start record, count this start and write it back.
+    /// A record that is not there is no error. A directory that fails the
+    /// check turns saving off for the run. A record that cannot be read, or a
+    /// count that cannot be written, keeps the state file from being loaded.
+    /// Never powers off.
+    pub fn begin(dir: &Path, owner: u32, boot_id: Result<Option<BootId>, String>) -> Self {
+        if let Err(e) = persist::check_dir(dir, owner) {
+            let why = format!("the state directory {} is not used: {e}", dir.display());
+            error!("{why}; nothing is loaded or saved, a crash starts with a fresh baseline");
+            // Our own directory with only its mode wrong: a later start, once
+            // the mode is set back, must not load a state from before this run.
+            if matches!(e, persist::PersistError::OpenToOthers { .. }) {
+                for removed in [
+                    persist::remove_state(dir),
+                    persist::remove_start_record(dir),
+                ] {
+                    if let Err(e) = removed {
+                        error!("cannot remove the saved state in {}: {e}", dir.display());
+                    }
+                }
+            }
+            return Self::off(why);
+        }
+        let boot_id = match boot_id {
+            Ok(id) => id,
+            Err(e) => {
+                let why = format!("the boot id cannot be read: {e}");
+                error!("{why}; nothing is loaded or saved, a crash starts with a fresh baseline");
+                return Self::off(why);
+            }
+        };
+        let mut p = Self {
+            dir: Some(dir.to_path_buf()),
+            owner,
+            boot_id,
+            record: StartRecord {
+                boot_id,
+                starts: 0,
+                kill: None,
+            },
+            may_load: true,
+            start: StartLoad::Fresh("no saved state".to_string()),
+            saving: Saving::NotYet,
+            last_saved: None,
+            reset_failed: false,
+            #[cfg(test)]
+            logged: Vec::new(),
+        };
+        match persist::load_start_record(dir, owner, boot_id.as_ref()) {
+            Ok(Some(record)) => p.record = record,
+            Ok(None) => {}
+            Err(e) => p.no_load(format!("the start record cannot be read: {e}")),
+        }
+        p.record.starts = p.record.starts.saturating_add(1);
+        if let Err(e) = persist::save_start_record(dir, &p.record) {
+            p.no_load(format!("the count of starts cannot be written: {e}"));
+        }
+        p
+    }
+
+    fn no_load(&mut self, why: String) {
+        error!("{why}; the saved state is not loaded, starting with fresh baselines");
+        self.may_load = false;
+        self.start = StartLoad::Fresh(why);
+    }
+
+    /// The third step of a start, after the config: load the state file.
+    /// `None` gives fresh baselines, with the reason in the journal and in
+    /// `status`.
+    pub fn load(&mut self, now: BootInstant) -> Option<SavedState> {
+        let dir = self.dir.as_deref().filter(|_| self.may_load)?;
+        let no_state_file = matches!(
+            std::fs::symlink_metadata(dir.join(persist::STATE_FILE_NAME)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if no_state_file {
+            info!("no saved state, starting with fresh baselines");
+            return None;
+        }
+        if self.record.starts > MAX_STARTS_WITHOUT_POLL {
+            let why = format!(
+                "this is start {} in a row without a completed poll",
+                self.record.starts
+            );
+            error!("the saved state is not loaded: {why}; starting with fresh baselines");
+            self.start = StartLoad::Unreadable(why);
+            return None;
+        }
+        match persist::load_state(dir, self.owner, self.boot_id.as_ref(), now) {
+            Ok(None) => {
+                info!("no saved state, starting with fresh baselines");
+                None
+            }
+            Ok(Some(state)) => {
+                info!(
+                    "loaded the saved state, written {}s ago",
+                    now.saturating_duration_since(state.written_at).as_secs()
+                );
+                self.start = StartLoad::Loaded;
+                Some(state)
+            }
+            Err(e) => {
+                error!("the saved state cannot be read, starting with fresh baselines: {e}");
+                self.start = StartLoad::Unreadable(e.to_string());
+                None
+            }
+        }
+    }
+
+    /// The count of starts the start record holds now.
+    #[cfg(test)]
+    pub fn starts(&self) -> u64 {
+        self.record.starts
+    }
+
+    fn not_saved(&self) -> Option<String> {
+        match &self.saving {
+            Saving::Saved => None,
+            Saving::NotYet => Some(format!("{NOT_SAVED}: nothing written yet")),
+            Saving::Failed(why) | Saving::Off(why) => Some(format!("{NOT_SAVED}: {why}")),
+        }
+    }
+
+    /// Whether `state` holds what the last write did, `written_at` aside.
+    fn unchanged(&self, state: &SavedState) -> bool {
+        self.last_saved.as_ref().is_some_and(|last| {
+            SavedState {
+                written_at: state.written_at,
+                ..last.clone()
+            } == *state
+        })
+    }
+
+    fn reset_starts(&mut self) {
+        let Some(dir) = self.dir.as_deref() else {
+            return;
+        };
+        if self.record.starts == 0 || self.record.kill.is_some() {
+            return;
+        }
+        let reset = StartRecord {
+            starts: 0,
+            ..self.record.clone()
+        };
+        match persist::save_start_record(dir, &reset) {
+            Ok(()) => {
+                self.record = reset;
+                self.reset_failed = false;
+            }
+            Err(e) => {
+                if !self.reset_failed {
+                    warn!("cannot set the count of starts back to zero, retried every poll: {e}");
+                }
+                self.reset_failed = true;
+            }
+        }
+    }
+}
+
+/// Which baselines a start took from the state file. The others were taken
+/// fresh.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FromSaved {
+    pub usb: bool,
+    pub thunderbolt: bool,
+    pub sdcard: bool,
+    pub power: bool,
+    pub network: bool,
+    pub lid: bool,
+    pub pci: bool,
+    pub display: bool,
+}
+
+/// The baselines a start keeps from a loaded state: those of the buses that
+/// are watched under the same settings as when they were saved. A bus whose
+/// settings changed, a watched bus with no saved baseline, and every bus of a
+/// state that was waiting for new baselines get a fresh one. `display` is
+/// false where the display baseline is a counter of the running process
+/// (FreeBSD), which a new process starts at zero.
+pub fn restore_baselines(saved: &SavedState, cfg: &Config, display: bool) -> Baselines {
+    let g = &cfg.general;
+    let b = &saved.buses;
+    // Watched now, watched when saved, and under the same settings.
+    let keep = |now: bool, then: bool, same: bool| !saved.rebaseline_pending && now && then && same;
+    let usb = b
+        .usb
+        .baseline
+        .clone()
+        .filter(|_| keep(g.watch_usb, b.usb.watched, true));
+    let thunderbolt = b
+        .thunderbolt
+        .baseline
+        .clone()
+        .filter(|_| keep(g.watch_thunderbolt, b.thunderbolt.watched, true));
+    let sdcard = b
+        .sdcard
+        .baseline
+        .clone()
+        .filter(|_| keep(g.watch_sdcard, b.sdcard.watched, true));
+    let names = DeviceNames {
+        usb: usb
+            .as_ref()
+            .map(|_| saved.names.usb.clone())
+            .unwrap_or_default(),
+        thunderbolt: thunderbolt
+            .as_ref()
+            .map(|_| saved.names.thunderbolt.clone())
+            .unwrap_or_default(),
+        sdcard: sdcard
+            .as_ref()
+            .map(|_| saved.names.sdcard.clone())
+            .unwrap_or_default(),
+    };
+    let same_interfaces = b.network_interfaces == cfg.network.interfaces;
+    let same_pci = b.pci_ignore == cfg.pci.ignore;
+    let same_display = b.display_ignore == cfg.display.ignore;
+    Baselines {
+        usb,
+        thunderbolt,
+        sdcard,
+        power: b
+            .power
+            .baseline
+            .filter(|_| keep(g.watch_power, b.power.watched, true)),
+        network: b
+            .network
+            .baseline
+            .clone()
+            .filter(|_| keep(g.watch_network, b.network.watched, same_interfaces)),
+        lid: b
+            .lid
+            .baseline
+            .filter(|_| keep(g.watch_lid, b.lid.watched, true)),
+        pci: b
+            .pci
+            .baseline
+            .clone()
+            .filter(|_| keep(g.watch_pci, b.pci.watched, same_pci)),
+        display: b
+            .display
+            .baseline
+            .clone()
+            .filter(|_| display && keep(g.watch_display, b.display.watched, same_display)),
+        names,
+    }
+}
+
+impl FromSaved {
+    pub fn of(bl: &Baselines) -> Self {
+        Self {
+            usb: bl.usb.is_some(),
+            thunderbolt: bl.thunderbolt.is_some(),
+            sdcard: bl.sdcard.is_some(),
+            power: bl.power.is_some(),
+            network: bl.network.is_some(),
+            lid: bl.lid.is_some(),
+            pci: bl.pci.is_some(),
+            display: bl.display.is_some(),
+        }
+    }
+}
+
+/// `DaemonState::save_locked` with the locks taken in the global order:
+/// config, baselines, state. `clock` is read once all three are held.
+pub fn save(
+    config: &RwLock<Config>,
+    baselines: &RwLock<Baselines>,
+    state: &Mutex<DaemonState>,
+    clock: impl FnOnce() -> BootInstant,
+) -> Result<(), String> {
+    let cfg = config.read().unwrap();
+    let bl = baselines.read().unwrap();
+    let mut st = state.lock().unwrap();
+    st.save_locked(&cfg, &bl, clock())
+}
+
+/// `DaemonState::finish_poll_locked` with the locks taken in the same order.
+pub fn finish_poll(
+    config: &RwLock<Config>,
+    baselines: &RwLock<Baselines>,
+    state: &Mutex<DaemonState>,
+    clock: impl FnOnce() -> BootInstant,
+) {
+    let cfg = config.read().unwrap();
+    let bl = baselines.read().unwrap();
+    let mut st = state.lock().unwrap();
+    st.finish_poll_locked(&cfg, &bl, clock());
 }
 
 /// `std::sync::Mutex` without the panic on poison.
@@ -744,5 +1325,619 @@ mod tests {
             .expect("power is still running");
 
         assert_eq!(bus, "power");
+    }
+
+    // --- the state file and the start record -------------------------------
+
+    use plugkill_core::persist::{
+        KillRecord, START_FILE_NAME, STATE_FILE_NAME, load_start_record, load_state,
+        save_start_record,
+    };
+    use plugkill_core::sdcard::{SdCardDeviceId, SdCardSnapshot};
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    /// A state directory as the daemon wants it, owned by whoever runs the
+    /// test, who stands in for root.
+    fn state_dir() -> (tempfile::TempDir, u32) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        (dir, uid)
+    }
+
+    fn this_boot() -> Result<Option<BootId>, String> {
+        Ok(Some(BootId::from_bytes([7; 16])))
+    }
+
+    fn no_baselines() -> Baselines {
+        Baselines {
+            usb: None,
+            thunderbolt: None,
+            sdcard: None,
+            power: None,
+            network: None,
+            lid: None,
+            pci: None,
+            display: None,
+            names: DeviceNames::default(),
+        }
+    }
+
+    fn card(serial: &str) -> SdCardDeviceId {
+        SdCardDeviceId {
+            serial: serial.to_string(),
+        }
+    }
+
+    /// Only the SD card bus is watched, with one card in its baseline.
+    fn sd_only() -> (Config, Baselines) {
+        let mut cfg = Config::default();
+        cfg.general.watch_usb = false;
+        cfg.general.watch_thunderbolt = false;
+        cfg.general.watch_sdcard = true;
+        let mut bl = no_baselines();
+        bl.sdcard = Some(SdCardSnapshot::from_set([card("0xaaaa")].into()));
+        (cfg, bl)
+    }
+
+    type Parts = (RwLock<Config>, RwLock<Baselines>, Mutex<DaemonState>);
+
+    /// What `save` takes, with the state directory handed in.
+    fn started(dir: &Path, uid: u32) -> Parts {
+        let (cfg, bl) = sd_only();
+        let persist = Persist::begin(dir, uid, this_boot());
+        (
+            RwLock::new(cfg),
+            RwLock::new(bl),
+            Mutex::new(DaemonState::new(
+                DaemonMode::Enforce,
+                PathBuf::new(),
+                persist,
+            )),
+        )
+    }
+
+    fn save_now(parts: &Parts) -> Result<(), String> {
+        save(&parts.0, &parts.1, &parts.2, BootInstant::now)
+    }
+
+    fn starts_on_disk(dir: &Path, uid: u32) -> u64 {
+        load_start_record(dir, uid, this_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record")
+            .starts
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_each_start_counts_one_more_and_a_completed_poll_resets_the_count() {
+        let (dir, uid) = state_dir();
+        let first = Persist::begin(dir.path(), uid, this_boot());
+        assert_eq!(first.starts(), 1, "a missing start record is no error");
+        assert_eq!(starts_on_disk(dir.path(), uid), 1);
+
+        // A start that ends before its config loads leaves the count up.
+        let parts = started(dir.path(), uid);
+        assert_eq!(starts_on_disk(dir.path(), uid), 2);
+
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+        assert_eq!(starts_on_disk(dir.path(), uid), 0);
+        assert_eq!(parts.2.lock().unwrap().persist.starts(), 0);
+        assert!(parts.2.lock().unwrap().not_saved().is_none());
+    }
+
+    #[test]
+    fn test_the_fourth_start_without_a_completed_poll_does_not_load_the_state() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+
+        for start in 1..=MAX_STARTS_WITHOUT_POLL {
+            let mut p = Persist::begin(dir.path(), uid, this_boot());
+            assert_eq!(p.starts(), start);
+            assert!(p.load(BootInstant::now()).is_some(), "start {start}");
+            assert_eq!(p.start, StartLoad::Loaded);
+        }
+        let mut fourth = Persist::begin(dir.path(), uid, this_boot());
+        assert!(fourth.load(BootInstant::now()).is_none());
+        match &fourth.start {
+            StartLoad::Unreadable(why) => assert!(why.contains("start 4 in a row"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+
+        // A poll that runs through resets the count, and the next start loads.
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+        let mut next = Persist::begin(dir.path(), uid, this_boot());
+        assert!(next.load(BootInstant::now()).is_some());
+    }
+
+    #[test]
+    fn test_the_fourth_start_without_a_state_file_reports_a_fresh_start() {
+        let (dir, uid) = state_dir();
+        for _ in 0..MAX_STARTS_WITHOUT_POLL {
+            Persist::begin(dir.path(), uid, this_boot());
+        }
+        let mut fourth = Persist::begin(dir.path(), uid, this_boot());
+        assert_eq!(fourth.starts(), MAX_STARTS_WITHOUT_POLL + 1);
+        assert!(fourth.load(BootInstant::now()).is_none());
+        assert_eq!(fourth.start, StartLoad::Fresh("no saved state".to_string()));
+    }
+
+    #[test]
+    fn test_a_completed_poll_keeps_the_count_while_the_start_record_holds_a_kill() {
+        let (dir, uid) = state_dir();
+        let kill = KillRecord::new(BootInstant::now(), "usb");
+        let record = StartRecord {
+            boot_id: this_boot().unwrap(),
+            starts: 1,
+            kill: Some(kill.clone()),
+        };
+        save_start_record(dir.path(), &record).unwrap();
+
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+
+        let on_disk = load_start_record(dir.path(), uid, this_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record");
+        assert_eq!(on_disk.starts, 2);
+        assert_eq!(on_disk.kill, Some(kill));
+        assert_eq!(parts.2.lock().unwrap().persist.starts(), 2);
+    }
+
+    #[test]
+    fn test_a_start_record_that_cannot_be_read_loads_nothing() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+        fs::write(dir.path().join(START_FILE_NAME), b"not a start record").unwrap();
+
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        assert!(p.load(BootInstant::now()).is_none());
+        match &p.start {
+            StartLoad::Fresh(why) => assert!(why.contains("start record"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        // A new record replaces it, so the next start can count again.
+        assert_eq!(starts_on_disk(dir.path(), uid), 1);
+    }
+
+    #[test]
+    fn test_a_count_that_cannot_be_written_loads_nothing() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+        // The temporary name taken by a directory makes the rewrite fail.
+        fs::create_dir(dir.path().join(format!(".{START_FILE_NAME}.tmp"))).unwrap();
+
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        assert!(p.load(BootInstant::now()).is_none());
+        match &p.start {
+            StartLoad::Fresh(why) => assert!(why.contains("count of starts"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_directory_that_fails_the_check_loads_and_saves_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(base.path()).unwrap().uid();
+        let real = base.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, Permissions::from_mode(0o700)).unwrap();
+        let link = base.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let loose = |name: &str, mode: u32| {
+            let d = base.path().join(name);
+            fs::create_dir(&d).unwrap();
+            fs::set_permissions(&d, Permissions::from_mode(mode)).unwrap();
+            d
+        };
+        let cases = [
+            ("a symlink to a directory", link.clone(), uid),
+            (
+                "a directory of another owner",
+                real.clone(),
+                uid.wrapping_add(1),
+            ),
+            ("mode 0750", loose("g", 0o750), uid),
+            ("mode 0707", loose("o", 0o707), uid),
+            ("a missing directory", base.path().join("missing"), uid),
+        ];
+        for (what, dir, owner) in cases {
+            let mut p = Persist::begin(&dir, owner, this_boot());
+            assert!(p.load(BootInstant::now()).is_none(), "{what}");
+            assert!(
+                matches!(&p.start, StartLoad::Fresh(why) if why.contains("is not used")),
+                "{what}: {:?}",
+                p.start
+            );
+            let (cfg, bl) = sd_only();
+            let st = Mutex::new(DaemonState::new(DaemonMode::Enforce, PathBuf::new(), p));
+            let saved = save(&RwLock::new(cfg), &RwLock::new(bl), &st, BootInstant::now);
+            let why = saved.expect_err(what);
+            assert!(why.starts_with(NOT_SAVED), "{what}: {why}");
+        }
+        assert!(files_in(&real).is_empty(), "something was written");
+    }
+
+    /// A run that finds its directory loosened to 0755 removes the saved
+    /// state, so a start after the mode is set back loads nothing older.
+    #[test]
+    fn test_a_start_that_finds_the_directory_open_to_others_removes_the_saved_state() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        drop(parts);
+        assert_eq!(files_in(dir.path()), [START_FILE_NAME, STATE_FILE_NAME]);
+
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o755)).unwrap();
+        let p = Persist::begin(dir.path(), uid, this_boot());
+        assert!(p.not_saved().is_some());
+        assert!(files_in(dir.path()).is_empty(), "the old state stayed");
+
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let mut next = Persist::begin(dir.path(), uid, this_boot());
+        assert!(next.load(BootInstant::now()).is_none());
+        assert_eq!(next.start, StartLoad::Fresh("no saved state".to_string()));
+    }
+
+    #[test]
+    fn test_a_state_file_that_cannot_be_read_gives_fresh_baselines_and_an_error() {
+        let (dir, uid) = state_dir();
+        for bytes in [&b"{}"[..], &b"garbage"[..], &b""[..], &[0xff; 64][..]] {
+            fs::write(dir.path().join(STATE_FILE_NAME), bytes).unwrap();
+            let _ = fs::remove_file(dir.path().join(START_FILE_NAME));
+            let mut p = Persist::begin(dir.path(), uid, this_boot());
+            assert!(p.load(BootInstant::now()).is_none());
+            assert_eq!(p.start.key(), "unreadable");
+            assert!(p.start.reason().is_some());
+        }
+    }
+
+    #[test]
+    fn test_a_write_that_fails_removes_the_state_file_and_logs_once_each_way() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        assert!(dir.path().join(STATE_FILE_NAME).exists());
+
+        // A config list over the limit of the file format: it loaded, and the
+        // daemon watches with it, but the state cannot be written.
+        parts.0.write().unwrap().pci.ignore = (0..=persist::MAX_SETTING_ENTRIES)
+            .map(|i| format!("0000:{i:04x}"))
+            .collect();
+        for _ in 0..3 {
+            let why = save_now(&parts).expect_err("over the limit");
+            assert!(why.starts_with(NOT_SAVED), "{why}");
+            assert!(why.contains("over the limit of 256"), "{why}");
+        }
+        assert!(!dir.path().join(STATE_FILE_NAME).exists(), "removed");
+        assert!(dir.path().join(START_FILE_NAME).exists(), "kept");
+        let st = parts.2.lock().unwrap();
+        assert!(st.not_saved().unwrap().contains("[pci] ignore"));
+        assert_eq!(st.persist.logged.len(), 1, "{:?}", st.persist.logged);
+        assert!(st.persist.logged[0].contains("over the limit of 256"));
+        drop(st);
+
+        parts.0.write().unwrap().pci.ignore.clear();
+        save_now(&parts).unwrap();
+        save_now(&parts).unwrap();
+        assert!(dir.path().join(STATE_FILE_NAME).exists());
+        let st = parts.2.lock().unwrap();
+        assert!(st.not_saved().is_none());
+        assert_eq!(
+            st.persist.logged,
+            vec![
+                st.persist.logged[0].clone(),
+                "the state is saved again".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_the_state_is_written_only_when_it_changed() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        let first = fs::read(&path).unwrap();
+        save_now(&parts).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), first, "nothing changed");
+
+        parts.2.lock().unwrap().mode = DaemonMode::Learn;
+        save_now(&parts).unwrap();
+        assert_ne!(fs::read(&path).unwrap(), first);
+    }
+
+    #[test]
+    fn test_the_stop_removes_both_files_and_nothing_writes_them_again() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        assert_eq!(files_in(dir.path()), vec![START_FILE_NAME, STATE_FILE_NAME]);
+
+        parts.2.lock().unwrap().remove_saved();
+        assert!(files_in(dir.path()).is_empty());
+
+        // A socket command answered during the shutdown.
+        parts.2.lock().unwrap().mode = DaemonMode::Learn;
+        assert!(save_now(&parts).is_err());
+        finish_poll(&parts.0, &parts.1, &parts.2, BootInstant::now);
+        assert!(files_in(dir.path()).is_empty());
+    }
+
+    /// Cerberus F2: `written_at` is read after the lock is taken, so an
+    /// allowance the socket thread granted after the poll read its clock is
+    /// not later than it.
+    #[test]
+    fn test_an_allowance_granted_after_the_poll_read_its_clock_is_saved_and_loads() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        let poll_clock = BootInstant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let granted =
+            Allowance::new(stick("5583"), Grant::Promoted, BootInstant::now(), None).unwrap();
+        parts.2.lock().unwrap().allowances.add(granted).unwrap();
+
+        {
+            let (cfg, bl) = (parts.0.read().unwrap(), parts.1.read().unwrap());
+            let mut st = parts.2.lock().unwrap();
+            let early = st.save_locked(&cfg, &bl, poll_clock);
+            assert!(
+                early.is_err_and(|why| why.contains("later than written_at")),
+                "a clock read before the grant cannot be written_at"
+            );
+        }
+        save_now(&parts).unwrap();
+        let loaded = load_state(
+            dir.path(),
+            uid,
+            this_boot().unwrap().as_ref(),
+            BootInstant::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.allowances.len(), 1);
+        assert_eq!(loaded.allowances[0].id, stick("5583"));
+    }
+
+    /// Cerberus F1: a table of 256 still saves.
+    #[test]
+    fn test_a_full_table_of_allowances_still_saves() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        let now = BootInstant::now();
+        {
+            let mut st = parts.2.lock().unwrap();
+            for i in 0..persist::MAX_ALLOWANCES {
+                let id = DeviceRef::SdCard(card(&format!("0x{i:08x}")));
+                st.allowances
+                    .add(Allowance::new(id, Grant::Paired, now, None).unwrap())
+                    .unwrap();
+            }
+            assert!(st.allowances.is_full());
+        }
+        save_now(&parts).unwrap();
+        let loaded = load_state(
+            dir.path(),
+            uid,
+            this_boot().unwrap().as_ref(),
+            BootInstant::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.allowances.len(), 256);
+    }
+
+    /// Cerberus F1: a window that meets a full table admits nothing, closes,
+    /// and leaves the device the violation it is without a window.
+    #[test]
+    fn test_a_pairing_window_at_a_full_table_admits_nothing() {
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        for i in 0..persist::MAX_ALLOWANCES {
+            let id = DeviceRef::SdCard(card(&format!("0x{i:08x}")));
+            st.allowances
+                .add(Allowance::new(id, Grant::Paired, now, None).unwrap())
+                .unwrap();
+        }
+        window_open(&mut st, now, 60);
+
+        let refused = st
+            .admit_paired(stick("5583"), None, now, true)
+            .expect_err("the table is full");
+
+        assert!(refused.contains("table is full"), "{refused}");
+        assert_eq!(st.allowances.len(), 256);
+        assert!(st.allowances.iter().all(|a| a.id != stick("5583")));
+        assert!(st.pairing.is_none());
+    }
+
+    fn loaded_after_save(mutate: impl FnOnce(&mut DaemonState)) -> (Config, SavedState) {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        mutate(&mut parts.2.lock().unwrap());
+        save_now(&parts).unwrap();
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        let saved = p.load(BootInstant::now()).expect("the state loads");
+        let cfg = parts.0.read().unwrap().clone();
+        (cfg, saved)
+    }
+
+    #[test]
+    fn test_a_start_takes_over_the_saved_state() {
+        let now = BootInstant::now();
+        let (cfg, saved) = loaded_after_save(|st| {
+            st.armed = false;
+            st.disarm_until = Some(after(now, 600));
+            st.mode = DaemonMode::Learn;
+            st.learn_until = Some(after(now, 900));
+            st.pairing = Some(PairingWindow {
+                until: after(now, 30),
+                ttl: Some(Duration::from_secs(120)),
+            });
+            let allowance = Allowance::new(
+                stick("5583"),
+                Grant::Paired,
+                now,
+                Some(Duration::from_secs(300)),
+            )
+            .unwrap();
+            st.allowances.add(allowance).unwrap();
+        });
+        let restored = restore_baselines(&saved, &cfg, true);
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(&saved, &FromSaved::of(&restored));
+
+        assert!(!st.armed);
+        assert_eq!(st.disarm_until, Some(after(now, 600)));
+        assert_eq!(st.mode, DaemonMode::Learn);
+        assert_eq!(st.learn_until, Some(after(now, 900)));
+        assert_eq!(st.pairing.map(|w| w.until), Some(after(now, 30)));
+        let a = st.allowances.iter().next().expect("the allowance");
+        assert_eq!(a.expires_at, Some(after(now, 300)), "it keeps its expiry");
+        assert_eq!(restored.sdcard.map(|s| s.len()), Some(1));
+    }
+
+    /// A disarm that ran out while the daemon was down re-arms at the first
+    /// poll and takes new baselines, as it would have without the crash.
+    #[test]
+    fn test_a_disarm_that_ran_out_meanwhile_rearms_with_fresh_baselines() {
+        let now = BootInstant::now();
+        let (cfg, saved) = loaded_after_save(|st| {
+            st.armed = false;
+            st.disarm_until = Some(now);
+        });
+        let restored = restore_baselines(&saved, &cfg, true);
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(&saved, &FromSaved::of(&restored));
+
+        assert!(st.rearm_if_expired(BootInstant::now()));
+        assert!(st.armed && st.rebaseline_pending);
+    }
+
+    #[test]
+    fn test_a_state_waiting_for_new_baselines_restores_none() {
+        let (cfg, saved) = loaded_after_save(|st| st.rebaseline_pending = true);
+        let restored = restore_baselines(&saved, &cfg, true);
+        assert_eq!(FromSaved::of(&restored), FromSaved::default());
+    }
+
+    #[test]
+    fn test_a_bus_whose_settings_changed_takes_a_fresh_baseline_and_the_others_keep_theirs() {
+        let (cfg, saved) = loaded_after_save(|_| {});
+        let mut saved = saved;
+        saved.buses.pci = SavedBus {
+            watched: true,
+            baseline: Some(plugkill_core::pci::PciSnapshot::from_set(
+                ["0000:00:02.0".to_string()].into(),
+            )),
+        };
+        saved.buses.lid = SavedBus {
+            watched: true,
+            baseline: Some(plugkill_core::lid::LidState::Open),
+        };
+        let mut watching = cfg.clone();
+        watching.general.watch_pci = true;
+        watching.general.watch_lid = true;
+
+        let kept = FromSaved::of(&restore_baselines(&saved, &watching, true));
+        assert!(kept.sdcard && kept.pci && kept.lid, "{kept:?}");
+
+        let mut ignore = watching.clone();
+        ignore.pci.ignore = vec!["0000:00:02.0".to_string()];
+        let kept = FromSaved::of(&restore_baselines(&saved, &ignore, true));
+        assert!(
+            !kept.pci && kept.sdcard && kept.lid,
+            "[pci] ignore changed: {kept:?}"
+        );
+
+        let mut off = watching.clone();
+        off.general.watch_lid = false;
+        let kept = FromSaved::of(&restore_baselines(&saved, &off, true));
+        assert!(
+            !kept.lid && kept.sdcard && kept.pci,
+            "lid switched off: {kept:?}"
+        );
+
+        // A bus switched on that the file has no baseline for.
+        let mut usb = watching.clone();
+        usb.general.watch_usb = true;
+        let kept = FromSaved::of(&restore_baselines(&saved, &usb, true));
+        assert!(!kept.usb && kept.sdcard, "{kept:?}");
+    }
+
+    #[test]
+    fn test_network_interfaces_and_display_ignore_are_settings_of_their_bus() {
+        let (cfg, mut saved) = loaded_after_save(|_| {});
+        saved.buses.network = SavedBus {
+            watched: true,
+            baseline: Some(plugkill_core::network::NetworkSnapshot::from_map(
+                [("eth0".to_string(), plugkill_core::network::LinkState::Up)].into(),
+            )),
+        };
+        saved.buses.network_interfaces = vec!["eth0".to_string()];
+        saved.buses.display = SavedBus {
+            watched: true,
+            baseline: Some(plugkill_core::display::DisplaySnapshot {
+                connectors: vec![],
+                opaque_generation: None,
+            }),
+        };
+        let mut watching = cfg;
+        watching.general.watch_network = true;
+        watching.general.watch_display = true;
+        watching.network.interfaces = vec!["eth0".to_string()];
+
+        let kept = FromSaved::of(&restore_baselines(&saved, &watching, true));
+        assert!(kept.network && kept.display, "{kept:?}");
+
+        let mut changed = watching.clone();
+        changed.network.interfaces = vec!["eth1".to_string()];
+        changed.display.ignore = vec!["eDP-1".to_string()];
+        let kept = FromSaved::of(&restore_baselines(&saved, &changed, true));
+        assert!(!kept.network && !kept.display && kept.sdcard, "{kept:?}");
+
+        // Where the display baseline is a counter of the running process.
+        let kept = FromSaved::of(&restore_baselines(&saved, &watching, false));
+        assert!(!kept.display && kept.network, "{kept:?}");
+    }
+
+    /// A grace period goes on only on a bus that kept its baseline. A fresh
+    /// baseline starts with no countdown, as a re-arm does.
+    #[test]
+    fn test_a_grace_start_is_restored_only_with_its_baseline() {
+        let t0 = BootInstant::now();
+        let (_, saved) = loaded_after_save(|st| {
+            st.lid_close_at = Some(t0);
+            st.power_unplug_at = Some(t0);
+            st.power_trigger_once_fired = true;
+            st.network_link_down_at = Some(t0);
+        });
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(
+            &saved,
+            &FromSaved {
+                lid: true,
+                ..FromSaved::default()
+            },
+        );
+        assert_eq!(st.lid_close_at, Some(t0));
+        assert_eq!(st.power_unplug_at, None);
+        assert!(!st.power_trigger_once_fired);
+        assert_eq!(st.network_link_down_at, None);
     }
 }

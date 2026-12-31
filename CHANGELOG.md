@@ -9,6 +9,18 @@ change between minor versions, and any such change is listed here.
 
 ### Added
 
+- The daemon saves its state in `/run/plugkill-state`, or
+  `/var/run/plugkill-state` on FreeBSD, set with the new `--state-dir`.
+  A start after a crash loads it and compares against the baselines from
+  before the crash. A deliberate stop removes it. The NixOS module and
+  the FreeBSD rc script make the directory; a systemd unit of your own
+  needs it in `ReadWritePaths` with the `-` prefix and a tmpfiles rule,
+  see the README.
+- `--status` fields `state_saved` and `state_not_saved_reason`, which say
+  whether the state on disk is current, and `state_start` and
+  `state_start_reason`, which say whether the start loaded the saved
+  state (`loaded`), took fresh baselines (`fresh`) or could not read it
+  (`unreadable`).
 - Two warnings at start and on reload for `folders_to_remove`: one for a
   listed folder that is a symlink, which names its target, and one for a
   listed folder whose directory somebody other than root can write to.
@@ -47,6 +59,16 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- A crash, a watchdog kill or an OOM kill no longer accepts what was
+  plugged in or pulled while the daemon was down: the restarted daemon
+  compares against the saved baselines, so that change is a violation.
+  Allowances, a pairing window, disarm, the mode and a running grace
+  period carry over a crash too. On FreeBSD the display baseline does not.
+- The allowance table holds at most 256 allowances. `--allow-last` refuses
+  the 257th, `--pair` opens no window while the table is full, and a
+  window still open when it fills admits nothing.
+- A command that changes the state answers after the state is written,
+  and says so when it could not be written.
 - A listed folder that is a symlink is no longer followed: a kill removes
   the link and leaves its target alone, as it already did for a listed
   file. If `folders_to_remove` names a link, put the real path there.
@@ -94,11 +116,10 @@ change between minor versions, and any such change is listed here.
   the link still down then. A lid that this check is the first to see
   closed fires without a grace period, where it used to start one. A grace
   period fires at logind's suspend signal even when logind then calls the
-  suspend off. After a resume plugkill checks at once. With
-  `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly
-  ends in a kill at the resume: the network manager takes the link down
-  before the machine sleeps, and the check at the resume comes before the
-  link is back.
+  suspend off. After a resume plugkill checks at once. A network link that
+  goes down after the suspend signal gets its whole `grace_secs` from the
+  resume, where it used to run out during the sleep and kill at the resume.
+  It starts again once: a second suspend before the link is back kills.
 - Linux: a kill that has started blocks sleep. With `watch_lid` on,
   plugkill holds logind's delay inhibitor the whole time, so every suspend
   waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill
@@ -311,6 +332,10 @@ change between minor versions, and any such change is listed here.
   power-off, and plugkill no longer looks for `swapon` at start.
 - NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
   120 s, so a shutdown during a kill no longer ends it before its deadline.
+- The plugkill and plugkill-relay daemons no longer wait for whatever reads
+  their standard error. When it stops taking lines, the lines are dropped,
+  and once it takes them again one line says how many, such as
+  `plugkill log: 17 lines dropped, standard error could not take them`.
 
 ### Fixed
 
@@ -380,6 +405,10 @@ change between minor versions, and any such change is listed here.
   ran on without receiving KILLs.
 - plugkill-gui: the dashboard footer gives the uptime and the number of
   violations on two lines. Before, a long uptime cut the line off.
+- plugkill-gui: the dashboard shows the name of every bus in full, and a
+  reading that does not fit beside the name goes under it. Before, the
+  tile cut the name, so under a wide font Power read "Po..." beside "on
+  battery".
 
 ### Security
 

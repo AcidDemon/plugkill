@@ -1,5 +1,5 @@
 use log::{error, info, warn};
-use plugkill_core::ipc;
+use plugkill_core::{ipc, log_queue};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -191,6 +191,7 @@ fn status(socket_path: &Path, timeout: Duration) -> Result<serde_json::Value, St
 /// off command. Each failure is logged at error.
 pub fn force_poweroff() {
     error!("powering off directly");
+    log_queue::drain();
     let e = reboot_power_off();
     error!("power-off: reboot(2) failed: {e}");
 

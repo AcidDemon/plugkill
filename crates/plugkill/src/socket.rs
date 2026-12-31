@@ -658,7 +658,18 @@ fn handle_request(
     }
 
     let peer_uid = creds.map(|c| c.uid);
-    match req {
+    let saves = matches!(
+        req,
+        Request::Disarm { .. }
+            | Request::Arm
+            | Request::Learn { .. }
+            | Request::Enforce
+            | Request::Pair { .. }
+            | Request::AllowLast { .. }
+            | Request::Revoke { .. }
+            | Request::RevokeAll
+    );
+    let response = match req {
         Request::Status => handle_status(state, config, baselines),
         Request::Devices => handle_devices(config),
         Request::Violations => handle_violations(state),
@@ -677,7 +688,35 @@ fn handle_request(
         Request::Revoke { selector } => handle_revoke(state, &selector, peer_uid),
         Request::RevokeAll => handle_revoke_all(state, peer_uid),
         Request::Kill { reason } => handle_kill(state, &reason, peer_uid),
+    };
+    if saves && response.ok {
+        answer_after_save(response, state, config, baselines)
+    } else {
+        response
     }
+}
+
+/// A command that changed the state answers once the state file holds the
+/// change. A write that fails leaves the command in effect, and the answer
+/// says the state is not saved.
+fn answer_after_save(
+    mut response: Response,
+    state: &Arc<Mutex<DaemonState>>,
+    config: &Arc<RwLock<Config>>,
+    baselines: &Arc<RwLock<Baselines>>,
+) -> Response {
+    let saved = crate::daemon_state::save(config, baselines, state, BootInstant::now);
+    if let Some(data) = response.data.as_mut().and_then(|d| d.as_object_mut()) {
+        data.insert("state_saved".into(), saved.is_ok().into());
+        if let Err(why) = saved {
+            if let Some(message) = data.get("message").and_then(|m| m.as_str()) {
+                let message = format!("{message} ({why})");
+                data.insert("message".into(), message.into());
+            }
+            data.insert("state_not_saved_reason".into(), why.into());
+        }
+    }
+    response
 }
 
 /// Status spelling of a power reading: lowercase and stable, unlike `Display`.
@@ -876,6 +915,7 @@ fn handle_status(
         .pairing
         .as_ref()
         .map(|w| w.until.saturating_duration_since(now).as_secs());
+    let not_saved = st.not_saved();
 
     Response::ok(serde_json::json!({
         "armed": st.armed,
@@ -910,6 +950,10 @@ fn handle_status(
         // The file this daemon actually loaded, so a client reads the same one
         // rather than guessing a default (C1, H1). Empty when nothing set it.
         "config_path": st.config_path.display().to_string(),
+        "state_saved": not_saved.is_none(),
+        "state_not_saved_reason": not_saved,
+        "state_start": st.start_load().key(),
+        "state_start_reason": st.start_load().reason(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -1453,6 +1497,13 @@ fn handle_pair(
         }));
     }
 
+    // A window could only meet a full table, which admits nothing.
+    if st.allowances.is_full() {
+        return Response::err(format!(
+            "no pairing window opened: {}",
+            plugkill_core::allowances::TableFull
+        ));
+    }
     let Some(until) = BootInstant::now().checked_add(Duration::from_secs(window_secs)) else {
         return Response::err("window_secs does not fit on the clock");
     };
@@ -1508,7 +1559,9 @@ fn handle_allow_last(
         Ok(allowance) => allowance.with_name(last.name.clone()),
         Err(e) => return Response::err(e),
     };
-    st.allowances.add(allowance);
+    if let Err(e) = st.allowances.add(allowance) {
+        return Response::err(format!("{selector} not allowed: {e}"));
+    }
     info!(
         "allowed {selector}{} promoted from the last violation, asked for by {}",
         named(&last.name),
@@ -4278,5 +4331,217 @@ mod tests {
             "revoking only removes a permission, so it must not ask: {:?}",
             never.calls()
         );
+    }
+
+    // --- the state file ---------------------------------------------------
+
+    use plugkill_core::persist::{BootId, SavedState, load_state};
+
+    fn boot() -> Option<BootId> {
+        Some(BootId::from_bytes([9; 16]))
+    }
+
+    /// `parts(false)` with a state directory, so the commands write a state
+    /// file. The directory owner stands in for root.
+    #[allow(clippy::type_complexity)]
+    fn saving_parts() -> (
+        tempfile::TempDir,
+        u32,
+        Arc<Mutex<DaemonState>>,
+        Arc<RwLock<Config>>,
+        Arc<RwLock<Baselines>>,
+    ) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let (st, cfg, bl) = parts(false);
+        st.lock().unwrap().persist =
+            crate::daemon_state::Persist::begin(dir.path(), uid, Ok(boot()));
+        (dir, uid, st, cfg, bl)
+    }
+
+    fn on_disk(dir: &Path, uid: u32) -> SavedState {
+        load_state(dir, uid, boot().as_ref(), BootInstant::now())
+            .unwrap()
+            .expect("a state file")
+    }
+
+    fn last_violation_on(st: &Arc<Mutex<DaemonState>>, product: &str) {
+        let id = DeviceRef::Usb(plugkill_core::usb::UsbDeviceId {
+            vendor_id: "0781".to_string(),
+            product_id: product.to_string(),
+        });
+        st.lock().unwrap().record_violation(Violation::device(
+            format!("USB VIOLATION: 0781:{product}"),
+            id,
+            None,
+            true,
+        ));
+    }
+
+    /// Each of the eight commands answers once the state file holds what it
+    /// changed: the file is read straight after the answer.
+    #[test]
+    fn test_each_command_that_changes_the_state_answers_after_the_write() {
+        let (dir, uid, st, cfg, bl) = saving_parts();
+        let run = |req: Request| {
+            let label = format!("{req:?}");
+            let resp = handle_request(
+                req,
+                &st,
+                &cfg,
+                &bl,
+                ROOT,
+                &FakeAuthority::refusing(),
+                &file_loads,
+            );
+            assert!(resp.ok, "{label}: {:?}", resp.error);
+            let data = resp.data.unwrap();
+            assert_eq!(data["state_saved"], true, "{label}: {data}");
+            on_disk(dir.path(), uid)
+        };
+
+        let saved = run(Request::Disarm { timeout_secs: 60 });
+        assert!(!saved.armed && saved.disarm_until.is_some(), "disarm");
+        let saved = run(Request::Arm);
+        assert!(saved.armed && saved.rebaseline_pending, "arm");
+        let saved = run(Request::Learn { timeout_secs: None });
+        assert!(saved.mode == DaemonMode::Learn && saved.learn_until.is_some());
+        let saved = run(Request::Enforce);
+        assert_eq!(saved.mode, DaemonMode::Enforce, "enforce");
+        let saved = run(Request::Pair {
+            window_secs: 60,
+            for_secs: None,
+        });
+        assert!(saved.pairing.is_some(), "pair");
+        last_violation_on(&st, "5583");
+        let saved = run(Request::AllowLast { for_secs: None });
+        assert_eq!(saved.allowances.len(), 1, "allow-last");
+        let saved = run(Request::Revoke {
+            selector: "usb:0781:5583".to_string(),
+        });
+        assert!(saved.allowances.is_empty(), "revoke");
+        last_violation_on(&st, "5584");
+        run(Request::AllowLast { for_secs: None });
+        let saved = run(Request::RevokeAll);
+        assert!(saved.allowances.is_empty(), "revoke-all");
+    }
+
+    /// A write that fails leaves the command in effect, and the answer and
+    /// `status` say the state is not saved, with the writer's reason.
+    #[test]
+    fn test_a_command_whose_write_fails_takes_effect_and_says_not_saved() {
+        let (dir, _uid, st, cfg, bl) = saving_parts();
+        cfg.write().unwrap().display.ignore = (0..=plugkill_core::persist::MAX_SETTING_ENTRIES)
+            .map(|i| format!("DP-{i}"))
+            .collect();
+
+        let resp = handle_disarm_via_request(&st, &cfg, &bl);
+        assert!(resp.ok, "the disarm still takes effect");
+        assert!(!st.lock().unwrap().armed);
+        let data = resp.data.unwrap();
+        let message = data["message"].as_str().unwrap();
+        assert!(message.starts_with("disarmed for"), "{message}");
+        assert!(
+            message.contains(crate::daemon_state::NOT_SAVED),
+            "{message}"
+        );
+        assert_eq!(data["state_saved"], false);
+        assert!(
+            data["state_not_saved_reason"]
+                .as_str()
+                .unwrap()
+                .contains("[display] ignore"),
+            "{data}"
+        );
+        assert!(
+            !dir.path()
+                .join(plugkill_core::persist::STATE_FILE_NAME)
+                .exists()
+        );
+
+        let status = handle_status(&st, &cfg, &bl).data.unwrap();
+        assert_eq!(status["state_saved"], false);
+        assert!(
+            status["state_not_saved_reason"]
+                .as_str()
+                .unwrap()
+                .starts_with(crate::daemon_state::NOT_SAVED)
+        );
+    }
+
+    fn handle_disarm_via_request(
+        st: &Arc<Mutex<DaemonState>>,
+        cfg: &Arc<RwLock<Config>>,
+        bl: &Arc<RwLock<Baselines>>,
+    ) -> Response {
+        handle_request(
+            Request::Disarm { timeout_secs: 60 },
+            st,
+            cfg,
+            bl,
+            ROOT,
+            &FakeAuthority::refusing(),
+            &file_loads,
+        )
+    }
+
+    #[test]
+    fn test_status_says_whether_the_state_is_saved_and_what_the_start_did() {
+        let (st, cfg, bl) = parts(false);
+        let data = handle_status(&st, &cfg, &bl).data.unwrap();
+        assert_eq!(data["state_saved"], false);
+        assert_eq!(data["state_start"], "fresh");
+        assert!(data["state_start_reason"].is_string());
+
+        let (_dir, _uid, st, cfg, bl) = saving_parts();
+        handle_disarm_via_request(&st, &cfg, &bl);
+        let data = handle_status(&st, &cfg, &bl).data.unwrap();
+        assert_eq!(data["state_saved"], true);
+        assert!(data["state_not_saved_reason"].is_null());
+        assert_eq!(data["state_start"], "fresh");
+        assert_eq!(data["state_start_reason"], "no saved state");
+    }
+
+    fn fill_the_table(st: &Arc<Mutex<DaemonState>>) {
+        let now = BootInstant::now();
+        let mut st = st.lock().unwrap();
+        for i in 0..plugkill_core::persist::MAX_ALLOWANCES {
+            let id: DeviceRef = format!("sdcard:0x{i:08x}").parse().unwrap();
+            st.allowances
+                .add(Allowance::new(id, Grant::Paired, now, None).unwrap())
+                .unwrap();
+        }
+    }
+
+    /// Cerberus F1: at a full table `allow-last` and `pair` answer an error
+    /// that names the limit, and `pair` opens no window. Closing one still
+    /// works.
+    #[test]
+    fn test_allow_last_and_pair_refuse_at_a_full_table() {
+        let (st, _, _) = parts(false);
+        fill_the_table(&st);
+        last_violation_on(&st, "5583");
+
+        let resp = handle_allow_last(&st, None, Some(0), true);
+        assert!(!resp.ok);
+        assert!(resp.error.as_deref().unwrap().contains("256"), "{resp:?}");
+        assert_eq!(st.lock().unwrap().allowances.len(), 256);
+
+        let resp = handle_pair(&st, 60, None, Some(0));
+        assert!(!resp.ok);
+        assert!(resp.error.as_deref().unwrap().contains("256"), "{resp:?}");
+        assert!(st.lock().unwrap().pairing.is_none(), "no window opened");
+
+        st.lock().unwrap().pairing = Some(PairingWindow {
+            until: BootInstant::now(),
+            ttl: None,
+        });
+        assert!(
+            handle_pair(&st, 0, None, Some(0)).ok,
+            "closing is never refused"
+        );
+        assert!(st.lock().unwrap().pairing.is_none());
     }
 }

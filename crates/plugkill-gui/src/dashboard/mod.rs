@@ -19,6 +19,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const WIDTH: i32 = 352;
 
+// The padding and the border of `.dashboard` and the padding of `.well` and
+// of `.tile` in style.css, on each side. A test reads them there.
+const CARD_PADDING: i32 = 14;
+const CARD_BORDER: i32 = 1;
+const WELL_PADDING: i32 = 5;
+const TILE_PADDING: i32 = 8;
+
+const COLUMN_GAP: i32 = 6;
+const TILE_GAP: i32 = 6;
+const LAMP: i32 = 7;
+const ICON: i32 = 14;
+
+/// The width of a column of tiles, 153 px: the window less the padding and
+/// the border of the card, the padding of the well and the gap between the
+/// columns, split in two.
+const COLUMN: i32 = (WIDTH - 2 * (CARD_PADDING + CARD_BORDER) - 2 * WELL_PADDING - COLUMN_GAP) / 2;
+
+/// What a tile leaves its name and its reading side by side, 98 px: a column
+/// less the tile's padding, the lamp, the icon and the three gaps between
+/// the lamp, the icon, the name and the reading.
+const TILE_TEXT: i32 = COLUMN - 2 * TILE_PADDING - LAMP - ICON - 3 * TILE_GAP;
+
 type TileWidgets = (
     gtk::Box,
     gtk::Box,
@@ -252,30 +274,31 @@ impl Dashboard {
         root.append(&watching);
         let grid = gtk::Grid::builder()
             .row_spacing(6)
-            .column_spacing(6)
+            .column_spacing(COLUMN_GAP)
             .column_homogeneous(true)
             .build();
         grid.add_css_class("well");
         let mut tiles = Vec::new();
         for i in 0..plugkill_core::ipc::BUSES.len() {
-            let tile = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let tile = gtk::Box::new(gtk::Orientation::Horizontal, TILE_GAP);
             tile.add_css_class("tile");
             // The lamp says watched or not; the size request is the whole widget.
             let lamp = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             lamp.add_css_class("lamp");
-            lamp.set_size_request(7, 7);
+            lamp.set_size_request(LAMP, LAMP);
             lamp.set_halign(gtk::Align::Center);
             lamp.set_valign(gtk::Align::Center);
             let icon = gtk::Image::new();
-            // 16 px plus the lamp overflows the 154 px column, so "Power" ellipsizes
-            // next to "on battery".
-            icon.set_pixel_size(14);
+            // 2 px under the usual 16, to give the name and its reading more
+            // room beside each other.
+            icon.set_pixel_size(ICON);
             icon.add_css_class("tile-icon");
             let name = label(&["tile-name"]);
-            name.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            // An amber tile's state goes under its name: beside it, "monitor
-            // only" leaves no room for "Power", let alone "Thunderbolt".
+            // The name is never cut. Under it go an amber tile's state, and a
+            // reading too wide to go beside it: `update` measures both texts.
+            // Only a reading too wide even there is cut.
             let note = label(&["tile-value"]);
+            note.set_ellipsize(gtk::pango::EllipsizeMode::End);
             note.set_visible(false);
             let names = gtk::Box::new(gtk::Orientation::Vertical, 0);
             names.set_hexpand(true);
@@ -444,9 +467,14 @@ impl Dashboard {
                     tile.set_visible(true);
                     icon.set_icon_name(Some(t.icon));
                     name.set_label(t.name);
-                    let (shown, hidden) = match t.lamp {
-                        Lamp::Warn => (note, value),
-                        Lamp::On | Lamp::Off => (value, note),
+                    // A label that neither wraps nor ellipsizes has its whole
+                    // text in its layout, shown or hidden.
+                    value.set_label(&t.value);
+                    let width = |l: &gtk::Label| l.layout().pixel_size().0;
+                    let (shown, hidden) = if beside(t.lamp, width(name), width(value)) {
+                        (value, note)
+                    } else {
+                        (note, value)
                     };
                     shown.set_label(&t.value);
                     shown.set_visible(true);
@@ -588,6 +616,12 @@ fn light_theme(text: gdk::RGBA) -> bool {
     0.2126 * text.red() + 0.7152 * text.green() + 0.0722 * text.blue() <= 0.5
 }
 
+/// Whether a tile's reading goes beside its name, from the widths the two
+/// texts are drawn at. An amber tile's state always goes under the name.
+fn beside(lamp: Lamp, name_px: i32, value_px: i32) -> bool {
+    lamp != Lamp::Warn && name_px + value_px <= TILE_TEXT
+}
+
 /// The disarm countdown: a faint full track, and the remaining time over it,
 /// both in the area's CSS colour, which is the theme's warning colour.
 fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i32, fraction: f64) {
@@ -606,7 +640,7 @@ fn draw_ring(cr: &gtk::cairo::Context, colour: gdk::RGBA, width: i32, height: i3
 
 #[cfg(test)]
 mod tests {
-    use super::light_theme;
+    use super::{CARD_BORDER, CARD_PADDING, Lamp, TILE_PADDING, WELL_PADDING, beside, light_theme};
     use gtk::gdk::RGBA;
     use std::collections::BTreeSet;
 
@@ -787,5 +821,67 @@ mod tests {
         assert!(light_theme(RGBA::new(0.180, 0.204, 0.212, 1.0)));
         assert!(light_theme(RGBA::new(0.0, 0.0, 0.0, 0.8)));
         assert!(!light_theme(RGBA::new(0.937, 0.945, 0.961, 1.0)));
+    }
+
+    /// Widths in DejaVu Sans, the font of the README pictures, as a tile
+    /// measures them. "Network" with "2 down" takes all of the room.
+    #[test]
+    fn test_a_reading_goes_beside_its_name_only_when_both_fit() {
+        for (name, name_px, value, value_px, lamp, fits) in [
+            ("Power", 40, "on battery", 60, Lamp::On, false),
+            ("Display", 48, "watching", 53, Lamp::On, false),
+            ("Network", 55, "unknown", 53, Lamp::On, false),
+            ("Network", 55, "12 down", 50, Lamp::On, false),
+            ("Power", 40, "on AC", 34, Lamp::On, true),
+            ("Thunderbolt", 80, "off", 15, Lamp::Off, true),
+            ("Network", 55, "2 down", 43, Lamp::On, true),
+            // Amber: under the name, though it would fit beside it.
+            ("PCI", 21, "no baseline", 67, Lamp::Warn, false),
+        ] {
+            assert_eq!(beside(lamp, name_px, value_px), fits, "{name} with {value}");
+        }
+    }
+
+    /// The room of a tile counts these sizes as style.css sets them, one
+    /// length for all four sides, and no other size in these rules.
+    #[test]
+    fn test_a_tile_has_the_room_the_stylesheet_leaves_it() {
+        let all = declarations(STYLE);
+        let widths = |selector: &str| -> Vec<String> {
+            all.iter()
+                .filter(|(s, ..)| s.split(',').any(|part| part.trim() == selector))
+                .filter(|(_, p, _)| {
+                    matches!(
+                        p.as_str(),
+                        "padding"
+                            | "padding-left"
+                            | "padding-right"
+                            | "margin"
+                            | "margin-left"
+                            | "margin-right"
+                            | "border"
+                            | "border-width"
+                            | "border-left"
+                            | "border-right"
+                            | "border-left-width"
+                            | "border-right-width"
+                    )
+                })
+                // A border's width comes before its style and its colour.
+                .map(|(_, p, v)| match p.as_str() {
+                    "border" => format!("{p}: {}", v.split_whitespace().next().unwrap_or("")),
+                    _ => format!("{p}: {v}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            widths(".dashboard"),
+            [
+                format!("border: {CARD_BORDER}px"),
+                format!("padding: {CARD_PADDING}px")
+            ]
+        );
+        assert_eq!(widths(".well"), [format!("padding: {WELL_PADDING}px")]);
+        assert_eq!(widths(".tile"), [format!("padding: {TILE_PADDING}px")]);
     }
 }
