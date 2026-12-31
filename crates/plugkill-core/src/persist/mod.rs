@@ -22,7 +22,8 @@ pub use start_file::{
 pub use state_file::{
     BusState, MAX_ALLOWANCES, MAX_BASELINE_ENTRIES, MAX_ID_LEN, MAX_NAME_LEN, MAX_SELECTOR_LEN,
     MAX_SETTING_ENTRIES, MAX_STATE_FILE_SIZE, STATE_FILE_NAME, STATE_VERSION, SavedBuses,
-    SavedPairing, SavedState, decode_state, encode_state, load_state, remove_state, save_state,
+    SavedNetworkHold, SavedPairing, SavedState, decode_state, encode_state, load_state,
+    remove_state, save_state,
 };
 
 use crate::clock::BootInstant;

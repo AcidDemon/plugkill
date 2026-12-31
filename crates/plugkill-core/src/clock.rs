@@ -81,6 +81,10 @@ pub struct SleepClocks {
 impl SleepClocks {
     #[cfg(target_os = "linux")]
     pub fn now() -> Self {
+        // The monotonic clock first, on purpose: a delay between the two
+        // reads is then added to `slept` and reads as a sleep, which only
+        // ends a wait early. In the other order the delay would be
+        // subtracted, and a short sleep could stay hidden.
         let awake = read_clock(libc::CLOCK_MONOTONIC);
         let boot = read_clock(libc::CLOCK_BOOTTIME);
         Self {

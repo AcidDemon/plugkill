@@ -1,10 +1,11 @@
 use log::{error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
-use plugkill_core::clock::BootInstant;
+use plugkill_core::clock::{BootInstant, SleepClocks};
 use plugkill_core::config::Config;
 pub use plugkill_core::persist::KillRecord;
 use plugkill_core::persist::{
-    self, BootId, BusState as SavedBus, SavedBuses, SavedPairing, SavedState, StartRecord,
+    self, BootId, BusState as SavedBus, SavedBuses, SavedNetworkHold, SavedPairing, SavedState,
+    StartRecord,
 };
 use plugkill_core::state::{Baselines, DaemonMode, DeviceNames};
 use std::collections::VecDeque;
@@ -25,6 +26,25 @@ const HISTORY_LEN: usize = 50;
 pub struct Grace {
     pub until: BootInstant,
     pub reason: String,
+}
+
+/// The clock readings a running suspend is measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunningSuspend {
+    /// The monotonic clock at the first `true` of this suspend.
+    pub awake_at_first_signal: Duration,
+    /// The boot clock's lead on the monotonic clock at the latest `true`.
+    pub slept_at_signal: Duration,
+}
+
+/// Grace starts taken over from the state file that a sleep while the daemon
+/// was down has ended. The check of each bus fires for its start as for a
+/// grace counting down when the machine goes to sleep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndedBySleep {
+    pub power: Option<BootInstant>,
+    pub network: Option<BootInstant>,
+    pub lid: Option<BootInstant>,
 }
 
 /// An open pairing window. While one is open, the next device to appear on a
@@ -117,9 +137,10 @@ pub struct DaemonState {
     pub network_down_suspends: u64,
     /// The network grace started while suspending and waits for the end of
     /// that suspend to start again.
-    pub network_down_held: bool,
+    pub network_down_held: Option<RunningSuspend>,
     /// When lid was closed (for grace period tracking).
     pub lid_close_at: Option<BootInstant>,
+    pub ended_by_sleep: EndedBySleep,
     /// Set only while the power checker holds back a violation for
     /// `grace_secs`. Cleared when AC returns, when the grace runs out and the
     /// violation fires, while `require_locked` is unmet, and on re-baseline.
@@ -163,8 +184,9 @@ impl DaemonState {
             power_trigger_once_fired: false,
             network_link_down_at: None,
             network_down_suspends: 0,
-            network_down_held: false,
+            network_down_held: None,
             lid_close_at: None,
+            ended_by_sleep: EndedBySleep::default(),
             power_grace: None,
             network_grace: None,
             lid_grace: None,
@@ -191,7 +213,7 @@ impl DaemonState {
     pub fn clear_network_down(&mut self) {
         self.network_link_down_at = None;
         self.network_down_suspends = 0;
-        self.network_down_held = false;
+        self.network_down_held = None;
     }
 
     /// Record a violation at the head of the history, dropping the oldest past
@@ -349,6 +371,7 @@ impl DaemonState {
         SavedState {
             boot_id: self.persist.boot_id,
             written_at: now,
+            slept_at_write: SleepClocks::now().slept,
             buses: SavedBuses {
                 usb: saved_bus(g.watch_usb, &bl.usb),
                 thunderbolt: saved_bus(g.watch_thunderbolt, &bl.thunderbolt),
@@ -375,6 +398,11 @@ impl DaemonState {
             learn_until: self.learn_until,
             power_unplug_at: self.power_unplug_at,
             network_link_down_at: self.network_link_down_at,
+            network_hold: self.network_down_held.map(|s| SavedNetworkHold {
+                suspend: self.network_down_suspends,
+                awake_at_signal: s.awake_at_first_signal,
+                slept_at_signal: s.slept_at_signal,
+            }),
             lid_close_at: self.lid_close_at,
             power_trigger_once_fired: self.power_trigger_once_fired,
         }
@@ -383,7 +411,12 @@ impl DaemonState {
     /// Take over a loaded state. `from_saved` says which baselines the start
     /// restored: a grace period goes on from its saved start only on a bus
     /// that kept its baseline, as `capture_baselines` clears it for a new one.
-    pub fn restore(&mut self, saved: &SavedState, from_saved: &FromSaved) {
+    ///
+    /// When the machine has slept since the write, by `now`, a grace start
+    /// goes into `ended_by_sleep`. A marked network grace stays marked: the
+    /// poll loop takes its suspend over and ends it by the clocks.
+    pub fn restore(&mut self, saved: &SavedState, from_saved: &FromSaved, now: SleepClocks) {
+        let slept = now.slept.saturating_sub(saved.slept_at_write) > crate::SLEEP_SEEN_ABOVE;
         self.armed = saved.armed;
         self.disarm_until = saved.disarm_until;
         self.mode = saved.mode;
@@ -398,16 +431,47 @@ impl DaemonState {
                 error!("saved allowance {} not restored: {e}", allowance.id);
             }
         }
+        let ended = |start: Option<BootInstant>| start.filter(|_| slept);
         if from_saved.power {
             self.power_unplug_at = saved.power_unplug_at;
             self.power_trigger_once_fired = saved.power_trigger_once_fired;
+            self.ended_by_sleep.power = ended(saved.power_unplug_at);
         }
         if from_saved.network {
             self.network_link_down_at = saved.network_link_down_at;
+            match saved.network_hold {
+                Some(hold) => {
+                    self.network_down_suspends = hold.suspend;
+                    // The growth since the write counts as well as the
+                    // growth since the signal.
+                    self.network_down_held = Some(RunningSuspend {
+                        awake_at_first_signal: hold.awake_at_signal,
+                        slept_at_signal: hold.slept_at_signal.min(saved.slept_at_write),
+                    });
+                }
+                None => self.ended_by_sleep.network = ended(saved.network_link_down_at),
+            }
         }
         if from_saved.lid {
             self.lid_close_at = saved.lid_close_at;
+            self.ended_by_sleep.lid = ended(saved.lid_close_at);
         }
+    }
+
+    /// Write the state before a marked network grace counts from its new
+    /// start, so that a crash cannot start it again from the old mark. Ok
+    /// without a write when nothing is saved in this run. The caller holds
+    /// the config, baselines and state locks, in that order.
+    pub fn save_before_counting(
+        &mut self,
+        cfg: &Config,
+        bl: &Baselines,
+        now: BootInstant,
+    ) -> Result<(), String> {
+        if self.persist.dir.is_none() {
+            return Ok(());
+        }
+        self.save_locked(cfg, bl, now)
     }
 
     /// Write the state file if what it would hold has changed since the last
@@ -785,11 +849,13 @@ impl Persist {
         }
     }
 
-    /// Whether `state` holds what the last write did, `written_at` aside.
+    /// Whether `state` holds what the last write did, the two clock readings
+    /// of the write aside.
     fn unchanged(&self, state: &SavedState) -> bool {
         self.last_saved.as_ref().is_some_and(|last| {
             SavedState {
                 written_at: state.written_at,
+                slept_at_write: state.slept_at_write,
                 ..last.clone()
             } == *state
         })
@@ -1845,6 +1911,19 @@ mod tests {
         (cfg, saved)
     }
 
+    /// The clocks at a start `slept` seconds of sleep after the write.
+    fn slept_since(saved: &SavedState, slept: u64) -> SleepClocks {
+        SleepClocks {
+            awake: Duration::from_secs(1_000_000),
+            slept: saved.slept_at_write + Duration::from_secs(slept),
+        }
+    }
+
+    /// The clocks at a start with no sleep since the write.
+    fn awake_since(saved: &SavedState) -> SleepClocks {
+        slept_since(saved, 0)
+    }
+
     #[test]
     fn test_a_start_takes_over_the_saved_state() {
         let now = BootInstant::now();
@@ -1868,7 +1947,7 @@ mod tests {
         });
         let restored = restore_baselines(&saved, &cfg, true);
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
-        st.restore(&saved, &FromSaved::of(&restored));
+        st.restore(&saved, &FromSaved::of(&restored), awake_since(&saved));
 
         assert!(!st.armed);
         assert_eq!(st.disarm_until, Some(after(now, 600)));
@@ -1891,7 +1970,7 @@ mod tests {
         });
         let restored = restore_baselines(&saved, &cfg, true);
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
-        st.restore(&saved, &FromSaved::of(&restored));
+        st.restore(&saved, &FromSaved::of(&restored), awake_since(&saved));
 
         assert!(st.rearm_if_expired(BootInstant::now()));
         assert!(st.armed && st.rebaseline_pending);
@@ -2002,11 +2081,208 @@ mod tests {
                 lid: true,
                 ..FromSaved::default()
             },
+            awake_since(&saved),
         );
         assert_eq!(st.lid_close_at, Some(t0));
         assert_eq!(st.power_unplug_at, None);
         assert!(!st.power_trigger_once_fired);
         assert_eq!(st.network_link_down_at, None);
+    }
+
+    const EVERY_BUS: FromSaved = FromSaved {
+        usb: false,
+        thunderbolt: false,
+        sdcard: false,
+        power: true,
+        network: true,
+        lid: true,
+        pci: false,
+        display: false,
+    };
+
+    /// A sleep of more than a second since the write ends every saved grace
+    /// start. Without one, or with one of a second, none ends.
+    #[test]
+    fn test_a_sleep_since_the_write_ends_each_saved_grace_start() {
+        let t0 = BootInstant::now();
+        let (_, saved) = loaded_after_save(|st| {
+            st.power_unplug_at = Some(t0);
+            st.network_link_down_at = Some(t0);
+            st.lid_close_at = Some(t0);
+        });
+        for slept in [0, 1] {
+            let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+            st.restore(&saved, &EVERY_BUS, slept_since(&saved, slept));
+            assert_eq!(st.ended_by_sleep, EndedBySleep::default(), "{slept}s");
+            assert_eq!(st.power_unplug_at, Some(t0), "{slept}s");
+        }
+
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(&saved, &EVERY_BUS, slept_since(&saved, 2));
+        assert_eq!(
+            st.ended_by_sleep,
+            EndedBySleep {
+                power: Some(t0),
+                network: Some(t0),
+                lid: Some(t0),
+            }
+        );
+        assert_eq!(st.network_down_held, None);
+    }
+
+    /// A write records the boot clock's lead at that moment. Each bound reads
+    /// the boot clock on one side of the save and the monotonic clock on the
+    /// other, so the delay inside a reading cannot push the write outside.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_write_records_the_lead_of_the_boot_clock() {
+        let before = SleepClocks::now();
+        let (_, saved) = loaded_after_save(|_| {});
+        let after = SleepClocks::now();
+        let lowest = (before.awake + before.slept).saturating_sub(after.awake);
+        let highest = after.awake + after.slept - before.awake;
+        let written = saved.slept_at_write;
+        assert!(written > Duration::ZERO, "the boot clock is read last");
+        assert!(
+            (lowest..=highest).contains(&written),
+            "{written:?} not in {lowest:?}..={highest:?}"
+        );
+    }
+
+    /// The mark of a network grace goes into the file with its suspend and
+    /// the readings of that suspend, and comes back from it. A sleep since
+    /// the write does not end it here: the poll loop does that.
+    #[test]
+    fn test_the_mark_of_a_network_grace_is_saved_and_restored() {
+        let t0 = BootInstant::now();
+        let held = RunningSuspend {
+            awake_at_first_signal: Duration::from_secs(10),
+            slept_at_signal: Duration::ZERO,
+        };
+        let (_, saved) = loaded_after_save(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 3;
+            st.network_down_held = Some(held);
+        });
+        assert_eq!(
+            saved.network_hold,
+            Some(SavedNetworkHold {
+                suspend: 3,
+                awake_at_signal: Duration::from_secs(10),
+                slept_at_signal: Duration::ZERO,
+            })
+        );
+
+        for slept in [0, 3600] {
+            let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+            st.restore(&saved, &EVERY_BUS, slept_since(&saved, slept));
+            assert_eq!(st.network_link_down_at, Some(t0));
+            assert_eq!(st.network_down_suspends, 3);
+            assert_eq!(st.network_down_held, Some(held), "{slept}s");
+            assert_eq!(st.ended_by_sleep.network, None, "{slept}s");
+        }
+
+        // Read after the signal, the lead at the write is the smaller one.
+        let mut later = saved.clone();
+        later.network_hold.as_mut().unwrap().slept_at_signal =
+            saved.slept_at_write + Duration::from_secs(5);
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(&later, &EVERY_BUS, awake_since(&saved));
+        assert_eq!(
+            st.network_down_held.map(|s| s.slept_at_signal),
+            Some(saved.slept_at_write)
+        );
+
+        // Without its baseline the mark goes, with the grace it marks.
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.restore(&saved, &FromSaved::default(), awake_since(&saved));
+        assert_eq!(st.network_down_held, None);
+        assert_eq!(st.network_down_suspends, 0);
+    }
+
+    /// A file without the mark never gives a held grace, whatever the
+    /// clocks read.
+    #[test]
+    fn test_a_file_without_the_mark_never_gives_a_held_grace() {
+        let t0 = BootInstant::now();
+        let (_, saved) = loaded_after_save(|st| st.network_link_down_at = Some(t0));
+        assert_eq!(saved.network_hold, None);
+        for slept in [0, 3600] {
+            let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+            st.restore(&saved, &EVERY_BUS, slept_since(&saved, slept));
+            assert_eq!(st.network_down_held, None, "{slept}s");
+            assert_eq!(st.network_down_suspends, 0, "{slept}s");
+        }
+    }
+
+    /// A state file of the version before this one is not read, and the
+    /// start takes fresh baselines.
+    #[test]
+    fn test_a_state_file_of_the_old_version_gives_fresh_baselines() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        save_now(&parts).unwrap();
+        let path = dir.path().join(STATE_FILE_NAME);
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let top = v.as_object_mut().unwrap();
+        top.remove("slept_at_write");
+        top.remove("network_hold");
+        top.insert("version".into(), serde_json::Value::from(1));
+        fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        assert!(p.load(BootInstant::now()).is_none());
+        assert_eq!(p.start.key(), "unreadable");
+        assert!(
+            p.start.reason().unwrap().contains("version 1"),
+            "{:?}",
+            p.start
+        );
+    }
+
+    /// The write before a marked grace counts again: done when the state
+    /// is saved, an error when it cannot be, and nothing to wait for when
+    /// nothing is saved in this run.
+    #[test]
+    fn test_save_before_counting_writes_the_new_start() {
+        let (dir, uid) = state_dir();
+        let parts = started(dir.path(), uid);
+        let t0 = BootInstant::now();
+        {
+            let (cfg, bl) = (parts.0.read().unwrap(), parts.1.read().unwrap());
+            let mut st = parts.2.lock().unwrap();
+            st.network_link_down_at = Some(t0);
+            st.save_before_counting(&cfg, &bl, BootInstant::now())
+                .unwrap();
+        }
+        let loaded = load_state(
+            dir.path(),
+            uid,
+            this_boot().unwrap().as_ref(),
+            BootInstant::now(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded.network_link_down_at, Some(t0));
+
+        parts.0.write().unwrap().pci.ignore = (0..=persist::MAX_SETTING_ENTRIES)
+            .map(|i| format!("0000:{i:04x}"))
+            .collect();
+        {
+            let (cfg, bl) = (parts.0.read().unwrap(), parts.1.read().unwrap());
+            let mut st = parts.2.lock().unwrap();
+            assert!(
+                st.save_before_counting(&cfg, &bl, BootInstant::now())
+                    .is_err()
+            );
+        }
+
+        let (cfg, bl) = sd_only();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        assert_eq!(
+            st.save_before_counting(&cfg, &bl, BootInstant::now()),
+            Ok(())
+        );
     }
 
     #[test]

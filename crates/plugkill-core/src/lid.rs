@@ -1429,8 +1429,6 @@ mod tests {
         );
     }
 
-    /// An owner change of logind's name is reported as `Lost`, once, and a
-    /// change that leaves the owner as it was is not.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_an_owner_change_of_loginds_name_reports_lost() {

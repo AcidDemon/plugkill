@@ -26,7 +26,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const STATE_FILE_NAME: &str = "state.json";
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Allowances in the table.
 pub const MAX_ALLOWANCES: usize = 256;
@@ -106,6 +106,19 @@ pub struct SavedPairing {
     pub ttl: Option<Duration>,
 }
 
+/// A network grace period that started while the machine was suspending and
+/// waits for the end of that suspend to start again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedNetworkHold {
+    /// The number of the suspend it waits for.
+    pub suspend: u64,
+    /// The monotonic clock at that suspend's first `PrepareForSleep(true)`.
+    pub awake_at_signal: Duration,
+    /// How far the boot clock was ahead of the monotonic clock at that
+    /// suspend's latest `PrepareForSleep(true)`.
+    pub slept_at_signal: Duration,
+}
+
 /// What the state file holds. The version is not a field: the writer puts in
 /// `STATE_VERSION` and the loader refuses any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +126,9 @@ pub struct SavedState {
     /// `None` where the platform has no boot id (FreeBSD).
     pub boot_id: Option<BootId>,
     pub written_at: BootInstant,
+    /// How far the boot clock was ahead of the monotonic clock at the write.
+    /// It grows only while the machine sleeps.
+    pub slept_at_write: Duration,
     pub buses: SavedBuses,
     pub names: DeviceNames,
     pub allowances: Vec<Allowance>,
@@ -125,6 +141,8 @@ pub struct SavedState {
     pub learn_until: Option<BootInstant>,
     pub power_unplug_at: Option<BootInstant>,
     pub network_link_down_at: Option<BootInstant>,
+    /// Only together with `network_link_down_at`.
+    pub network_hold: Option<SavedNetworkHold>,
     pub lid_close_at: Option<BootInstant>,
     pub power_trigger_once_fired: bool,
 }
@@ -135,6 +153,7 @@ struct Wire {
     version: u32,
     boot_id: Option<String>,
     written_at: WireTime,
+    slept_at_write: WireTime,
     buses: WireBuses,
     names: WireNames,
     allowances: Vec<WireAllowance>,
@@ -146,6 +165,7 @@ struct Wire {
     learn_until: Option<WireTime>,
     power_unplug_at: Option<WireTime>,
     network_link_down_at: Option<WireTime>,
+    network_hold: Option<WireNetworkHold>,
     lid_close_at: Option<WireTime>,
     power_trigger_once_fired: bool,
 }
@@ -290,6 +310,14 @@ enum WireGrant {
 enum WireMode {
     Enforce,
     Learn,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireNetworkHold {
+    suspend: u64,
+    awake_at_signal: WireTime,
+    slept_at_signal: WireTime,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -475,9 +503,19 @@ fn start_after_written(s: &SavedState) -> Option<String> {
         })
 }
 
+/// A mark of a network grace period that has none.
+fn hold_without_start(s: &SavedState) -> bool {
+    s.network_hold.is_some() && s.network_link_down_at.is_none()
+}
+
+const HOLD_WITHOUT_START: &str = "network_hold without network_link_down_at";
+
 fn to_wire(s: &SavedState) -> Result<Wire, PersistError> {
     if let Some(what) = start_after_written(s) {
         return Err(not_writable(format!("{what} is later than written_at")));
+    }
+    if hold_without_start(s) {
+        return Err(not_writable(HOLD_WITHOUT_START.to_owned()));
     }
     let b = &s.buses;
     let buses = WireBuses {
@@ -549,6 +587,7 @@ fn to_wire(s: &SavedState) -> Result<Wire, PersistError> {
         version: STATE_VERSION,
         boot_id: s.boot_id.map(|id| id.to_string()),
         written_at: put_time(s.written_at),
+        slept_at_write: put_duration(s.slept_at_write),
         buses,
         names: put_names(&s.names)?,
         allowances: put_allowances(&s.allowances)?,
@@ -566,6 +605,11 @@ fn to_wire(s: &SavedState) -> Result<Wire, PersistError> {
         learn_until: s.learn_until.map(put_time),
         power_unplug_at: s.power_unplug_at.map(put_time),
         network_link_down_at: s.network_link_down_at.map(put_time),
+        network_hold: s.network_hold.map(|h| WireNetworkHold {
+            suspend: h.suspend,
+            awake_at_signal: put_duration(h.awake_at_signal),
+            slept_at_signal: put_duration(h.slept_at_signal),
+        }),
         lid_close_at: s.lid_close_at.map(put_time),
         power_trigger_once_fired: s.power_trigger_once_fired,
     })
@@ -885,6 +929,7 @@ fn from_wire(w: Wire) -> Result<SavedState, PersistError> {
     let state = SavedState {
         boot_id,
         written_at: get_time(w.written_at)?,
+        slept_at_write: get_duration(w.slept_at_write)?,
         buses,
         names: get_names(w.names)?,
         allowances: get_allowances(w.allowances)?,
@@ -907,11 +952,24 @@ fn from_wire(w: Wire) -> Result<SavedState, PersistError> {
         learn_until: get_opt_time(w.learn_until)?,
         power_unplug_at: get_opt_time(w.power_unplug_at)?,
         network_link_down_at: get_opt_time(w.network_link_down_at)?,
+        network_hold: w
+            .network_hold
+            .map(|h| {
+                Ok::<_, PersistError>(SavedNetworkHold {
+                    suspend: h.suspend,
+                    awake_at_signal: get_duration(h.awake_at_signal)?,
+                    slept_at_signal: get_duration(h.slept_at_signal)?,
+                })
+            })
+            .transpose()?,
         lid_close_at: get_opt_time(w.lid_close_at)?,
         power_trigger_once_fired: w.power_trigger_once_fired,
     };
     if let Some(what) = start_after_written(&state) {
         return Err(bad(format!("{what} is later than written_at")));
+    }
+    if hold_without_start(&state) {
+        return Err(bad(HOLD_WITHOUT_START.to_owned()));
     }
     Ok(state)
 }
@@ -1076,6 +1134,7 @@ mod tests {
         SavedState {
             boot_id: Some(boot_id(7)),
             written_at: at(NOW - 1),
+            slept_at_write: Duration::new(7200, 5),
             buses: SavedBuses {
                 usb: BusState {
                     watched: true,
@@ -1168,6 +1227,11 @@ mod tests {
             learn_until: Some(at(NOW + 900)),
             power_unplug_at: Some(at(NOW - 3)),
             network_link_down_at: Some(at(NOW - 2)),
+            network_hold: Some(SavedNetworkHold {
+                suspend: 4,
+                awake_at_signal: Duration::new(NOW - 7300, 1),
+                slept_at_signal: Duration::new(7199, 999_999_999),
+            }),
             lid_close_at: Some(BootInstant::from_duration(Duration::new(
                 NOW - 2,
                 999_999_999,
@@ -1181,6 +1245,7 @@ mod tests {
         SavedState {
             boot_id: None,
             written_at: at(0),
+            slept_at_write: Duration::ZERO,
             buses: SavedBuses {
                 usb: BusState {
                     watched: false,
@@ -1228,6 +1293,7 @@ mod tests {
             learn_until: None,
             power_unplug_at: None,
             network_link_down_at: None,
+            network_hold: None,
             lid_close_at: None,
             power_trigger_once_fired: false,
         }
@@ -1757,7 +1823,7 @@ mod tests {
 
     #[test]
     fn test_another_version_is_refused() {
-        for other in [0u64, 2, u64::MAX] {
+        for other in [0u64, 1, 3, u64::MAX] {
             let mut v = json(&full_state());
             v["version"] = Value::from(other);
             assert!(
@@ -1768,6 +1834,41 @@ mod tests {
         let mut v = json(&full_state());
         v["version"] = Value::from("1");
         assert!(matches!(decode_value(&v), Err(PersistError::Malformed(_))));
+    }
+
+    /// A file of version 1, which has neither the sleep reading nor the mark
+    /// of a network grace period, reads as that version.
+    #[test]
+    fn test_a_file_of_version_1_is_refused_as_version_1() {
+        let mut v = json(&full_state());
+        let top = v.as_object_mut().unwrap();
+        top.remove("slept_at_write");
+        top.remove("network_hold");
+        top.insert("version".into(), Value::from(1));
+        assert!(matches!(
+            decode_value(&v),
+            Err(PersistError::WrongVersion(1))
+        ));
+    }
+
+    /// A mark is never read as "suspending" without the grace period it
+    /// marks, so neither side takes one alone.
+    #[test]
+    fn test_a_network_mark_without_its_grace_period_is_refused() {
+        let mut s = full_state();
+        s.network_link_down_at = None;
+        match encode_state(&s) {
+            Err(PersistError::NotWritable(why)) => assert!(why.contains("network_hold"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let mut v = json(&full_state());
+        v["network_link_down_at"] = Value::Null;
+        match decode_value(&v) {
+            Err(PersistError::Malformed(why)) => assert!(why.contains("network_hold"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        s.network_hold = None;
+        assert_round_trip(&s, Some(&boot_id(7)));
     }
 
     #[test]
@@ -1893,6 +1994,12 @@ mod tests {
             ("/allowances/0/selector", Value::from("usb:046D:C52B")),
             ("/allowances/0/selector", Value::from("power:x")),
             ("/written_at/nanos", Value::from(1_000_000_000u64)),
+            ("/slept_at_write/nanos", Value::from(1_000_000_000u64)),
+            (
+                "/network_hold/awake_at_signal/nanos",
+                Value::from(1_000_000_000u64),
+            ),
+            ("/network_hold/suspend", Value::from(-1)),
             ("/boot_id", Value::from("not a boot id")),
             (
                 "/buses/pci_ignore/0",
@@ -2000,17 +2107,17 @@ mod tests {
             "\"version\"",
             "[]",
             "{}",
-            "{\"version\":1}",
-            "{\"version\":1,\"version\":1}",
-            "{\"version\":1.0}",
-            "{\"version\":1e0}",
+            "{\"version\":2}",
+            "{\"version\":2,\"version\":2}",
+            "{\"version\":2.0}",
+            "{\"version\":2e0}",
             "{\"version\":-1}",
             "{\"version\":18446744073709551616}",
             "{\"version\":99999999999999999999999999999999999999}",
             "{\"version\":NaN}",
             "{\"version\":\"\\ud800\"}",
-            "{\"version\":1,\"boot_id\":\"\\ud800\"}",
-            "{\"version\":1,\"\\u0000\":1}",
+            "{\"version\":2,\"boot_id\":\"\\ud800\"}",
+            "{\"version\":2,\"\\u0000\":1}",
             &deep_array,
             &deep_object,
         ]
@@ -2018,10 +2125,10 @@ mod tests {
         .map(|s| s.as_bytes().to_vec())
         .collect();
         inputs.push(vec![0xff, 0xfe, 0x00]);
-        inputs.push(b"{\"version\":1,\"boot_id\":\"\xff\xfe\"}".to_vec());
+        inputs.push(b"{\"version\":2,\"boot_id\":\"\xff\xfe\"}".to_vec());
         inputs.push(format!("{valid}{valid}").into_bytes());
         inputs.push(format!("{valid} x").into_bytes());
-        inputs.push(valid.replace(":1,", ":1,\"version\":1,").into_bytes());
+        inputs.push(valid.replace(":2,", ":2,\"version\":2,").into_bytes());
         inputs.push(
             valid
                 .replace("\"nanos\":", "\"nanos\":4294967296")
