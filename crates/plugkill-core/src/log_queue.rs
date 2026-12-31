@@ -56,6 +56,12 @@ const THREAD_NAME: &str = "plugkill-log";
 
 const CHILD_THREAD_NAME: &str = "plugkill-child-log";
 
+/// The stack of a reader of a child's output, far below the 2 MiB of the
+/// standard library. The daemon locks its memory, a new thread's stack
+/// included, and a reader lives as long as any copy of the pipe's write end:
+/// after a kill command that leaves a process behind, until the power-off.
+const CHILD_STACK_SIZE: usize = 64 * 1024;
+
 static STDERR: LogQueue = LogQueue::new(libc::STDERR_FILENO);
 
 /// The writer to hand to `env_logger` as `Target::Pipe`.
@@ -422,9 +428,14 @@ fn spawn_named(body: Box<dyn FnOnce() + Send>) -> io::Result<Thread> {
         .map(|handle| handle.thread().clone())
 }
 
-fn spawn_child_reader(body: Box<dyn FnOnce() + Send>) -> io::Result<Thread> {
+/// Start `body` on a thread with the name and the stack of the reader that
+/// [`log_child_output`] starts. Public for the tests of the daemon's panic
+/// hook, which runs on that stack.
+#[doc(hidden)]
+pub fn spawn_child_reader(body: Box<dyn FnOnce() + Send>) -> io::Result<Thread> {
     std::thread::Builder::new()
         .name(CHILD_THREAD_NAME.into())
+        .stack_size(CHILD_STACK_SIZE)
         .spawn(body)
         .map(|handle| handle.thread().clone())
 }
@@ -1046,6 +1057,25 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(cmd);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_reader_of_a_child_has_a_small_stack() {
+        let (size_tx, size_rx) = mpsc::channel();
+        spawn_child_reader(Box::new(move || {
+            let mut size = 0;
+            unsafe {
+                let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+                assert_eq!(libc::pthread_getattr_np(libc::pthread_self(), &mut attr), 0);
+                assert_eq!(libc::pthread_attr_getstacksize(&attr, &mut size), 0);
+                libc::pthread_attr_destroy(&mut attr);
+            }
+            size_tx.send(size).unwrap();
+        }))
+        .unwrap();
+        let size = size_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(size <= 256 * 1024, "a stack of {size} bytes");
     }
 
     #[test]

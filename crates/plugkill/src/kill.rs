@@ -5106,6 +5106,101 @@ mod tests {
         assert!(stderr.contains("out\nerr\n"), "{stderr}");
     }
 
+    /// A panic on the reader of a child's output after a kill has started:
+    /// the hook writes its line on the reader's small stack, and the kill
+    /// goes on.
+    #[test]
+    fn test_a_panic_on_the_reader_of_a_child_logs_and_the_kill_goes_on() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_reader_of_a_child_logs_and_the_kill_goes_on";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            assert!(log_queue::switch());
+            install_panic_hook(&ExitingPowerOff);
+            mark_kill_started();
+            let (done, ended) = mpsc::channel::<()>();
+            log_queue::spawn_child_reader(Box::new(move || {
+                let _done = done;
+                panic!("fake reader panicked");
+            }))
+            .unwrap();
+            assert_eq!(
+                ended.recv_timeout(Duration::from_secs(10)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+            assert!(log_queue::drain());
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "child: {out:?}");
+        assert!(
+            stdout.contains("the kill thread is still running"),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "panic on thread plugkill-child-log during the kill sequence, the kill goes on: "
+            ),
+            "{stderr}"
+        );
+        assert!(stderr.contains("fake reader panicked"), "{stderr}");
+    }
+
+    /// A second panic on the reader of a child's output, in a drop during its
+    /// unwind, powers off from the reader's small stack. The stand-in runs the
+    /// power-off command the way the real one is run, the deepest path of
+    /// [`power_off`].
+    #[test]
+    fn test_a_panic_during_an_unwind_on_the_reader_of_a_child_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_during_an_unwind_on_the_reader_of_a_child_powers_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            assert!(log_queue::switch());
+            install_panic_hook(&StandInCommandPowerOff);
+            mark_kill_started();
+            log_queue::spawn_child_reader(Box::new(|| {
+                let _guard = PanicOnDrop;
+                panic!("fake reader panicked");
+            }))
+            .unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the kill thread is still running");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("command: Err(\"sh exited with exit status: 3\")"),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "panic on thread plugkill-child-log during the kill sequence, powering off: "
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("power-off: Command failed: sh exited with exit status: 3"),
+            "{stderr}"
+        );
+        assert!(stderr.lines().any(|l| l == "out"), "{stderr}");
+        assert!(stderr.lines().any(|l| l == "err"), "{stderr}");
+    }
+
     /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a
     /// refused hold, panics in its send, and the hook powers off while the
     /// kill thread is still busy. This also fails if the thread gets another
