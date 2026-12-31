@@ -68,14 +68,14 @@ The daemon listens on a Unix socket at `/run/plugkill/plugkill.sock`, and the sa
 sudo plugkill --status              # human-readable: armed, mode, uptime, device counts, etc.
 sudo plugkill --status --json       # the same status as JSON
 sudo plugkill --disarm 300          # disarm for 5 minutes
-sudo plugkill --arm                 # re-arm now, re-capturing baselines
+sudo plugkill --arm                 # re-arm a disarmed daemon, re-capturing baselines
 sudo plugkill --learn               # switch to learning mode for an hour
 sudo plugkill --learn 600           # switch to learning mode for 10 minutes
 sudo plugkill --enforce             # switch back
 sudo plugkill --reload              # reload the config without restarting
 ```
 
-There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment. `--arm` re-captures baselines only when the daemon is disarmed. On an armed daemon it answers `already armed` and changes nothing: it asks for no password, so it must not accept what was plugged in since the last baseline. To take new baselines on an armed daemon, disarm it first, for example `--disarm 60`, and then `--arm`.
+There is no indefinite disarm. A timeout is mandatory and the maximum is 3600 seconds. When the timeout expires, or when you re-arm by hand, plugkill re-captures its baselines from whatever is connected at that moment. `--arm` re-captures baselines only when the daemon is disarmed. On an armed daemon it answers `already armed` and changes nothing: it asks for no password, so it must not accept what was plugged in since the last baseline, or end a grace period that is running. To take new baselines on an armed daemon, disarm it first, for example `--disarm 60`, and then `--arm`. That re-arm accepts whatever is connected then, so unplug anything you do not want accepted before you send `--arm`.
 
 Learning mode switched on over the socket has the same cap. `--learn` takes an optional number of seconds, at most 3600, and lasts 3600 without one; a longer time is refused. When the time is up, plugkill re-captures its baselines from whatever is connected at that moment, as when a disarm runs out, goes back to enforce mode and logs a warning. Running out of time never kills by itself. The cost is the same as after a disarm: a device plugged in during learning mode and still connected when the time is up is accepted from then on, and a device unplugged during it counts as new when it is plugged back in. `--enforce` ends learning mode sooner but keeps the baselines as they were, so a change from learning mode that is still there can kill on the next poll. Another `--learn` starts the time again. On Linux the time keeps running while the machine is suspended. `--status`, the tray menu and the dashboard show what is left, and `--status --json` has it as `learn_remaining_secs`. Learning mode started with `--learn-mode` has no time limit and lasts until `--enforce`, and a `--learn` sent to it changes nothing.
 
@@ -138,8 +138,8 @@ A reload applies:
 A reload does not:
 
 - Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. A baseline of battery, or closed, is kept, since the check already waits on it. Use `--disarm` and then `--arm` to take the baselines again
-- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Make such a change while disarmed: `--disarm` for longer than the change takes, the change, `--reload`, and `--arm` once the daemon log says `configuration reloaded successfully`. The daemon applies a reload at its next poll, and a re-arm before that, by `--arm` or by the disarm running out, takes the baselines under the old filters
-- Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--disarm` and then `--arm` for that
+- Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Make such a change while disarmed: `--disarm` for longer than the change takes, the change, `--reload`, and `--arm` once the daemon log says `configuration reloaded successfully` after your `--reload`. The daemon applies a reload at its next poll, and a re-arm before that, by `--arm` or by the disarm running out, takes the baselines under the old filters
+- Re-arm a `trigger-once` power policy that has fired, as long as power stays watched: the policy stays spent, through `monitor` and back as well. Use `--disarm` and then `--arm` for that. It takes new baselines on every watched bus as well, and the policy can fire again on the next unplug
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
 - Change the control socket path, which comes from `--socket` and has no config key
 
