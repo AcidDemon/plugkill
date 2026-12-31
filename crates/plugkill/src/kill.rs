@@ -2057,6 +2057,39 @@ mod tests {
         );
     }
 
+    /// With a trailing "/" or "/." the kernel follows the link even under
+    /// lstat and O_NOFOLLOW. The loader drops both.
+    #[test]
+    fn test_shred_directory_removes_a_link_listed_with_a_trailing_slash() {
+        for suffix in ["/", "/."] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("secret.txt"), "secret").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}]\n",
+                format!("{}{suffix}", link.display())
+            ))
+            .unwrap();
+            let [listed] = config.destruction.folders_to_remove.as_slice() else {
+                panic!("{:?}", config.destruction.folders_to_remove);
+            };
+
+            let result = shred_directory(listed, false, &mut ShredBudget::new(None));
+
+            assert_eq!(
+                fs::read_to_string(real.join("secret.txt")).ok().as_deref(),
+                Some("secret"),
+                "{suffix}"
+            );
+            assert_eq!(fs::read_dir(&real).unwrap().count(), 1, "{suffix}");
+            result.unwrap();
+            assert!(fs::symlink_metadata(&link).is_err(), "{suffix}");
+        }
+    }
+
     #[test]
     fn test_open_folder_does_not_follow_a_symlink() {
         let dir = tempfile::tempdir().unwrap();
@@ -2945,6 +2978,56 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("folder").join("entry.txt")).unwrap(),
             "secret2"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link() {
+        const NAME: &str = "kill::tests::test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let link = dir.join("link").display().to_string();
+            let mut config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}, {:?}]\n",
+                link,
+                format!("{link}/")
+            ))
+            .unwrap();
+            config.general.dry_run = true;
+            config.general.log_file = dir.join("plugkill.log");
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &NoPowerOff,
+                &|| (),
+                None,
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("entry.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let line = format!(
+            "[DRY RUN] would remove symlink {} and leave its target alone",
+            link.display()
+        );
+        assert_eq!(stderr.matches(&line).count(), 2, "{stderr}");
+        assert!(!stderr.contains("would shred directory"), "{stderr}");
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(
+            fs::read_to_string(real.join("entry.txt")).unwrap(),
+            "secret"
         );
     }
 

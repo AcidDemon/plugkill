@@ -516,11 +516,16 @@ fn validate(config: &mut Config) -> Result<(), Error> {
         }
     }
 
-    for (i, path) in config.destruction.files_to_remove.iter().enumerate() {
+    // With a trailing "/" or "/." the kernel resolves the last component even
+    // under lstat and O_NOFOLLOW, so a listed symlink would be followed.
+    // components() drops those and doubled slashes; ".." is refused above.
+    for (i, path) in config.destruction.files_to_remove.iter_mut().enumerate() {
         validate_path(path, &format!("destruction.files_to_remove[{i}]"))?;
+        *path = path.components().collect();
     }
-    for (i, path) in config.destruction.folders_to_remove.iter().enumerate() {
+    for (i, path) in config.destruction.folders_to_remove.iter_mut().enumerate() {
         validate_path(path, &format!("destruction.folders_to_remove[{i}]"))?;
+        *path = path.components().collect();
     }
 
     if let Some(ref dev) = config.destruction.swap_device {
@@ -1249,6 +1254,75 @@ kill_commands = [
                 ),
                 (
                     "destruction.folders_to_remove[0]".to_string(),
+                    dir_link.as_path(),
+                    FOLDER_LINK_EFFECT
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_destruction_path_with_a_trailing_slash_or_dot_loads_as_the_plain_path() {
+        let config = parse(
+            r#"
+[destruction]
+files_to_remove = ["/srv/key/", "/srv//key", "/srv/key/."]
+folders_to_remove = ["/srv/vault/", "/srv/vault/.", "/srv/vault//", "/srv//vault", "/srv/./vault"]
+"#,
+        )
+        .unwrap();
+        // PathBuf's == compares components and ignores a trailing "/".
+        let bytes = |paths: &[PathBuf]| {
+            paths
+                .iter()
+                .map(|p| p.as_os_str().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bytes(&config.destruction.files_to_remove),
+            vec!["/srv/key"; 3]
+        );
+        assert_eq!(
+            bytes(&config.destruction.folders_to_remove),
+            vec!["/srv/vault"; 5]
+        );
+    }
+
+    #[test]
+    fn test_symlinked_destruction_paths_name_a_link_written_with_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("real.txt");
+        let real_dir = dir.path().join("real");
+        std::fs::write(&real_file, "").unwrap();
+        std::fs::create_dir(&real_dir).unwrap();
+        let file_link = dir.path().join("file-link");
+        let dir_link = dir.path().join("dir-link");
+        std::os::unix::fs::symlink(&real_file, &file_link).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+
+        let config = parse(&format!(
+            "[destruction]\nfiles_to_remove = [{:?}]\nfolders_to_remove = [{:?}, {:?}]\n",
+            format!("{}/", file_link.display()),
+            format!("{}/", dir_link.display()),
+            format!("{}/.", dir_link.display()),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            symlinked_destruction_paths(&config),
+            vec![
+                (
+                    "destruction.files_to_remove[0]".to_string(),
+                    file_link.as_path(),
+                    FILE_LINK_EFFECT
+                ),
+                (
+                    "destruction.folders_to_remove[0]".to_string(),
+                    dir_link.as_path(),
+                    FOLDER_LINK_EFFECT
+                ),
+                (
+                    "destruction.folders_to_remove[1]".to_string(),
                     dir_link.as_path(),
                     FOLDER_LINK_EFFECT
                 ),

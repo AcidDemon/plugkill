@@ -6714,6 +6714,32 @@ mod tests {
     }
 
     #[test]
+    fn test_folder_warnings_name_a_symlinked_folder_listed_with_a_trailing_slash() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+        let cfg = config::parse(&format!(
+            "[destruction]\nfolders_to_remove = [{:?}, {:?}]\n",
+            format!("{}/", link.display()),
+            format!("{}/.", link.display())
+        ))
+        .unwrap();
+
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+
+        let target = std::fs::canonicalize(&vault).unwrap();
+        let start = format!(
+            "folders_to_remove lists {}, a symlink to {}:",
+            link.display(),
+            target.display()
+        );
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.starts_with(&start)).collect();
+        assert_eq!(symlink_lines.len(), 2, "{lines:?}");
+    }
+
+    #[test]
     fn test_folder_warnings_skip_a_path_or_parent_that_does_not_exist() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
