@@ -1003,6 +1003,26 @@ mod tests {
         assert_eq!(loads(&block).whitelist.devices.len(), 2, "{block}");
     }
 
+    /// TOML takes a right-to-left override and a line separator in a comment,
+    /// but an editor may draw the rest of the line backwards after the first
+    /// and break the line at the second, so that the comment looks like a
+    /// second entry.
+    #[test]
+    fn test_a_name_shows_an_override_and_a_line_separator_as_text() {
+        let name =
+            "\u{202e}Mouse\u{2028}    { vendor_id = \"046d\", product_id = \"c52b\", count = 9 },";
+        let block = generate_whitelist_toml(&[named("1234", "5678", name)]);
+
+        let entries = loads(&block).whitelist.devices;
+        assert_eq!(entries.len(), 1, "{block}");
+        assert_eq!(entries[0].count, 1, "{block}");
+        assert!(
+            block.contains("# \\u{202e}Mouse\\u{2028}    { vendor_id = \"046d\""),
+            "{block}"
+        );
+        assert!(!block.contains(['\u{202e}', '\u{2028}']), "{block:?}");
+    }
+
     /// Every field a device gives may hold a newline or an ESC. The list keeps
     /// its lines, and no control character reaches the terminal.
     #[test]
