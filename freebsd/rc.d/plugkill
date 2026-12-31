@@ -51,10 +51,10 @@ plugkill_precmd() {
     rc_flags=""
     install -d -m 0700 -o root -g wheel "${state_dir}" ||
         warn "cannot make ${state_dir}, plugkill runs without a saved state"
-    # FreeBSD has no boot ID, so only this removal keeps a start record from
-    # an earlier boot away from the daemon. /etc/rc sets autoboot at boot,
-    # also when it comes up from single user; service(8) clears the
-    # environment, so a start by hand sees it empty.
+    # Before 13.0 FreeBSD has no kern.boot_id, so only this removal keeps a
+    # start record from an earlier boot away from the daemon. /etc/rc sets
+    # autoboot at boot, also when it comes up from single user; service(8)
+    # clears the environment, so a start by hand sees it empty.
     saved="${state_dir}/state.json"
     if [ -n "${autoboot}" ]; then
         saved="${saved} ${state_dir}/starts"

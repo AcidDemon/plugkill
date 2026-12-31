@@ -99,6 +99,12 @@ first or last in its section: two entries added there conflict. -->
   and go on with the kill, as a start under systemd does. To call the
   kill off, remove `/var/run/plugkill-state/starts` after the stop and
   before the next start.
+- On FreeBSD 13.0 and later the daemon reads the boot ID in
+  `kern.boot_id`, and refuses a saved state and a record of a started kill
+  from an earlier boot, whatever cleans `/var/run`. The first start of this
+  version drops, once, the state and the record that an older version
+  wrote in the same boot, because they carry no boot ID: a kill the older
+  version recorded does not go on at that start.
 - A kill from a relay peer that comes in while the daemon stops is
   refused, and the relay powers the machine off at once. It used to be
   answered as accepted and never ran: with a relay the machine went off
