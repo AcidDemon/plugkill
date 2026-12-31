@@ -203,6 +203,8 @@ change between minor versions, and any such change is listed here.
   `plugkill_flags`, `plugkill_relay_flags` and a `flags=` override of
   `service -E` reach the program. The new `plugkill_socket_group` names
   the group for `--socket-group`.
+- plugkill and plugkill-relay no longer read `CLICOLOR_FORCE`, and
+  `RUST_LOG_STYLE=always` forces colours.
 - On Linux the test suite needs `dbus-daemon` on the `PATH`: the tests of
   the suspend watch fail without it. The flake adds `dbus` to the check
   inputs; packagers who run the tests elsewhere need it as well.

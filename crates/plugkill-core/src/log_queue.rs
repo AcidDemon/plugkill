@@ -23,6 +23,7 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::RawFd;
 use std::process::{Command, Stdio};
@@ -95,12 +96,40 @@ pub fn log_child_output(cmd: &mut Command) -> io::Result<()> {
 }
 
 /// Whether the daemon should ask `env_logger` for colours. `env_logger`
-/// colours no `Target::Pipe` by itself, and plain standard error gets colours
-/// when it is a terminal and nobody has asked otherwise.
+/// colours no `Target::Pipe` by itself, so this decides as it did for plain
+/// standard error, see [`wants_colour`].
 pub fn stderr_wants_colour() -> bool {
-    std::env::var_os("RUST_LOG_STYLE").is_none()
-        && std::env::var_os("NO_COLOR").is_none()
-        && io::stderr().is_terminal()
+    let var = std::env::var_os;
+    wants_colour(
+        var("RUST_LOG_STYLE").as_deref(),
+        var("NO_COLOR").as_deref(),
+        var("CLICOLOR").as_deref(),
+        var("TERM").as_deref(),
+        io::stderr().is_terminal(),
+    )
+}
+
+/// Colours for a log on a terminal, unless asked otherwise. `env_logger`
+/// reads `RUST_LOG_STYLE` set to `always` or `never` itself, and any other
+/// value as automatic. A non-empty `NO_COLOR` or `CLICOLOR=0` turns colours
+/// off, and so does a `TERM` that is unset or `dumb`, unless `CLICOLOR` is
+/// set to anything but `0`. `CLICOLOR_FORCE` is not read.
+fn wants_colour(
+    rust_log_style: Option<&OsStr>,
+    no_color: Option<&OsStr>,
+    clicolor: Option<&OsStr>,
+    term: Option<&OsStr>,
+    terminal: bool,
+) -> bool {
+    let automatic = !rust_log_style.is_some_and(|s| s == "always" || s == "never");
+    let no_color = no_color.is_some_and(|v| !v.is_empty());
+    let clicolor_on = clicolor.map(|v| v != "0");
+    let term_colours = term.is_some_and(|t| t != "dumb");
+    automatic
+        && !no_color
+        && clicolor_on != Some(false)
+        && (term_colours || clicolor_on == Some(true))
+        && terminal
 }
 
 struct Running {
@@ -1017,5 +1046,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         drop(cmd);
+    }
+
+    #[test]
+    fn test_colours_as_for_plain_standard_error() {
+        const TERM: Option<&str> = Some("xterm-256color");
+        // RUST_LOG_STYLE, NO_COLOR, CLICOLOR, TERM, a terminal, colours.
+        type Row = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            bool,
+        );
+        let rows: [Row; 14] = [
+            (None, None, None, TERM, true, true),
+            (None, None, None, TERM, false, false),
+            (None, Some(""), None, TERM, true, true),
+            (None, Some("1"), None, TERM, true, false),
+            (None, None, Some("0"), TERM, true, false),
+            (None, None, Some("1"), TERM, true, true),
+            (None, None, None, Some("dumb"), true, false),
+            (None, None, None, None, true, false),
+            (None, None, Some("1"), Some("dumb"), true, true),
+            (None, None, Some("1"), None, true, true),
+            (Some("never"), None, None, TERM, true, false),
+            (Some("always"), None, None, TERM, true, false),
+            (Some("auto"), None, None, TERM, true, true),
+            (Some("auto"), None, None, TERM, false, false),
+        ];
+        for (style, no_color, clicolor, term, terminal, colours) in rows {
+            let os = |v: Option<&'static str>| v.map(OsStr::new);
+            assert_eq!(
+                wants_colour(os(style), os(no_color), os(clicolor), os(term), terminal),
+                colours,
+                "RUST_LOG_STYLE={style:?} NO_COLOR={no_color:?} CLICOLOR={clicolor:?} \
+                 TERM={term:?} terminal={terminal}"
+            );
+        }
     }
 }
