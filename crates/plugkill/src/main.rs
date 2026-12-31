@@ -1057,7 +1057,7 @@ fn poll_once<T>(
     }
 
     // Re-read every iteration so a reloaded general.sleep_ms takes effect
-    // without a restart. Both sleep sites in the loop are after this point.
+    // without a restart. Both returns below hand it to the wait in `main`.
     let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
 
     // The checkers hold read locks internally; the violation is processed
@@ -1793,7 +1793,7 @@ fn detect_violations_with(
     None
 }
 
-/// The SD card part of `detect_violations`, with the enumeration passed in so
+/// The SD card part of `detect_violations_with`, with the enumeration passed in so
 /// a test can change what the bus holds.
 fn check_sdcard_with(
     enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
@@ -1825,7 +1825,7 @@ fn check_sdcard_with(
     }
 }
 
-/// The Thunderbolt part of `detect_violations`, with the enumeration passed
+/// The Thunderbolt part of `detect_violations_with`, with the enumeration passed
 /// in so a test can point it at a fake sysfs root.
 fn check_thunderbolt_with(
     enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
@@ -7993,8 +7993,9 @@ mod tests {
     }
 
     #[test]
-    fn test_a_disarm_expires_and_a_device_still_there_is_killed() {
+    fn test_a_disarm_expires_and_the_rearm_takes_a_device_still_there_in() {
         let stick = usb_id("0781", "5583");
+        let second = usb_id("0781", "5584");
         let baseline = snapshot_of(&[]);
         let live = snapshot_of(&[(&stick, 1)]);
         let (config, baselines, state) =
@@ -8005,9 +8006,7 @@ mod tests {
             st.armed = false;
             st.disarm_until = Some(after(t0, 60));
         }
-        // The capture reader keeps the pre-disarm baseline; the live
-        // enumeration sees the device that is still plugged in.
-        let readers = usb_readers_for(&baseline, &live);
+        let readers = usb_readers(&live);
         let (kills, kill_fn) = recording_kill();
         let notify = no_notify();
         let wake = PollWake::default();
@@ -8042,10 +8041,29 @@ mod tests {
             &wake,
             &notify,
         );
-        let kills = kills.lock().unwrap();
-        assert_eq!(kills.len(), 1, "the first pass after the timeout kills");
-        assert!(kills[0].0.starts_with("USB VIOLATION:"));
         assert!(state.lock().unwrap().armed, "the timeout re-armed it");
+        assert!(
+            kills.lock().unwrap().is_empty(),
+            "the re-arm takes the device still there into the baseline"
+        );
+
+        let live_with_second = snapshot_of(&[(&stick, 1), (&second, 1)]);
+        let readers = usb_readers(&live_with_second);
+        let t2 = after(t0, 62);
+        run_poll_pass(
+            t2,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        let kills = kills.lock().unwrap();
+        assert_eq!(kills.len(), 1, "a device added after the re-arm kills");
+        assert!(kills[0].0.starts_with("USB VIOLATION:"));
     }
 
     #[test]
