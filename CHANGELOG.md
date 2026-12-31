@@ -159,6 +159,10 @@ change between minor versions, and any such change is listed here.
   real kill. An unplug that was only logged in learning mode or simulated
   in dry run fires again after `enforce`, and in learning mode and in dry
   run it repeats on every poll until AC is back.
+- In learning mode and in a dry run a violation that stays is logged once,
+  and again when it has gone and come back, where it was logged on every
+  poll. A dry run simulates the kill once for it. The violation count of
+  learning mode now counts occurrences, not polls.
 - A Thunderbolt host router that shows up after the start is a violation
   like any other new device. On a machine whose controller appears only
   when a device is plugged in, the first plug kills in enforce mode until

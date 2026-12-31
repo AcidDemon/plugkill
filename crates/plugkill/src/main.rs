@@ -3,7 +3,7 @@ mod kill;
 mod socket;
 
 use clap::Parser;
-use daemon_state::{DaemonState, Grace, Mutex, RwLock, Violation};
+use daemon_state::{DaemonState, Grace, HandledViolation, Mutex, RwLock, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
 use plugkill_core::clock::{BootInstant, SleepClocks};
@@ -980,6 +980,7 @@ fn main() {
         let watch_lid = config_arc.read().unwrap().general.watch_lid;
         let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
+                daemon_state.lock().unwrap().last_handled = None;
                 release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
                 retake_after_resume(
                     &mut sleep_inhibitor,
@@ -1027,16 +1028,12 @@ fn main() {
         // Process violation outside of read locks
         let mut kill = None;
         if let Some(violation) = violation {
-            let description = violation.description.clone();
-            let bus = violation.bus;
-            daemon_state.lock().unwrap().record_violation(violation);
-            if handle_violation(
-                &daemon_state,
-                bus,
-                &description,
-                &config_arc.read().unwrap(),
-            ) {
-                kill = Some(description);
+            daemon_state
+                .lock()
+                .unwrap()
+                .record_violation(violation.clone());
+            if handle_violation(&daemon_state, &violation, &config_arc.read().unwrap()) {
+                kill = Some(violation.description);
             } else if from_remote_kill {
                 // handle_kill checked the mode at the socket and answered
                 // ok:true, so the relay will not fall back to a poweroff. A
@@ -1047,6 +1044,8 @@ fn main() {
                     "drained remote kill dropped: daemon entered learn mode after the socket accepted it"
                 );
             }
+        } else {
+            daemon_state.lock().unwrap().last_handled = None;
         }
 
         let dry_run = config_arc.read().unwrap().general.dry_run;
@@ -2538,16 +2537,36 @@ fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
 /// A trigger-once power violation is spent here, under the same lock as the
 /// mode, and only when it leads to a real kill: an unplug that was only
 /// logged or simulated in dry run fires again after `enforce`.
+///
+/// A violation the poll before handled in the same mode and dry run setting
+/// is a repeat. In learn mode and in a dry run a repeat is not logged,
+/// counted or simulated again, and this returns false. A real kill is never
+/// held back. A kill from a relay peer is never a repeat and leaves the
+/// remembered violation as it is.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
-    bus: &str,
-    description: &str,
+    violation: &Violation,
     config: &config::Config,
 ) -> bool {
     let mut st = state.lock().unwrap();
+    let dry_run = config.general.dry_run;
+    let (bus, description) = (violation.bus, &violation.description);
+    let repeat = bus != "relay" && {
+        let found = HandledViolation {
+            bus,
+            id: violation.id.clone(),
+            description: description.clone(),
+            mode: st.mode,
+            dry_run,
+        };
+        remember_handled(&mut st.last_handled, Some(found))
+    };
     match st.mode {
         DaemonMode::Enforce => {
-            if config.general.dry_run {
+            if dry_run {
+                if repeat {
+                    return false;
+                }
                 // A real kill logs this after the deadline is armed.
                 error!("{description}");
             }
@@ -2560,11 +2579,26 @@ fn handle_violation(
             true
         }
         DaemonMode::Learn => {
+            if repeat {
+                return false;
+            }
             st.violations_logged += 1;
             warn!("LEARN mode: {description}");
             false
         }
     }
+}
+
+/// Put `found`, the violation this poll handles, in place of `last`, the one
+/// the poll before handled, and tell whether it is a repeat of it. `None` is
+/// a poll that found nothing, which forgets.
+///
+/// Pure, like `poll_action`, so the rule is testable without a running
+/// daemon.
+fn remember_handled(last: &mut Option<HandledViolation>, found: Option<HandledViolation>) -> bool {
+    let repeat = found.is_some() && *last == found;
+    *last = found;
+    repeat
 }
 
 /// USB product names keyed by (vendor id, product id), the shape
@@ -5315,12 +5349,14 @@ mod tests {
             let case = format!("mode={mode:?} dry_run={dry_run}");
 
             let description = check().expect("the first unplug fires");
-            handle_violation(&state, "usb", "USB VIOLATION", &config.read().unwrap());
+            let usb = Violation::event("usb", "USB VIOLATION".to_string());
+            handle_violation(&state, &usb, &config.read().unwrap());
             assert!(
                 !state.lock().unwrap().power_trigger_once_fired,
                 "{case}: another bus's violation does not spend the power trigger"
             );
-            let killed = handle_violation(&state, "power", &description, &config.read().unwrap());
+            let power = Violation::event("power", description);
+            let killed = handle_violation(&state, &power, &config.read().unwrap());
             assert_eq!(killed, mode == DaemonMode::Enforce, "{case}");
             assert_eq!(
                 state.lock().unwrap().power_trigger_once_fired,
@@ -5396,7 +5432,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{policy}: the unplug after AC was read fires"));
             assert!(description.starts_with("POWER VIOLATION"), "{description}");
 
-            handle_violation(&state, "power", &description, &config.read().unwrap());
+            let power = Violation::event("power", description);
+            handle_violation(&state, &power, &config.read().unwrap());
             assert_eq!(check(PowerState::Ac), None, "{policy}");
             assert_eq!(
                 check(PowerState::Battery).is_some(),
@@ -6371,6 +6408,123 @@ mod tests {
         assert_eq!(poll_action(None, true), PollAction::Check);
     }
 
+    #[test]
+    fn test_a_violation_that_stays_is_new_once_and_again_after_it_has_gone() {
+        let found = || HandledViolation {
+            bus: "pci",
+            id: Some(DeviceRef::Pci("0000:01:00.0".to_string())),
+            description: "PCI VIOLATION: new".to_string(),
+            mode: DaemonMode::Learn,
+            dry_run: false,
+        };
+        let mut last = None;
+
+        assert!(!remember_handled(&mut last, Some(found())), "first poll");
+        assert!(remember_handled(&mut last, Some(found())), "second poll");
+        assert!(remember_handled(&mut last, Some(found())), "third poll");
+        assert!(!remember_handled(&mut last, None), "a poll without one");
+        assert_eq!(last, None, "a poll without a violation forgets");
+        assert!(!remember_handled(&mut last, Some(found())), "back again");
+
+        for other in [
+            HandledViolation {
+                id: Some(DeviceRef::Pci("0000:02:00.0".to_string())),
+                ..found()
+            },
+            HandledViolation {
+                description: "PCI VIOLATION: gone".to_string(),
+                ..found()
+            },
+            HandledViolation {
+                bus: "display",
+                ..found()
+            },
+            HandledViolation {
+                mode: DaemonMode::Enforce,
+                ..found()
+            },
+            HandledViolation {
+                dry_run: true,
+                ..found()
+            },
+        ] {
+            let mut last = Some(found());
+            let repeat = remember_handled(&mut last, Some(other.clone()));
+            assert!(!repeat, "{other:?}");
+            assert_eq!(last, Some(other), "the new one is remembered");
+        }
+    }
+
+    /// Only a violation that would not kill is held back as a repeat. A
+    /// false here is what keeps the poll loop from running the kill
+    /// sequence, the simulated one of a dry run included.
+    #[test]
+    fn test_handle_violation_holds_back_a_repeat_only_when_it_does_not_kill() {
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        for (mode, dry_run, repeat, kills) in [
+            (DaemonMode::Enforce, false, false, true),
+            (DaemonMode::Enforce, false, true, true),
+            (DaemonMode::Enforce, true, false, true),
+            (DaemonMode::Enforce, true, true, false),
+            (DaemonMode::Learn, false, false, false),
+            (DaemonMode::Learn, false, true, false),
+            (DaemonMode::Learn, true, false, false),
+            (DaemonMode::Learn, true, true, false),
+        ] {
+            let case = format!("mode={mode:?} dry_run={dry_run} repeat={repeat}");
+            let mut cfg = config::Config::default();
+            cfg.general.dry_run = dry_run;
+            let state = Arc::new(Mutex::new(DaemonState::new_for_test(mode)));
+            if repeat {
+                handle_violation(&state, &violation, &cfg);
+            }
+            let logged = state.lock().unwrap().violations_logged;
+
+            assert_eq!(handle_violation(&state, &violation, &cfg), kills, "{case}");
+            assert_eq!(
+                state.lock().unwrap().violations_logged - logged,
+                u64::from(mode == DaemonMode::Learn && !repeat),
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_violation_logged_in_learn_mode_kills_once_enforce_is_on() {
+        let cfg = config::Config::default();
+        assert!(!cfg.general.dry_run);
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+
+        assert!(!handle_violation(&state, &violation, &cfg));
+        state.lock().unwrap().mode = DaemonMode::Enforce;
+        assert!(handle_violation(&state, &violation, &cfg));
+    }
+
+    /// A kill from a relay peer is an event: handled each time it comes, and
+    /// it does not make the poll after it forget a violation that stays.
+    #[test]
+    fn test_a_relay_kill_is_handled_after_the_same_description() {
+        let description = "RELAY VIOLATION: remote kill from peer: seized".to_string();
+        let relay = Violation::event("relay", description.clone());
+        let local = Violation::event("lid", description);
+        let mut dry_run = config::Config::default();
+        dry_run.general.dry_run = true;
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+
+        assert!(handle_violation(&state, &local, &dry_run));
+        assert!(handle_violation(&state, &relay, &dry_run));
+        assert!(handle_violation(&state, &relay, &dry_run));
+        let repeat = handle_violation(&state, &local, &dry_run);
+        assert!(!repeat, "the relay kills changed nothing remembered");
+
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        let cfg = config::Config::default();
+        handle_violation(&state, &relay, &cfg);
+        handle_violation(&state, &relay, &cfg);
+        assert_eq!(state.lock().unwrap().violations_logged, 2);
+    }
+
     /// The absent-hardware and present-but-unreadable branches are chosen by
     /// `bus_root_exists`, so it has to actually stat the path. Degraded to a
     /// constant it fails silently in one direction or the other: always true
@@ -7270,7 +7424,8 @@ mod tests {
             let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
             let description = "USB VIOLATION: test stick removed";
 
-            assert!(handle_violation(&state, "usb", description, &cfg));
+            let usb = Violation::event("usb", description.to_string());
+            assert!(handle_violation(&state, &usb, &cfg));
             let before = records.lock().unwrap();
             assert!(
                 before.is_empty(),

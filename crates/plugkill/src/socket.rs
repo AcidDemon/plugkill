@@ -3231,12 +3231,8 @@ mod tests {
         cfg.general.relay_socket = Some(relay_path);
         let st = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
 
-        assert!(!crate::handle_violation(
-            &st,
-            "usb",
-            "USB VIOLATION: test",
-            &cfg
-        ));
+        let usb = Violation::event("usb", "USB VIOLATION: test".to_string());
+        assert!(!crate::handle_violation(&st, &usb, &cfg));
         assert!(handle_enforce(&st, Some(0)).ok);
 
         let s = st.lock().unwrap();
@@ -3453,7 +3449,8 @@ mod tests {
                 &crate::build_usb_whitelist(&cfg, &std::collections::HashSet::new()),
             )?;
             let description = format!("USB VIOLATION: {change}");
-            Some(crate::handle_violation(&st, "usb", &description, &cfg))
+            let usb = Violation::event("usb", description);
+            Some(crate::handle_violation(&st, &usb, &cfg))
         };
 
         assert!(handle_learn(&st, None, Some(1000)).ok);

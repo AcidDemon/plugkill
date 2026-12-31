@@ -85,6 +85,17 @@ impl Violation {
     }
 }
 
+/// A violation a poll handled: the three fields `record_violation` compares,
+/// and the mode and dry run setting it was handled in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandledViolation {
+    pub bus: &'static str,
+    pub id: Option<DeviceRef>,
+    pub description: String,
+    pub mode: DaemonMode,
+    pub dry_run: bool,
+}
+
 /// Runtime state of the daemon, shared between the poll loop and socket handler.
 pub struct DaemonState {
     pub armed: bool,
@@ -140,6 +151,11 @@ pub struct DaemonState {
     /// `violations` command returns (E1, E2). Not saved: after a restart
     /// `allow_last` has nothing to promote.
     violations: VecDeque<(u64, Violation)>,
+    /// The violation the poll before handled, which this poll does not
+    /// handle again in learn mode or a dry run. Forgotten by a poll that
+    /// finds no violation and by a poll that skips the checks because the
+    /// daemon is disarmed. Written by the poll thread only.
+    pub last_handled: Option<HandledViolation>,
     /// The state file and the start record. Behind the state lock, so there
     /// is one writer of either file at a time.
     pub persist: Persist,
@@ -171,6 +187,7 @@ impl DaemonState {
             pairing: None,
             config_path,
             violations: VecDeque::new(),
+            last_handled: None,
             persist,
         }
     }
