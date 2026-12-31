@@ -466,6 +466,14 @@ first or last in its section: two entries added there conflict. -->
   reports the same one, the first by ID. Before, each poll reported one of
   them at random, so the violation history alternated between them and
   `--allow-last` allowed whichever the last poll had picked.
+- Linux, with `watch_lid` on: when logind does not grant the sleep
+  inhibitor, plugkill now asks again 30 seconds after a failed try and
+  after the next resume, until it holds one. The first failure of an
+  outage logs at warning, later failures at debug, and the first success
+  after a failure logs that it holds one again. At start plugkill asks
+  for the inhibitor before reading `InhibitDelayMaxSec` for the warning,
+  so a slow logind no longer delays the request, and the warning names
+  `deadline_secs` plus 5 seconds, the value the NixOS module sets.
 - A logind or, on FreeBSD, a `pciconf` that does not answer no longer
   holds the poll loop: plugkill gives up on it after 2 seconds.
 - The swap wipe keeps a swap file and its size. On Linux `swap_device` can
