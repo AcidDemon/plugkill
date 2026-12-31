@@ -102,6 +102,10 @@ let
       "-/srv/secrets"
       "-/dev/sda2"
     ]) "destruction paths lack the '-' prefix: ${toString sc.ReadWritePaths}")
+    (expect (lib.elem "d /run/plugkill-state 0700 root root -" good.config.systemd.tmpfiles.rules)
+      "no tmpfiles rule makes /run/plugkill-state at 0700: ${toString good.config.systemd.tmpfiles.rules}")
+    (expect (lib.elem "-/run/plugkill-state" sc.ReadWritePaths)
+      "-/run/plugkill-state is not in ReadWritePaths: ${toString sc.ReadWritePaths}")
     (expect (sc.Restart == "always") "Restart is ${sc.Restart}")
     (expect (sc.WatchdogSec == 60) "WatchdogSec is ${toString sc.WatchdogSec} for the default deadline")
     (expect (watchdogSec 60 == 90) "WatchdogSec is ${toString (watchdogSec 60)} for deadline_secs = 60")

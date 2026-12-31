@@ -41,6 +41,7 @@ Write a config and paste the whitelist into it:
 
 ```bash
 sudo mkdir -p /etc/plugkill /var/log/plugkill /run/plugkill
+sudo install -d -m 0700 -o root -g root /run/plugkill-state
 plugkill --default-config | sudo tee /etc/plugkill/config.toml > /dev/null
 sudo chmod 600 /etc/plugkill/config.toml
 ```
@@ -98,7 +99,9 @@ sudo plugkill --pair 300            # a longer window, up to 3600 seconds
 sudo plugkill --allow-last          # allow the device that caused the last violation
 ```
 
-`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon restarts. The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
+`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
+
+The table holds at most 256 allowances, the most the saved state can carry. The 257th is refused: `--allow-last` says so, `--pair` opens no window while the table is full, and a window that is still open when the table fills admits nothing, so the device it would have admitted is a violation like any other, and in enforce mode a kill. A replacement for a device already in the table is never refused.
 
 ```bash
 sudo plugkill --allowances              # table of what is allowed right now
@@ -322,6 +325,8 @@ Daemon:
       --no-display          Disable external display monitoring
       --socket <PATH>       Control socket [default: /run/plugkill/plugkill.sock]
       --socket-group <NAME> Group name for socket ownership (non-root GUI access)
+      --state-dir <PATH>    Directory of the saved state, which a crash keeps and a stop removes
+                            [default: /run/plugkill-state, /var/run/plugkill-state on FreeBSD]
 
 Client, against a running daemon:
       --status              Print daemon status
@@ -411,6 +416,8 @@ a portable archive cannot carry. Build it from source or run it from the flake.
 
 The module runs plugkill as a hardened systemd service: restricted capabilities, filesystem protections, no network beyond `AF_UNIX`, and a `RuntimeDirectory` for the control socket.
 
+It also makes `/run/plugkill-state` at mode 0700 with a tmpfiles rule and adds it to `ReadWritePaths`, for the state a crash keeps, see [A crash and a restart](#a-crash-and-a-restart).
+
 It always passes `--socket-group`, set from `services.plugkill.socketGroup` (default `plugkill`). plugkill then chowns the socket to that group and sets it mode 0660, so the group is the intended way to reach the socket without root. The module ships `/run/plugkill` at mode 0755, so group members can traverse it and connect. The socket's own 0660 mode and group ownership are what restrict access.
 
 The service has `util-linux` and `coreutils` on its `PATH`, so `do_wipe_swap` finds `swapoff` and `dd`. plugkill logs an error at start and on reload when `do_wipe_swap` is on and one of them is missing. It locks its memory with `mlockall` so the kill path stays in RAM even when the disk it pages from is pulled; the unit sets `LimitMEMLOCK=infinity` for that, and plugkill logs a warning and runs on without the lock when the limit is finite. The unit restarts on any exit, sets `OOMScoreAdjust=-1000`, and gives the daemon `deadline_secs` plus 30 s to stop, and at least 120 s. A kill blocks SIGTERM, so a shutdown during one waits that long before it ends the daemon with SIGKILL.
@@ -425,7 +432,15 @@ The systemd journal keeps plugkill's output, and `melt_self` does not remove it.
 
 ### systemd on other distributions
 
-Build and install as in the quick start. If you want the tray, or any non-root client, to reach the control socket, create the group and add yourself to it first:
+Build and install as in the quick start, including the `/run/plugkill-state` directory. The unit below does not make it: a `RuntimeDirectory` would not do, because systemd removes those on every stop, a crash included. `/run` is emptied at boot, so make it come back with a tmpfiles rule:
+
+```bash
+echo "d /run/plugkill-state 0700 root root -" | sudo tee /etc/tmpfiles.d/plugkill.conf > /dev/null
+```
+
+Once the unit below runs, check that `sudo plugkill --status --json` shows `"state_saved": true`.
+
+If you want the tray, or any non-root client, to reach the control socket, create the group and add yourself to it first:
 
 ```bash
 sudo groupadd -r plugkill
@@ -464,6 +479,8 @@ Environment=RUST_LOG=info
 
 ProtectSystem=strict
 ReadWritePaths=/var/log/plugkill /run/plugkill
+# Keep the "-": if the directory is missing the unit still starts, and the daemon runs without saving.
+ReadWritePaths=-/run/plugkill-state
 # One line per entry in files_to_remove, folders_to_remove and swap_device.
 # Keep the "-": without it the unit does not start once one of them is gone.
 # No paths under /tmp or /var/tmp: PrivateTmp gives the daemon its own empty copy.
@@ -533,7 +550,7 @@ service plugkill start
 
 Test with `plugkill_flags="--dry-run"` in `/etc/rc.conf` first, or run `plugkill --dry-run` by hand. Set `plugkill_socket_group` to a group name to pass `--socket-group` to plugkill, making the control socket accessible to that group. The rc script sends the daemon's output to syslog at the `authpriv` facility under the `plugkill` tag, so warnings go to `/var/log/auth.log`, which only root can read. The copy in `/var/log/auth.log` and the rotated copies next to it, `/var/log/auth.log.0.bz2` through `/var/log/auth.log.6.bz2`, stay after `melt_self`. To remove them, list them in `files_to_remove` under `[destruction]`; the kill sequence shreds that list first, and a file that does not exist costs one error line and nothing more. The relay has its own script at `freebsd/rc.d/plugkill-relay` with the `plugkill_relay_enable` knob; its output goes to `/var/log/auth.log` under the `plugkill_relay` tag.
 
-Config lives in `/usr/local/etc/plugkill` and the control socket in `/var/run/plugkill`.
+Config lives in `/usr/local/etc/plugkill`, the control socket in `/var/run/plugkill` and the saved state in `/var/run/plugkill-state`, which `service plugkill start` makes at mode 0700.
 
 A shutdown gives a running kill at most about 100 s: the rc script waits for plugkill, which blocks SIGTERM during a kill, until `rcshutdown_timeout` (90 s by default) ends `rc.shutdown`, and init sends SIGKILL 10 s after that. With `deadline_secs` above 60, set `rcshutdown_timeout` in `/etc/rc.conf` to at least 30 more than `deadline_secs`, and `kern.init_shutdown_timeout` in `/etc/sysctl.conf`, which is init's own limit on `rc.shutdown` and 120 by default, above `rcshutdown_timeout`.
 
@@ -565,6 +582,27 @@ nix eval --impure --expr "(builtins.getFlake \"git+file://$PWD\").packages.x86_6
 Nix does not expand `$PWD` itself, so in a `.nix` file write `builtins.getFlake ("git+file://" + builtins.getEnv "PWD")` and evaluate it with `--impure`.
 
 All of these copy only the files git tracks into the Nix store, about 3 MiB. Never use a plain path, such as `builtins.getFlake (toString ./.)` or `path:$PWD`: Nix then copies the whole directory, `target/` and `.git` included, which can exceed 1.5 GiB after a build and test run. Nix includes uncommitted edits to tracked files, but leaves a new file out until you `git add` it.
+
+## A crash and a restart
+
+The daemon saves its state in `/run/plugkill-state` (`/var/run/plugkill-state` on FreeBSD, `--state-dir` to change it): armed or disarmed and until when, the mode, an open pairing window, the allowances, the start of a running grace period, whether a trigger-once policy has fired, and the baselines. It writes the state whenever it changes, and a command that changes it, such as `--disarm`, `--pair` or `--revoke`, answers once it is written. A start after a crash, a watchdog kill or an OOM kill loads it, so the first poll compares against the baselines from before the crash, and whatever was plugged in or pulled while the daemon was down is a violation. A start that cannot load it takes a fresh baseline, which accepts what is plugged in at that moment, and never kills for it.
+
+A deliberate stop, `systemctl stop`, `systemctl restart` or `service plugkill stop`, removes the saved state. The next start takes a fresh baseline, as a start after a reboot does, so a device plugged in during the second or so of a deliberate restart is accepted. A stop that systemd had to end with SIGKILL keeps the saved state, so the next start loads it as after a crash. On FreeBSD `service plugkill start` removes it as well, or starts the daemon without a saved state when it cannot, and a restart by daemon(8) after a crash loads it. The rc script cleans the default path only: a `--state-dir` set in `plugkill_flags` is not cleaned at a start.
+
+What the start did is in the journal and in `--status`: `state_start` is `loaded`, `fresh` or `unreadable`, with the reason in `state_start_reason`, and `state_saved` says whether the state on disk is current, with the reason in `state_not_saved_reason` when it is not. A command answered while the state cannot be written still takes effect and says it was not saved. The daemon tries again at every poll.
+
+Some things a crash does not keep, or keeps only in part:
+
+- The violation history is not saved, so `--allow-last` after any restart answers that no violation has been recorded. Use `--pair` and plug the device in again.
+- The display baseline is not loaded on FreeBSD, where it is a counter of the daemon process. A start there takes a fresh display baseline, so a display connected or removed while the daemon was down goes unnoticed.
+- A bus whose settings changed in the config or on the command line while the daemon was down gets a fresh baseline: a watch flag, a `--no-*` flag, `[pci] ignore`, `[display] ignore` or `[network] interfaces`.
+- Disarm or learning mode that ran out while the daemon was down ends at the first poll with fresh baselines, as it does when it runs out with the daemon up. An allowance keeps its expiry, a pairing window its end and a grace period its start. The saved mode wins over `--learn-mode`.
+- The saved state holds at most 256 allowances, 256 entries in each of `[pci] ignore`, `[display] ignore` and `[network] interfaces`, 512 devices on each bus, PCI functions included, and IDs of up to 64 bytes. A machine beyond them is not saved, and after a crash it starts with a fresh baseline.
+- The fourth start in a row without a completed poll does not load the saved state, so a state that crashes the daemon cannot keep it in a crash loop.
+
+The directory must be a directory, not a symlink, owned by root and with no access for group or others. The daemon does not create or repair it: with anything else it saves nothing, loads nothing and says so in the journal and `--status`. When only the mode is wrong, it also removes the saved state, so a start after the mode is set back loads nothing older.
+
+The saved state lives on the `/run` tmpfs. If a non-root user can write to a directory on that file system (check with `find /run -xdev -type d -perm -0002`), they can fill it. A crash then starts with a fresh baseline. Mount a small tmpfs at `/run/plugkill-state` to close this.
 
 ## How it works
 

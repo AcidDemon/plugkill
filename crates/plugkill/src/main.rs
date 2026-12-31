@@ -36,6 +36,22 @@ const BANNER: &str = concat!(
     " ( https://github.com/AcidDemon/plugkill )"
 );
 
+/// Not the socket's directory: systemd removes a unit's `RuntimeDirectory`
+/// whenever the service stops, a crash included.
+const DEFAULT_STATE_DIR: &str = if cfg!(target_os = "freebsd") {
+    "/var/run/plugkill-state"
+} else {
+    "/run/plugkill-state"
+};
+
+/// Where the kernel tells the running boot apart from the last one.
+#[cfg(target_os = "linux")]
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+/// Whether a restart may take the display baseline from the state file. On
+/// FreeBSD it is a counter of the running process, which starts again at 0.
+const DISPLAY_RESTORED: bool = cfg!(target_os = "linux");
+
 /// Hardware kill-switch daemon that shuts down the system when device changes are detected.
 #[derive(Parser, Debug)]
 #[command(name = "plugkill", version, about, before_help = BANNER)]
@@ -160,6 +176,10 @@ struct Cli {
     /// Path to the control socket
     #[arg(long, default_value = ipc::DEFAULT_SOCKET_PATH)]
     socket: PathBuf,
+
+    /// Directory of the saved state, which a crash keeps and a stop removes
+    #[arg(long, default_value = DEFAULT_STATE_DIR)]
+    state_dir: PathBuf,
 
     /// Group name for socket ownership (allows non-root GUI access)
     #[arg(long)]
@@ -405,6 +425,10 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Before the config: a config that does not load still counts as a start,
+    // so a crash loop stops loading the saved state after a few of them.
+    let mut persist = daemon_state::Persist::begin(&cli.state_dir, 0, read_boot_id());
+
     kill::install_panic_hook(&kill::SystemPowerOff);
 
     let mut cfg = match config::load(&cli.config) {
@@ -455,6 +479,17 @@ fn main() {
     if cfg.general.dry_run {
         warn!("[DRY RUN] no destructive actions will be taken");
     }
+
+    let saved = persist.load(BootInstant::now());
+    let mut restored = match &saved {
+        Some(s) => daemon_state::restore_baselines(s, &cfg, DISPLAY_RESTORED),
+        None => no_baselines(),
+    };
+    let from_saved = daemon_state::FromSaved::of(&restored);
+    if saved.is_some() {
+        log_restored(&cfg.general, &from_saved);
+    }
+    let allowed = start_allowances(saved.as_ref(), BootInstant::now());
 
     // Zipped against ipc::BUSES rather than naming the buses again here, so the
     // startup line, the status output and the tray cannot drift apart. The
@@ -517,25 +552,29 @@ fn main() {
         }
     };
 
-    let initial_mode = if cli.learn_mode {
+    let initial_mode = start_mode(saved.as_ref(), cli.learn_mode);
+    if initial_mode == DaemonMode::Learn {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
-        DaemonMode::Learn
-    } else {
-        DaemonMode::Enforce
-    };
+    }
     // The path the daemon actually loaded, so `status` reports it rather than
     // a client guessing the default (C1, H1). Resolved: a relative --config
     // means nothing to a client with its own cwd. Falls back to the argument
     // when the file is not there yet.
     let config_path = std::fs::canonicalize(&cli.config).unwrap_or_else(|_| cli.config.clone());
-    let daemon_state = Arc::new(Mutex::new(DaemonState::new(initial_mode, config_path)));
+    let mut initial_state = DaemonState::new(initial_mode, config_path, persist);
+    if let Some(s) = &saved {
+        initial_state.restore(s, &from_saved);
+    }
+    let daemon_state = Arc::new(Mutex::new(initial_state));
 
-    // Capture baselines
-    let mut device_names = DeviceNames::default();
+    // Capture the baselines the saved state did not give back.
+    let mut device_names = std::mem::take(&mut restored.names);
     let mut baseline_failures = BaselineFailures::default();
     let mut startup_failed = Vec::new();
 
-    let usb_baseline = if cfg.general.watch_usb {
+    let usb_baseline = if restored.usb.is_some() {
+        restored.usb.take()
+    } else if cfg.general.watch_usb {
         // Startup is the one caller that exits: refusing to come up is louder
         // than coming up with USB unmonitored, and there is no armed state to
         // preserve yet.
@@ -553,8 +592,7 @@ fn main() {
         None
     };
 
-    // Nothing is allowed yet at startup: the table is in memory only, and this
-    // line logs what the config permits.
+    // These lines log what the config permits, without the allowances.
     let no_allowances = HashSet::new();
     let usb_whitelist = build_usb_whitelist(&cfg, &no_allowances);
     if !usb_whitelist.devices().is_empty() {
@@ -566,7 +604,12 @@ fn main() {
         }
     }
 
-    let (tb_baseline, tb_names) = if cfg.general.watch_thunderbolt {
+    let (tb_baseline, tb_names) = if restored.thunderbolt.is_some() {
+        (
+            restored.thunderbolt.take(),
+            std::mem::take(&mut device_names.thunderbolt),
+        )
+    } else if cfg.general.watch_thunderbolt {
         match capture_thunderbolt_baseline(&cfg) {
             Ok((snapshot, names)) => (Some(snapshot), names),
             Err(e) => {
@@ -592,7 +635,12 @@ fn main() {
         }
     }
 
-    let (sd_baseline, sd_names) = if cfg.general.watch_sdcard {
+    let (sd_baseline, sd_names) = if restored.sdcard.is_some() {
+        (
+            restored.sdcard.take(),
+            std::mem::take(&mut device_names.sdcard),
+        )
+    } else if cfg.general.watch_sdcard {
         match capture_sdcard_baseline(&cfg) {
             Ok((snapshot, names)) => (Some(snapshot), names),
             Err(e) => {
@@ -619,7 +667,10 @@ fn main() {
     }
 
     let power_baseline = if cfg.general.watch_power {
-        let state = power::read_power_state();
+        let state = restored
+            .power
+            .take()
+            .unwrap_or_else(power::read_power_state);
         info!("power baseline: {state} (policy: {})", cfg.power.policy);
         if cfg.power.require_locked {
             info!("  power violations require session to be locked");
@@ -633,7 +684,10 @@ fn main() {
     };
 
     let network_baseline = if cfg.general.watch_network {
-        let snapshot = network::enumerate_interfaces(&cfg.network.interfaces);
+        let snapshot = restored
+            .network
+            .take()
+            .unwrap_or_else(|| network::enumerate_interfaces(&cfg.network.interfaces));
         let iface_count = snapshot.interfaces().len();
         info!(
             "network baseline: {iface_count} interface(s) (policy: {})",
@@ -654,7 +708,7 @@ fn main() {
     };
 
     let lid_baseline = if cfg.general.watch_lid {
-        let state = lid::read_lid_state();
+        let state = restored.lid.take().unwrap_or_else(lid::read_lid_state);
         info!("lid baseline: {state} (policy: {})", cfg.lid.policy);
         if cfg.lid.grace_secs > 0 {
             info!("  grace period: {}s", cfg.lid.grace_secs);
@@ -673,8 +727,7 @@ fn main() {
     };
 
     let pci_baseline = if cfg.general.watch_pci {
-        let (ignore, exact) = pci_ignore(&cfg, &HashSet::new());
-        match pci::enumerate_pci(&ignore, &exact) {
+        match start_pci_baseline(restored.pci.take(), &cfg, &allowed, pci::enumerate_pci) {
             Ok(snapshot) => {
                 info!(
                     "PCI baseline: {} device(s) (policy: {})",
@@ -694,9 +747,12 @@ fn main() {
     baseline_failures.report(&startup_failed, BootInstant::now());
 
     let display_baseline = if cfg.general.watch_display {
-        let snapshot = display::display_snapshot(&cfg.display.ignore);
+        let snapshot = restored
+            .display
+            .take()
+            .unwrap_or_else(|| display::display_snapshot(&cfg.display.ignore));
         info!(
-            "display baseline captured: {} connector(s) (policy: {})",
+            "display baseline: {} connector(s) (policy: {})",
             snapshot.connectors.len(),
             cfg.display.policy
         );
@@ -705,7 +761,7 @@ fn main() {
         None
     };
 
-    let baselines = Arc::new(RwLock::new(Baselines {
+    let mut startup_baselines = Baselines {
         usb: usb_baseline,
         thunderbolt: tb_baseline,
         sdcard: sd_baseline,
@@ -715,7 +771,9 @@ fn main() {
         pci: pci_baseline,
         display: display_baseline,
         names: device_names,
-    }));
+    };
+    skip_allowed_at_start(&mut startup_baselines, &cfg.general, &from_saved, &allowed);
+    let baselines = Arc::new(RwLock::new(startup_baselines));
     warn_waiting_checks(&cfg, &baselines.read().unwrap());
     let config_arc = Arc::new(RwLock::new(cfg));
     let load_config: Arc<socket::LoadConfig> = {
@@ -925,6 +983,7 @@ fn main() {
                     watch_lid,
                     take_sleep_inhibitor,
                 );
+                daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
                 ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
                 signals.unblocked(|| wake.wait(sleep_duration));
                 continue;
@@ -1022,6 +1081,9 @@ fn main() {
             take_sleep_inhibitor,
         );
 
+        // After the checks, never before them: the save can wait for the
+        // state lock while a socket command writes.
+        daemon_state::finish_poll(&config_arc, &baselines, &daemon_state, BootInstant::now);
         daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
         ping_watchdog(notify_socket.as_deref(), &mut notify_warned);
         signals.unblocked(|| wake.wait(sleep_duration));
@@ -1046,16 +1108,141 @@ fn register_stop_signals() -> std::io::Result<Arc<AtomicBool>> {
     Ok(stopping)
 }
 
-/// What the daemon does once the patrol loop has ended on a signal.
+/// What the daemon does once the patrol loop has ended on a signal. The one
+/// place the saved state is removed: a deliberate stop starts fresh. Every
+/// other way out keeps it, so the next start loads it as after a crash.
 fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
-    if state.lock().unwrap().armed {
+    let mut st = state.lock().unwrap();
+    if st.armed {
         warn!(
             "received exit signal, stopping while armed: nothing is monitored until plugkill runs again"
         );
     } else {
         info!("received exit signal, shutting down gracefully");
     }
+    st.remove_saved();
+    drop(st);
     socket::cleanup_socket(socket_path);
+}
+
+/// The allowances of a loaded state that are still running at `now`. A start
+/// leaves what they cover out of the baselines it takes fresh, through
+/// `pci_ignore` and `skip_allowed_at_start`.
+fn start_allowances(
+    saved: Option<&plugkill_core::persist::SavedState>,
+    now: BootInstant,
+) -> HashSet<DeviceRef> {
+    saved
+        .iter()
+        .flat_map(|s| s.allowances.iter())
+        .filter(|a| a.is_active(now))
+        .map(|a| a.id.clone())
+        .collect()
+}
+
+/// `skip_allowed` on the baselines a start took fresh, as `capture_baselines`
+/// does on a re-arm. A baseline the saved state gave back stays as it was
+/// saved.
+fn skip_allowed_at_start(
+    bl: &mut Baselines,
+    g: &config::GeneralConfig,
+    from_saved: &daemon_state::FromSaved,
+    allowed: &HashSet<DeviceRef>,
+) {
+    let fresh = Captured {
+        usb: g.watch_usb && !from_saved.usb,
+        thunderbolt: g.watch_thunderbolt && !from_saved.thunderbolt,
+        sdcard: g.watch_sdcard && !from_saved.sdcard,
+        display: g.watch_display && !from_saved.display,
+    };
+    skip_allowed(bl, allowed, fresh);
+}
+
+/// The PCI baseline of a start: the one the saved state gave back, or else a
+/// fresh `enumerate` that leaves out the config list and, exactly, the
+/// allowed functions, as each poll does.
+fn start_pci_baseline(
+    restored: Option<pci::PciSnapshot>,
+    cfg: &config::Config,
+    allowed: &HashSet<DeviceRef>,
+    enumerate: impl FnOnce(&[String], &HashSet<String>) -> Result<pci::PciSnapshot, Error>,
+) -> Result<pci::PciSnapshot, Error> {
+    match restored {
+        Some(snapshot) => Ok(snapshot),
+        None => {
+            let (ignore, exact) = pci_ignore(cfg, allowed);
+            enumerate(&ignore, &exact)
+        }
+    }
+}
+
+/// The mode a start runs in. The saved mode wins over `--learn-mode`: a crash
+/// changes nothing about what the daemon accepts.
+fn start_mode(saved: Option<&plugkill_core::persist::SavedState>, learn_mode: bool) -> DaemonMode {
+    match saved {
+        Some(s) => {
+            if learn_mode && s.mode != DaemonMode::Learn {
+                warn!(
+                    "--learn-mode ignored: the saved state is in {} mode",
+                    s.mode
+                );
+            }
+            s.mode
+        }
+        None if learn_mode => DaemonMode::Learn,
+        None => DaemonMode::Enforce,
+    }
+}
+
+/// The running boot's id, which the two files carry. FreeBSD has none.
+fn read_boot_id() -> Result<Option<plugkill_core::persist::BootId>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        plugkill_core::persist::read_boot_id(std::path::Path::new(BOOT_ID_PATH))
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+}
+
+/// Baselines with nothing in them, for a start without a saved state.
+fn no_baselines() -> Baselines {
+    Baselines {
+        usb: None,
+        thunderbolt: None,
+        sdcard: None,
+        power: None,
+        network: None,
+        lid: None,
+        pci: None,
+        display: None,
+        names: DeviceNames::default(),
+    }
+}
+
+/// One line per watched bus: whether its baseline came from the saved state
+/// or is taken fresh, because its settings changed or none was saved.
+fn log_restored(g: &config::GeneralConfig, from_saved: &daemon_state::FromSaved) {
+    let buses = [
+        (g.watch_usb, from_saved.usb),
+        (g.watch_thunderbolt, from_saved.thunderbolt),
+        (g.watch_sdcard, from_saved.sdcard),
+        (g.watch_power, from_saved.power),
+        (g.watch_network, from_saved.network),
+        (g.watch_lid, from_saved.lid),
+        (g.watch_pci, from_saved.pci),
+        (g.watch_display, from_saved.display),
+    ];
+    for ((_, label), (watched, kept)) in ipc::BUSES.iter().zip(buses) {
+        if kept {
+            info!("{label} baseline from the saved state");
+        } else if watched {
+            info!("{label} baseline taken fresh: its settings changed or none was saved");
+        }
+    }
 }
 
 /// Moves the watchdog deadline a day out, long enough for any kill sequence.
@@ -3163,7 +3350,7 @@ mod tests {
 
     fn granted(state: &Arc<Mutex<DaemonState>>, id: DeviceRef) {
         let allowance = Allowance::new(id, Grant::Promoted, BootInstant::now(), None).unwrap();
-        state.lock().unwrap().allowances.add(allowance);
+        state.lock().unwrap().allowances.add(allowance).unwrap();
     }
 
     fn after(t: BootInstant, secs: u64) -> BootInstant {
@@ -7241,5 +7428,306 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
+    }
+
+    // --- restart after a crash ------------------------------------------------
+
+    /// Save `state` with `bl` under `cfg` in a fresh state directory, and
+    /// start again from the file as `main` does: the restored baselines and a
+    /// state with the saved one taken over. The directory owner stands in for
+    /// root.
+    fn crash_and_restart(cfg: &config::Config, bl: Baselines, state: DaemonState) -> Fixture {
+        let (saved, persist) = save_and_load(cfg, bl, state);
+        let restored = daemon_state::restore_baselines(&saved, cfg, DISPLAY_RESTORED);
+        let mut after = DaemonState::new(saved.mode, PathBuf::new(), persist);
+        after.restore(&saved, &daemon_state::FromSaved::of(&restored));
+        (
+            Arc::new(RwLock::new(cfg.clone())),
+            Arc::new(RwLock::new(restored)),
+            Arc::new(Mutex::new(after)),
+        )
+    }
+
+    /// Save `state` with `bl` under `cfg` in a fresh state directory and load
+    /// it again, as a start after a crash does.
+    fn save_and_load(
+        cfg: &config::Config,
+        bl: Baselines,
+        state: DaemonState,
+    ) -> (plugkill_core::persist::SavedState, daemon_state::Persist) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        let boot = || Ok(Some(plugkill_core::persist::BootId::from_bytes([3; 16])));
+
+        let mut before = state;
+        before.persist = daemon_state::Persist::begin(dir.path(), uid, boot());
+        daemon_state::save(
+            &RwLock::new(cfg.clone()),
+            &RwLock::new(bl),
+            &Mutex::new(before),
+            BootInstant::now,
+        )
+        .unwrap();
+
+        let mut persist = daemon_state::Persist::begin(dir.path(), uid, boot());
+        let saved = persist.load(BootInstant::now()).expect("the state loads");
+        (saved, persist)
+    }
+
+    fn sd_config() -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_usb = false;
+        cfg.general.watch_thunderbolt = false;
+        cfg.general.watch_sdcard = true;
+        cfg
+    }
+
+    /// The same decisions after a restart: a card that was allowed is still
+    /// accepted, and a card plugged in while the daemon was down is a
+    /// violation on the first poll.
+    #[test]
+    fn test_a_restart_after_a_crash_makes_the_same_decisions() {
+        let cfg = sd_config();
+        let mut bl = empty_baselines();
+        bl.sdcard = Some(SdCardSnapshot::from_set([sd_id("0x0000aaaa")].into()));
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        let allowance = Allowance::new(
+            DeviceRef::SdCard(sd_id("0x0000bbbb")),
+            Grant::Paired,
+            BootInstant::now(),
+            None,
+        )
+        .unwrap();
+        st.allowances.add(allowance).unwrap();
+
+        let (config, baselines, state) = crash_and_restart(&cfg, bl, st);
+        let now = BootInstant::now();
+        let check = |cards: &[&str]| {
+            let current = SdCardSnapshot::from_set(cards.iter().map(|s| sd_id(s)).collect());
+            check_sdcard_with(
+                || Ok(current),
+                &config.read().unwrap(),
+                &baselines.read().unwrap(),
+                &allowed_ids(&state, now),
+            )
+        };
+
+        assert!(check(&["0x0000aaaa", "0x0000bbbb"]).is_none(), "allowed");
+        let added = check(&["0x0000aaaa", "0x0000bbbb", "0x0000cccc"])
+            .expect("a card plugged in meanwhile is a violation");
+        assert_eq!(added.id, Some(DeviceRef::SdCard(sd_id("0x0000cccc"))));
+        let removed = check(&["0x0000bbbb"]).expect("a card pulled meanwhile too");
+        assert_eq!(removed.id, Some(DeviceRef::SdCard(sd_id("0x0000aaaa"))));
+    }
+
+    /// A start takes a fresh baseline for a bus the saved state has none for,
+    /// and leaves out what a saved allowance covers, so revoking it later
+    /// still makes the device a violation. A baseline the saved state gave
+    /// back stays as saved, and a fresh PCI baseline leaves out an allowed
+    /// function through `pci_ignore`.
+    #[test]
+    fn test_a_start_leaves_saved_allowances_out_of_the_baselines_it_takes_fresh() {
+        let mut cfg = sd_config();
+        cfg.general.watch_usb = true;
+        cfg.general.watch_pci = true;
+        let stick = usb_id("0781", "5583");
+        let (kept, allowed_card) = (sd_id("0x0000aaaa"), sd_id("0x0000bbbb"));
+        let function = "0000:01:00.0".to_string();
+        let expiring = DeviceRef::Usb(usb_id("1234", "5678"));
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        for (id, ttl) in [
+            (DeviceRef::Usb(stick.clone()), None),
+            (DeviceRef::SdCard(allowed_card.clone()), None),
+            (DeviceRef::Pci(function.clone()), None),
+            (expiring.clone(), Some(Duration::from_secs(60))),
+        ] {
+            let allowance = Allowance::new(id, Grant::Paired, now, ttl).unwrap();
+            st.allowances.add(allowance).unwrap();
+        }
+        // Saved with a USB baseline and none for the SD card bus.
+        let mut bl = empty_baselines();
+        bl.usb = Some(snapshot_of(&[(&stick, 1)]));
+
+        let (saved, _persist) = save_and_load(&cfg, bl, st);
+        let mut bl = daemon_state::restore_baselines(&saved, &cfg, DISPLAY_RESTORED);
+        let from_saved = daemon_state::FromSaved::of(&bl);
+        assert!(from_saved.usb && !from_saved.sdcard && !from_saved.pci);
+        let allowed = start_allowances(Some(&saved), now);
+        assert!(allowed.contains(&expiring));
+        assert!(!start_allowances(Some(&saved), after(now, 120)).contains(&expiring));
+
+        // What a fresh capture of the SD card bus finds.
+        bl.sdcard = Some(SdCardSnapshot::from_set(
+            [kept.clone(), allowed_card.clone()].into(),
+        ));
+        skip_allowed_at_start(&mut bl, &cfg.general, &from_saved, &allowed);
+
+        assert_eq!(
+            bl.sdcard.as_ref().unwrap().devices(),
+            &[kept.clone()].into(),
+            "an allowed card in a fresh baseline would stay accepted after a revoke"
+        );
+        assert_eq!(
+            bl.usb.as_ref().unwrap().count_of(&stick),
+            1,
+            "a restored baseline stays as saved"
+        );
+        let (ignore, exact) = pci_ignore(&cfg, &allowed);
+        assert!(exact.contains(&function));
+        assert!(!ignore.contains(&function));
+
+        let current = SdCardSnapshot::from_set([kept, allowed_card.clone()].into());
+        let revoked = check_sdcard_with(|| Ok(current), &cfg, &bl, &HashSet::new())
+            .expect("the card is a violation once its allowance is revoked");
+        assert_eq!(revoked.id, Some(DeviceRef::SdCard(allowed_card)));
+    }
+
+    /// A start with a loaded PCI allowance and no saved PCI baseline hands the
+    /// enumerator that function as an exact selector. Taken without it, the
+    /// allowed function sits in the baseline, and the first poll, which leaves
+    /// it out, reports it removed: a kill with `[pci] policy = "kill"`. With a
+    /// saved baseline the bus is not read at all.
+    #[test]
+    fn test_a_start_hands_the_pci_enumerator_its_loaded_allowances_exactly() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_pci = true;
+        let (allowed_fn, neighbour) = ("0000:01:00.0".to_string(), "10000:01:00.0".to_string());
+        let now = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        let allowance =
+            Allowance::new(DeviceRef::Pci(allowed_fn.clone()), Grant::Paired, now, None).unwrap();
+        st.allowances.add(allowance).unwrap();
+        let (saved, _persist) = save_and_load(&cfg, empty_baselines(), st);
+        let mut restored = daemon_state::restore_baselines(&saved, &cfg, DISPLAY_RESTORED);
+        assert!(restored.pci.is_none());
+        let allowed = start_allowances(Some(&saved), now);
+
+        let mut handed = None;
+        let baseline = start_pci_baseline(restored.pci.take(), &cfg, &allowed, |ignore, exact| {
+            handed = Some((ignore.to_vec(), exact.clone()));
+            let bus = [allowed_fn.clone(), neighbour.clone()];
+            Ok(pci::PciSnapshot::from_set(
+                bus.into_iter()
+                    .filter(|d| !exact.contains(d) && !ignore.iter().any(|ig| d.contains(ig)))
+                    .collect(),
+            ))
+        })
+        .unwrap();
+        let (ignore, exact) = handed.expect("no saved baseline, so the bus is read");
+        assert!(
+            exact.contains(&allowed_fn),
+            "the allowance goes in as exact"
+        );
+        assert!(!ignore.contains(&allowed_fn), "and not as a substring");
+        assert_eq!(baseline.devices(), &[neighbour.clone()].into());
+
+        let saved_bl = pci::PciSnapshot::from_set([allowed_fn, neighbour].into());
+        let kept = start_pci_baseline(Some(saved_bl.clone()), &cfg, &allowed, |_, _| {
+            panic!("a saved baseline is not taken again")
+        })
+        .unwrap();
+        assert_eq!(kept.devices(), saved_bl.devices());
+    }
+
+    /// A grace period goes on from its saved start: a lid closed 50s before
+    /// the crash with a 60s grace fires 10s after the restart, not 60s.
+    #[test]
+    fn test_a_grace_period_goes_on_from_its_saved_start() {
+        let mut cfg = config::Config::default();
+        cfg.general.watch_lid = true;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 60;
+        let mut bl = empty_baselines();
+        bl.lid = Some(LidState::Open);
+        let closed_at = BootInstant::now();
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.lid_close_at = Some(closed_at);
+
+        let (config, baselines, state) = crash_and_restart(&cfg, bl, st);
+        let lid_at = |secs| {
+            check_lid_violation_with(
+                || LidState::Closed,
+                &config,
+                &baselines,
+                &state,
+                || after(closed_at, secs),
+                false,
+            )
+        };
+
+        assert_eq!(lid_at(50), None, "the grace still runs");
+        assert_eq!(
+            state.lock().unwrap().lid_grace.as_ref().map(|g| g.until),
+            Some(after(closed_at, 60)),
+            "counted from the close before the crash"
+        );
+        assert!(lid_at(60).is_some(), "and runs out on time");
+    }
+
+    /// A `trigger-once` power violation that fired before the crash does not
+    /// fire again after it.
+    #[test]
+    fn test_trigger_once_does_not_fire_a_second_time_after_a_restart() {
+        let cfg = power_config(PowerPolicy::TriggerOnce, 0);
+        let mut bl = empty_baselines();
+        bl.power = Some(PowerState::Ac);
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        st.power_trigger_once_fired = true;
+        st.power_unplug_at = Some(BootInstant::now());
+
+        let (config, baselines, state) = crash_and_restart(&cfg, bl, st);
+        let fired = check_power_violation_with(
+            || PowerState::Battery,
+            || None,
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now,
+            false,
+        );
+        assert_eq!(fired, None);
+    }
+
+    #[test]
+    fn test_the_saved_mode_wins_over_learn_mode() {
+        let st = DaemonState::new_for_test(DaemonMode::Enforce);
+        let saved = st.saved_state(&sd_config(), &empty_baselines(), BootInstant::now());
+        assert_eq!(start_mode(Some(&saved), true), DaemonMode::Enforce);
+        assert_eq!(start_mode(None, true), DaemonMode::Learn);
+        assert_eq!(start_mode(None, false), DaemonMode::Enforce);
+        let learning = plugkill_core::persist::SavedState {
+            mode: DaemonMode::Learn,
+            ..saved
+        };
+        assert_eq!(start_mode(Some(&learning), false), DaemonMode::Learn);
+    }
+
+    /// FreeBSD's display baseline is a counter of the running process, which
+    /// a restart starts again at 0. A saved one above 0 must not come back
+    /// and read as a changed display at the first poll.
+    #[cfg(target_os = "freebsd")]
+    #[test]
+    fn test_a_saved_display_counter_gives_no_violation_after_a_restart() {
+        let mut cfg = display_only_config();
+        cfg.display.policy = DisplayPolicy::Kill;
+        let mut bl = empty_baselines();
+        bl.display = Some(display::DisplaySnapshot {
+            connectors: vec![],
+            opaque_generation: Some(5),
+        });
+        let (config, baselines, state) =
+            crash_and_restart(&cfg, bl, DaemonState::new_for_test(DaemonMode::Enforce));
+        assert!(baselines.read().unwrap().display.is_none(), "not restored");
+
+        // What the start does for a bus with no restored baseline.
+        baselines.write().unwrap().display = Some(display::display_snapshot(&cfg.display.ignore));
+        assert_eq!(
+            check_display_violation(&config, &baselines, &state, BootInstant::now())
+                .map(|v| v.description),
+            None
+        );
     }
 }

@@ -37,11 +37,16 @@ use std::path::Path;
 pub enum PersistError {
     Io(io::Error),
     NotRegularFile,
+    NotADirectory,
+    Symlink,
     WrongOwner {
         found: u32,
         expected: u32,
     },
     WritableByOthers {
+        mode: u32,
+    },
+    OpenToOthers {
         mode: u32,
     },
     TooLarge {
@@ -67,11 +72,16 @@ impl fmt::Display for PersistError {
         match self {
             Self::Io(e) => write!(f, "{e}"),
             Self::NotRegularFile => write!(f, "not a regular file"),
+            Self::NotADirectory => write!(f, "not a directory"),
+            Self::Symlink => write!(f, "a symlink"),
             Self::WrongOwner { found, expected } => {
                 write!(f, "owned by uid {found}, expected uid {expected}")
             }
             Self::WritableByOthers { mode } => {
                 write!(f, "mode {mode:o} lets a group or others write it")
+            }
+            Self::OpenToOthers { mode } => {
+                write!(f, "mode {mode:o} gives a group or others access")
             }
             Self::TooLarge { size, max } => write!(f, "{size} bytes, over the limit of {max}"),
             Self::WrongSize { size, expected } => {
@@ -174,10 +184,36 @@ pub fn check_written(
     Ok(())
 }
 
+/// Check the directory the two files live in, before anything in it is read
+/// or written: a directory and not a symlink, owned by `owner`, and no bit for
+/// a group or others in its mode. `O_NOFOLLOW` in `open_for_load` covers only
+/// the last part of a path. A directory that fails is not repaired: what is in
+/// it cannot be trusted either.
+pub fn check_dir(dir: &Path, owner: u32) -> Result<(), PersistError> {
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(PersistError::Symlink);
+    }
+    if !meta.file_type().is_dir() {
+        return Err(PersistError::NotADirectory);
+    }
+    if meta.uid() != owner {
+        return Err(PersistError::WrongOwner {
+            found: meta.uid(),
+            expected: owner,
+        });
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(PersistError::OpenToOthers { mode: meta.mode() });
+    }
+    Ok(())
+}
+
 /// Open `path` for a load and read it whole. `None` when there is no file.
 ///
-/// The path alone is not trusted. A symlink is not followed, and a FIFO does
-/// not block the open. The checks run on the open file: a regular file, owned
+/// The path alone is not trusted. A symlink is not followed, a FIFO does not
+/// block the open, and a terminal does not become the controlling terminal.
+/// The checks run on the open file: a regular file, owned
 /// by `owner`, not writable by a group or others, and at most `max_size`
 /// bytes, checked before anything is read.
 pub fn open_for_load(
@@ -187,7 +223,7 @@ pub fn open_for_load(
 ) -> Result<Option<Vec<u8>>, PersistError> {
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
     {
         Ok(f) => f,
@@ -453,6 +489,50 @@ mod tests {
             Err(PersistError::TooLarge { size: 11, max: 10 })
         ));
         assert!(open_for_load(&path, my_uid(dir.path()), 11).is_ok());
+    }
+
+    #[test]
+    fn test_check_dir_accepts_a_private_directory_of_its_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        check_dir(dir.path(), my_uid(dir.path())).unwrap();
+    }
+
+    #[test]
+    fn test_check_dir_refuses_what_is_not_a_private_directory_of_its_owner() {
+        let base = tempfile::tempdir().unwrap();
+        let uid = my_uid(base.path());
+        let private = base.path().join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, Permissions::from_mode(0o700)).unwrap();
+        let link = base.path().join("link");
+        symlink(&private, &link).unwrap();
+        let file = base.path().join("file");
+        write_mode(&file, b"x", 0o600);
+
+        assert!(matches!(check_dir(&link, uid), Err(PersistError::Symlink)));
+        assert!(matches!(
+            check_dir(&file, uid),
+            Err(PersistError::NotADirectory)
+        ));
+        assert!(matches!(
+            check_dir(&private, uid.wrapping_add(1)),
+            Err(PersistError::WrongOwner { .. })
+        ));
+        assert!(matches!(
+            check_dir(&base.path().join("missing"), uid),
+            Err(PersistError::Io(e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        for mode in [0o750, 0o707, 0o701, 0o710, 0o777] {
+            fs::set_permissions(&private, Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    check_dir(&private, uid),
+                    Err(PersistError::OpenToOthers { .. })
+                ),
+                "mode {mode:o} was accepted"
+            );
+        }
     }
 
     #[test]

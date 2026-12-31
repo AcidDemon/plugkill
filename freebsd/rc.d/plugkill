@@ -12,6 +12,11 @@
 #
 # plugkill runs in the foreground and must be root; daemon(8) backgrounds it
 # and restarts it if it exits (the systemd Restart=on-failure equivalent).
+#
+# The daemon saves its state in /var/run/plugkill-state, so a restart by
+# daemon(8) after a crash picks up where it left off. That restart does not
+# run this script. A start through this script is a deliberate one and
+# begins with a fresh baseline, so it removes the saved state first.
 
 . /etc/rc.subr
 
@@ -34,12 +39,26 @@ pidfile="/var/run/${name}.pid"
 procname="/usr/sbin/daemon"
 command="/usr/sbin/daemon"
 command_args="-P ${pidfile} -r -f -S -l authpriv -T ${name} -t ${name} /usr/local/bin/plugkill --config ${plugkill_config} ${socket_group_args}"
+state_dir="/var/run/plugkill-state"
 
 # rc.subr puts ${name}_flags before command_args, but these flags belong to
 # the child, not to daemon(8).
 plugkill_precmd() {
     command_args="${command_args} ${rc_flags}"
     rc_flags=""
+    install -d -m 0700 -o root -g wheel "${state_dir}" ||
+        warn "cannot make ${state_dir}, plugkill runs without a saved state"
+    # A state that cannot be removed must not be loaded: point the daemon at
+    # a directory that fails its check, so it loads and saves nothing.
+    # A second --state-dir would stop the daemon from starting at all.
+    if ! rm -f "${state_dir}/state.json" "${state_dir}/starts"; then
+        warn "cannot remove the saved state in ${state_dir}, plugkill runs without a saved state"
+        case " ${command_args} " in
+        *" --state-dir "* | *" --state-dir="*) ;;
+        *) command_args="${command_args} --state-dir ${state_dir}/not-removed" ;;
+        esac
+    fi
+    return 0
 }
 start_precmd=plugkill_precmd
 

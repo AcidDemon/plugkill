@@ -9,6 +9,18 @@ change between minor versions, and any such change is listed here.
 
 ### Added
 
+- The daemon saves its state in `/run/plugkill-state`, or
+  `/var/run/plugkill-state` on FreeBSD, set with the new `--state-dir`.
+  A start after a crash loads it and compares against the baselines from
+  before the crash. A deliberate stop removes it. The NixOS module and
+  the FreeBSD rc script make the directory; a systemd unit of your own
+  needs it in `ReadWritePaths` with the `-` prefix and a tmpfiles rule,
+  see the README.
+- `--status` fields `state_saved` and `state_not_saved_reason`, which say
+  whether the state on disk is current, and `state_start` and
+  `state_start_reason`, which say whether the start loaded the saved
+  state (`loaded`), took fresh baselines (`fresh`) or could not read it
+  (`unreadable`).
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
@@ -44,6 +56,16 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- A crash, a watchdog kill or an OOM kill no longer accepts what was
+  plugged in or pulled while the daemon was down: the restarted daemon
+  compares against the saved baselines, so that change is a violation.
+  Allowances, a pairing window, disarm, the mode and a running grace
+  period carry over a crash too. On FreeBSD the display baseline does not.
+- The allowance table holds at most 256 allowances. `--allow-last` refuses
+  the 257th, `--pair` opens no window while the table is full, and a
+  window still open when it fills admits nothing.
+- A command that changes the state answers after the state is written,
+  and says so when it could not be written.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and
