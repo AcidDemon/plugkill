@@ -24,9 +24,15 @@ first or last in its section: two entries added there conflict. -->
   `state_start_reason`, which say whether the start loaded the saved
   state (`loaded`), took fresh baselines (`fresh`) or could not read it
   (`unreadable`).
-- Two warnings at start and on reload for `folders_to_remove`: one for a
-  listed folder that is a symlink, which names its target, and one for a
-  listed folder whose directory somebody other than root can write to.
+- Two warnings at start and on reload for `folders_to_remove` and
+  `files_to_remove`. One is for a listed folder that is a symlink: it names
+  the target, or says that the target does not exist. The other is for a
+  listed folder or file with a directory on the way to it that somebody
+  other than root can write, the directories behind a symlink on the way
+  included. It names each such directory from `/` down and why it counts,
+  and says what a writer there can do: swap the folder before a kill, move
+  the file away so that the kill misses it, or create a path that does not
+  exist yet.
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
