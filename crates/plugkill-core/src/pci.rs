@@ -73,12 +73,16 @@ fn is_ignored(selector: &str, ignore: &[String], exact: &HashSet<String>) -> boo
             .any(|ig| !ig.is_empty() && selector.contains(ig.as_str()))
 }
 
-/// Every form `enumerate_pci` produces. Linux: `0000:01:00.0`, a domain of
-/// four to eight lowercase hex digits (a VMD domain is `10000`), then a bus
-/// and slot of two lowercase hex digits and a function of `0` to `7`. FreeBSD:
-/// `pci0:1:0:0`, domain, bus, slot and function in decimal, as `pciconf -l`
-/// prints them. With ARI the function is up to 255 at slot 0; without it a
-/// function is up to 7, and no field has a leading zero.
+/// Every form `enumerate_pci` prints, and a few it never prints, which match
+/// nothing because a full selector matches exactly. Linux: `0000:01:00.0`, a
+/// domain of four to eight lowercase hex digits (a VMD domain is `10000`), a
+/// bus and slot of two lowercase hex digits, a function of `0` to `7`.
+/// FreeBSD: `pci0:1:0:0`, in decimal without leading zeros, as `pciconf -l`
+/// prints them: a domain up to 65535, a bus up to 255, a slot up to 31, a
+/// function up to 7, or up to 255 at slot 0 with ARI. The forms that are never
+/// printed stay accepted because an ignore entry that is no full selector
+/// matches as a substring, so a refused `00001:00:00.0` would hide
+/// `100001:00:00.0`.
 pub fn is_full_selector(entry: &str) -> bool {
     is_linux_selector(entry) || is_freebsd_selector(entry)
 }
@@ -421,6 +425,7 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
     fn test_ignore_entry_covers() {
         assert!(ignore_entry_covers("0000:01:00.0", "0000:01:00.0"));
         assert!(!ignore_entry_covers("0000:01:00.0", "10000:01:00.0"));
+        assert!(!ignore_entry_covers("00001:00:00.0", "100001:00:00.0"));
         assert!(ignore_entry_covers("pci0:1:0:0", "pci0:1:0:0"));
         assert!(!ignore_entry_covers("pci0:1:0:0", "pci0:1:0:1"));
         assert!(!ignore_entry_covers("pci0:1:0:1", "pci0:1:0:10"));
