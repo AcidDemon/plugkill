@@ -164,9 +164,9 @@ change between minor versions, and any such change is listed here.
   loop, disarmed or not, so that a unit with `WatchdogSec` restarts a
   daemon whose poll loop is stuck. A ping waits for systemd for 1 second
   at most. When a kill starts, plugkill moves the watchdog's limit a day
-  out, so that the watchdog does not end the kill. When that message does not go
-  through at once, the kill starts all the same, and a thread sends it
-  again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
+  out, so that the watchdog does not end the kill. When that message does
+  not go through at once, the kill starts all the same, and a thread sends
+  it again until it is taken. plugkill takes `NOTIFY_SOCKET` out of its
   environment at start, so the kill commands and the other programs it
   starts do not get it.
 - FreeBSD rc scripts: the output of plugkill and plugkill-relay goes to
@@ -302,7 +302,7 @@ change between minor versions, and any such change is listed here.
 - FreeBSD: the swap wipe runs only after a `swapoff` that succeeded. A swap
   device that is off at the kill is no longer overwritten.
 - `swapon` no longer runs after the swap wipe, so swap stays off until the
-  power-off, and plugkill no longer looks for `swapon` at start.
+  power-off.
 - NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
   120 s, so a shutdown during a kill no longer ends it before its deadline.
 
