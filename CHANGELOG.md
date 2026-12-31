@@ -377,6 +377,10 @@ change between minor versions, and any such change is listed here.
   ran on without receiving KILLs.
 - plugkill-gui: the dashboard footer gives the uptime and the number of
   violations on two lines. Before, a long uptime cut the line off.
+- plugkill-gui: the dashboard shows the name of every bus in full, and a
+  reading that does not fit beside the name goes under it. Before, the
+  tile cut the name, so under a wide font Power read "Po..." beside "on
+  battery".
 
 ### Security
 
