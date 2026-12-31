@@ -10217,6 +10217,69 @@ mod tests {
     }
 
     #[test]
+    fn test_a_listed_symlink_is_not_followed() {
+        let reads = fake_reads(vec![
+            ("/", fake_dir(0, 0o755)),
+            ("/closed", fake_dir(0, 0o755)),
+            (
+                "/closed/link",
+                Entry {
+                    uid: 0,
+                    mode: 0o120755,
+                    kind: EntryKind::Symlink(PathBuf::from("/open/vault")),
+                },
+            ),
+            ("/open", fake_dir(0, 0o777)),
+            ("/open/vault", fake_dir(0, 0o755)),
+        ]);
+        let link = PathBuf::from("/closed/link");
+
+        let walk = open_dirs_on_the_way(&link, &reads);
+        assert!(!walk.missing);
+        assert!(walk.open.is_empty(), "{:?}", walk.open);
+    }
+
+    #[test]
+    fn test_a_directory_passed_twice_is_named_once() {
+        let reads = fake_reads(vec![
+            ("/", fake_dir(0, 0o755)),
+            ("/t", fake_dir(0, 0o777)),
+            ("/t/a", fake_dir(0, 0o755)),
+            (
+                "/t/a/link",
+                Entry {
+                    uid: 0,
+                    mode: 0o120755,
+                    kind: EntryKind::Symlink(PathBuf::from("../real")),
+                },
+            ),
+            ("/t/real", fake_dir(0, 0o755)),
+            ("/t/real/vault", fake_dir(0, 0o755)),
+        ]);
+        let vault = PathBuf::from("/t/a/link/vault");
+
+        let walk = open_dirs_on_the_way(&vault, &reads);
+        assert!(!walk.missing);
+        assert_eq!(
+            walk.open,
+            vec![OpenDir {
+                dir: PathBuf::from("/t"),
+                why: "its mode 0777 has the group write bit, its mode 0777 has the other write bit"
+                    .to_string(),
+                links: Vec::new(),
+            }]
+        );
+
+        let lines = folder_warnings(std::slice::from_ref(&vault), &[], reads);
+        assert_eq!(
+            lines,
+            vec![
+                "folders_to_remove lists /t/a/link/vault, and somebody other than root can write a directory on the way to it: /t (its mode 0777 has the group write bit, its mode 0777 has the other write bit). Whoever can write there can swap the folder for another one before a kill"
+            ]
+        );
+    }
+
+    #[test]
     fn test_freebsds_home_link_gives_no_line_of_its_own() {
         let reads = fake_reads(vec![
             ("/", fake_dir(0, 0o755)),
