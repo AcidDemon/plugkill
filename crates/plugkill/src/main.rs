@@ -7306,15 +7306,24 @@ mod tests {
     /// Run `test` alone in a fresh copy of this test binary, so the signal
     /// handlers it registers live and die with that process.
     fn spawn_child(test: &str, dir: &std::path::Path) -> ChildProcess {
-        ChildProcess(
-            std::process::Command::new(std::env::current_exe().unwrap())
-                .args([test, "--exact", "--nocapture", "--test-threads=1"])
-                .env(CHILD_TEST, test)
-                .env(CHILD_DIR, dir)
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap(),
-        )
+        spawn_child_with_env(test, dir, &[])
+    }
+
+    fn spawn_child_with_env(
+        test: &str,
+        dir: &std::path::Path,
+        env: &[(&str, &str)],
+    ) -> ChildProcess {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, test)
+            .env(CHILD_DIR, dir)
+            .stdout(std::process::Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        ChildProcess(command.spawn().unwrap())
     }
 
     /// Killed when dropped, so a failing test does not leave a child behind
@@ -7737,17 +7746,22 @@ mod tests {
     }
 
     /// A watchdog hold that no thread can retry is noted for the kill and
-    /// logged once at error after the deadline is armed.
+    /// logged once at error after the deadline is armed, or with no deadline.
     #[test]
     fn test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline() {
         const NAME: &str =
             "tests::test_a_lost_watchdog_hold_is_logged_once_after_arming_the_deadline";
+        const NO_DEADLINE: &str = "PLUGKILL_MAIN_TEST_LOST_HOLD_NO_DEADLINE";
         if let Some(dir) = child_dir(NAME) {
+            let no_deadline = std::env::var_os(NO_DEADLINE).is_some();
             let deadline = Arc::new(kill::Deadline::start(&UNWIND_POWER_OFF).unwrap());
             let records = install_recording_log(Some(Arc::clone(&deadline)));
             let mut cfg = config::Config::default();
             cfg.general.log_file = dir.join("plugkill.log");
             cfg.destruction.do_sync = false;
+            if no_deadline {
+                cfg.destruction.deadline_secs = 0;
+            }
             assert!(cfg.destruction.files_to_remove.is_empty());
             assert!(cfg.destruction.folders_to_remove.is_empty());
             assert!(cfg.commands.kill_commands.is_empty());
@@ -7770,10 +7784,12 @@ mod tests {
             assert!(out.is_err(), "the fake power-off must stop the sequence");
 
             let records = records.lock().unwrap();
-            assert!(
-                records.iter().all(|r| r.armed == Some(true)),
-                "a log line was written before the deadline was armed: {records:?}"
-            );
+            if !no_deadline {
+                assert!(
+                    records.iter().all(|r| r.armed == Some(true)),
+                    "a log line was written before the deadline was armed: {records:?}"
+                );
+            }
             let lost: Vec<_> = records
                 .iter()
                 .filter(|r| {
@@ -7788,9 +7804,11 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let mut child = spawn_child(NAME, dir.path());
-        let status = child.wait();
+        let status = spawn_child(NAME, dir.path()).wait();
         assert!(status.success(), "child: {status}");
+        let dir = tempfile::tempdir().unwrap();
+        let status = spawn_child_with_env(NAME, dir.path(), &[(NO_DEADLINE, "1")]).wait();
+        assert!(status.success(), "child with deadline off: {status}");
     }
 
     /// A hold accepted at the first resend logs only success, with no warning
