@@ -1474,6 +1474,40 @@ mod tests {
         assert!(!out.contains("sdcard_whitelist"), "{out}");
     }
 
+    /// The text as the user pastes it into `configuration.nix`, layout and all.
+    #[test]
+    fn test_allowance_nix_whole_text_for_one_plain_device_per_bus() {
+        let list = [
+            allowance("usb:1d6b:0002", "Kingston DataTraveler", None),
+            allowance("thunderbolt:uuid-aaa", "Dock", None),
+            allowance("sdcard:0xdeadbeef", "SanDisk", None),
+            allowance("pci:0000:01:00.0", "", None),
+            allowance("display:SAM:772d:811021873", "U28E590", None),
+        ];
+        let nix = render_allowances(&list, AllowanceOutput::Nix);
+
+        assert_eq!(
+            nix,
+            r#"services.plugkill.settings.whitelist.devices = [
+  { vendor_id = "1d6b"; product_id = "0002"; count = 1; }  # Kingston DataTraveler
+];
+services.plugkill.settings.thunderbolt_whitelist.devices = [
+  { unique_id = "uuid-aaa"; }  # Dock
+];
+services.plugkill.settings.sdcard_whitelist.devices = [
+  { serial = "0xdeadbeef"; }  # SanDisk
+];
+services.plugkill.settings.pci.ignore = [
+  "0000:01:00.0"
+];
+
+# no config form for the allowed monitor(s) SAM:772d:811021873: the display bus
+# matches monitors at runtime, and [display] ignore takes connector names.
+"#,
+            "{nix}"
+        );
+    }
+
     #[test]
     fn test_allowance_json_is_the_raw_array() {
         let list = [allowance("usb:1d6b:0002", "Kingston DataTraveler", None)];
@@ -1548,29 +1582,7 @@ mod tests {
         let list = [allowance(&format!("sdcard:{serial}"), "SanDisk", None)];
         let nix = render_allowances(&list, AllowanceOutput::Nix);
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("allowances.nix");
-        std::fs::write(&path, format!("{{\n{nix}}}\n")).unwrap();
-        let out = match std::process::Command::new("nix-instantiate")
-            .args(["--eval", "--strict", "--json"])
-            .arg(&path)
-            .output()
-        {
-            Ok(out) => out,
-            // Skip where nix is not installed.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => panic!("running nix-instantiate: {e}"),
-        };
-        let err = String::from_utf8_lossy(&out.stderr);
-        if !out.status.success() {
-            // As in config::emit: only a complaint about the text is a verdict.
-            assert!(
-                !err.contains("syntax error") && !err.contains("undefined variable"),
-                "nix-instantiate rejected:\n{nix}\n{err}"
-            );
-            return;
-        }
-        let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let Some(got) = nix_eval(&nix) else { return };
         assert_eq!(
             got.pointer("/services/plugkill/settings/sdcard_whitelist/devices/0/serial")
                 .and_then(|v| v.as_str()),
