@@ -1712,7 +1712,7 @@ enum OnPanic {
     /// Power off from the panicking thread.
     PowerOff,
     /// Power off from the panicking deadline thread the way that thread does:
-    /// [`DEADLINE_METHODS`], with no log line for each.
+    /// [`DEADLINE_METHODS`], and with no log line, not even for the panic.
     PowerOffLikeDeadline,
     /// Return from the hook. The thread unwinds and ends, gives its locks back
     /// poisoned, and the kill thread goes on to its own power-off.
@@ -1774,7 +1774,6 @@ pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
                 power_off(power);
             }
             OnPanic::PowerOffLikeDeadline => {
-                error!("panic on thread {name} during the kill sequence, powering off: {info}");
                 escalate(power, false, DEADLINE_METHODS);
             }
             OnPanic::Unwind => {
@@ -4370,6 +4369,70 @@ mod tests {
         assert_eq!(asked, expected, "{stdout}");
         assert_ne!(DEADLINE_METHODS, METHODS);
         assert!(stdout.contains("end of round"), "{stdout}");
+    }
+
+    /// In a daemon that writes its log directly, as one whose log thread
+    /// could not be started does, a panic on the deadline thread still
+    /// reaches the power-off with standard error a full pipe that nobody
+    /// reads. A log line in the hook would wait there for good.
+    #[test]
+    fn test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            install_panic_hook(&ExitingPowerOff);
+            let deadline = Deadline::start(&PanickingPowerOff).unwrap();
+            mark_kill_started();
+            assert!(deadline.arm(Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(20));
+            println!("the deadline did not power off");
+            std::process::exit(0);
+        }
+
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        // Fill the pipe while it does not block, then make it block again.
+        let fd = stderr.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+        let chunk = [b'f'; 4096];
+        while (&stderr).write(&chunk).is_ok() {}
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } >= 0);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the panic on the deadline thread did not reach the power-off");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert_eq!(status.code(), Some(POWERED_OFF), "{status:?}: {stdout}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
     }
 
     /// With standard error a pipe that nobody reads and the log queue on, the
