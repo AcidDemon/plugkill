@@ -8341,6 +8341,46 @@ mod tests {
         assert!(status.success(), "child: {status}");
     }
 
+    /// A kill that goes on from a record 10 s old with a deadline of 20 s
+    /// shreds for half of the 10 s left. A slow run makes the stop shorter,
+    /// and half of the whole deadline would be 10 s.
+    #[test]
+    fn test_a_kill_that_goes_on_from_its_record_shreds_for_half_the_time_left() {
+        const NAME: &str =
+            "tests::test_a_kill_that_goes_on_from_its_record_shreds_for_half_the_time_left";
+        if let Some(dir) = child_dir(NAME) {
+            let records = install_recording_log(None);
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 20;
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: Some(ago(Duration::from_secs(10))),
+                    record: &kill::no_record,
+                },
+            )));
+            let records = records.lock().unwrap();
+            let stop = records
+                .iter()
+                .find_map(|r| r.message.strip_prefix("the shredding stops in "))
+                .unwrap_or_else(|| panic!("no stop time logged: {records:?}"));
+            let secs: f64 = stop
+                .strip_suffix('s')
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| panic!("a stop under 1 s or unreadable: {stop}"));
+            assert!(secs > 2.0 && secs <= 5.0, "the shredding stops in {stop}");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
     #[test]
     fn test_an_accepted_kill_and_four_starts_that_die_the_fourth_powers_off() {
         let (dir, uid) = kill_dir();
