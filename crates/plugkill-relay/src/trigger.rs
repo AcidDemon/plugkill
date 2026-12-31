@@ -221,7 +221,7 @@ fn force_poweroff_with(
     let mut command = Command::new(cmd);
     command.args(args).stdin(Stdio::null());
     if let Err(e) = log_queue::log_child_output(&mut command) {
-        warn!("the output of {cmd} goes to /dev/null, no thread to read it: {e}");
+        error!("the output of {cmd} goes to /dev/null, no thread to read it: {e}");
     }
     let spawned = command.spawn();
     // With it go the relay's copies of the pipe the child writes to.
