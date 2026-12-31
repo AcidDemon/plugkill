@@ -199,7 +199,7 @@ fn main() {
     let mut logger =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
     logger
-        .format_timestamp_secs()
+        .format(log_queue::one_line_format())
         .target(env_logger::Target::Pipe(Box::new(log_queue::writer())));
     if log_queue::stderr_wants_colour() {
         logger.write_style(env_logger::WriteStyle::Always);
