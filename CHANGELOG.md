@@ -490,8 +490,8 @@ change between minor versions, and any such change is listed here.
 - The shredder no longer follows a symlink out of a listed folder: a link
   inside it is removed and its target is kept. Before, a link to a
   directory was walked, and what lay behind it was shredded. A listed
-  folder that is itself a symlink is still followed. At start and on
-  reload plugkill warns for each entry of `files_to_remove` and
+  folder that is itself a symlink is no longer followed either. At start
+  and on reload plugkill warns for each entry of `files_to_remove` and
   `folders_to_remove` that is a symlink, and says what a kill does with it.
 - plugkill sets its core dump size to 0 at start, so a crash leaves no copy
   of its memory on disk. The NixOS unit and the example unit in the README
