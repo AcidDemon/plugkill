@@ -68,6 +68,10 @@ change between minor versions, and any such change is listed here.
   add that device's own selector: with `[pci] policy = "kill"` a change on
   it now kills. In the Settings of plugkill-gui the Devices panel follows
   the same rule, and the PCI section says so.
+- `plugkill --default-config` no longer calls the shredding a secure delete:
+  its comments say that the old data can stay on ZFS, btrfs or flash
+  storage, and that `melt_self` removes the config's directory only when it
+  is named `plugkill`. What a kill does has not changed.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and
@@ -75,11 +79,12 @@ change between minor versions, and any such change is listed here.
   does not set it gets the deadline with this update. Raise it if the kill
   sequence needs longer, or set `deadline_secs = 0` to switch it off. With
   the deadline on, the shredding of the listed files and folders stops when
-  half of `deadline_secs` has passed, 15 seconds by default, so that the
-  kill commands and the swap wipe still get their turn, and the log names
-  each listed path that was not finished. At the deadline plugkill tries
-  the power-off command last, after the ways to power off that start no
-  program: `reboot(2)` power-off, sysrq on Linux, and `reboot(2)` autoboot.
+  half of `deadline_secs` has passed, 15 seconds by default, and starts no
+  fsync after that, so that the kill commands and the swap wipe still get
+  their turn, and the log names each listed path that was not finished. At
+  the deadline plugkill tries the power-off command last, after the ways to
+  power off that start no program: `reboot(2)` power-off, sysrq on Linux,
+  and `reboot(2)` autoboot.
 - The steps of a kill have limits of their own. `sync` and `swapoff` are
   given up after 5 minutes each and each `dd` run of the swap wipe after
   30 minutes, and a kill command keeps its 30 seconds. The kill then goes
