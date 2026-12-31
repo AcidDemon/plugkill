@@ -81,6 +81,9 @@ first or last in its section: two entries added there conflict. -->
   compares against the saved baselines, so that change is a violation.
   Allowances, a pairing window, disarm, the mode and a running grace
   period carry over a crash too. On FreeBSD the display baseline does not.
+  Linux: a grace period that was counting down fires at the first check
+  when the machine slept while the daemon was down, as it would have at
+  the suspend.
 - A kill goes on at the next start when the daemon dies during it, by
   SIGKILL or by a crash that is not a panic, whatever the config and the
   command line say now. Its deadline counts from the recorded start, and

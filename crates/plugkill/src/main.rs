@@ -3,7 +3,7 @@ mod kill;
 mod socket;
 
 use clap::Parser;
-use daemon_state::{DaemonState, Grace, Mutex, RwLock, Violation};
+use daemon_state::{DaemonState, Grace, Mutex, RunningSuspend, RwLock, Violation};
 use log::{error, info, warn};
 use plugkill_core::allowances::DeviceRef;
 use plugkill_core::clock::{BootInstant, SleepClocks};
@@ -575,8 +575,12 @@ fn main() {
     let config_path = std::fs::canonicalize(&cli.config).unwrap_or_else(|_| cli.config.clone());
     let mut initial_state = DaemonState::new(initial_mode, config_path, persist);
     if let Some(s) = &saved {
-        initial_state.restore(s, &from_saved);
+        initial_state.restore(s, &from_saved, SleepClocks::now());
     }
+    let wake = Arc::new(PollWake::resuming(
+        initial_state.network_down_suspends,
+        initial_state.network_down_held,
+    ));
     let daemon_state = Arc::new(Mutex::new(initial_state));
 
     // Capture the baselines the saved state did not give back.
@@ -815,7 +819,6 @@ fn main() {
 
     let mut notify_warned = false;
 
-    let wake = Arc::new(PollWake::default());
     lid::watch_sleep({
         let wake = Arc::clone(&wake);
         move |event| match event {
@@ -1521,15 +1524,6 @@ struct WakeState {
     waiting: bool,
 }
 
-/// The clock readings a running suspend is measured against.
-#[derive(Debug, Clone, Copy)]
-struct RunningSuspend {
-    /// The monotonic clock at the first `true` of this suspend.
-    awake_at_first_signal: Duration,
-    /// The boot clock's lead on the monotonic clock at the latest `true`.
-    slept_at_signal: Duration,
-}
-
 /// How long a suspend may run awake before it counts as over, for a suspend
 /// that is announced and never happens.
 const SUSPEND_AWAKE_LIMIT: Duration = Duration::from_secs(300);
@@ -1542,8 +1536,8 @@ const SLEEP_SEEN_ABOVE: Duration = Duration::from_secs(1);
 struct Suspends {
     /// logind's `PrepareForSleep(true)` signals so far.
     count: u64,
-    /// Whether suspend number `count` is still running.
-    running: bool,
+    /// Suspend number `count` while it is still running.
+    running: Option<RunningSuspend>,
 }
 
 /// Whether a suspend has ended by the clocks: the machine has slept since
@@ -1555,6 +1549,21 @@ fn suspend_over(suspend: RunningSuspend, now: SleepClocks) -> bool {
 }
 
 impl PollWake {
+    /// A start that took over a marked network grace: its suspend is suspend
+    /// number `suspends` and runs until the clocks show it over. It is no
+    /// going-to-sleep for power and lid.
+    fn resuming(suspends: u64, suspend: Option<RunningSuspend>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(WakeState {
+                suspends,
+                suspends_taken: suspends,
+                suspend,
+                ..WakeState::default()
+            }),
+            woken: std::sync::Condvar::new(),
+        }
+    }
+
     /// A logind `PrepareForSleep`: `true` before sleep, `false` after resume.
     /// A resume leaves the flag set when no check took it before the machine
     /// slept, so the first check after the resume still sees the suspend.
@@ -1593,7 +1602,7 @@ impl PollWake {
         }
         Suspends {
             count: st.suspends,
-            running: st.suspend.is_some(),
+            running: st.suspend,
         }
     }
 
@@ -2245,6 +2254,7 @@ fn check_power_violation_with(
     };
 
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.power.take();
 
     if cfg.power.policy == PowerPolicy::Monitor {
         st.power_grace = None;
@@ -2326,9 +2336,9 @@ fn check_power_violation_with(
                 }
             }
             Some(unplug_time) => {
-                if !ends_for_sleep(going_to_sleep, &st.power_grace)
-                    && let Some(until) = grace_until(unplug_time, grace, now)
-                {
+                let ended = ends_for_sleep(going_to_sleep, &st.power_grace)
+                    || slept_start == Some(unplug_time);
+                if !ended && let Some(until) = grace_until(unplug_time, grace, now) {
                     // Still within grace period. Set rather than keep: a
                     // session that just locked starts its countdown here.
                     st.power_grace = Some(Grace {
@@ -2398,8 +2408,10 @@ fn check_network_violation_with(
     }
 
     // A countdown ends only when every watched link reads up again. A link
-    // that cannot be read keeps it going. Only this thread sets
-    // network_link_down_at, so the peek cannot go stale.
+    // that cannot be read keeps it going. Only the poll thread sets
+    // network_link_down_at, but a new baseline can clear it. A stale peek
+    // only widens what counts as down, because the decision is made below
+    // under one lock of the state.
     let counting = daemon_state.lock().unwrap().network_link_down_at.is_some();
     let change = current.detect_link_down(baseline_network).or_else(|| {
         counting
@@ -2434,7 +2446,11 @@ fn check_network_violation_with(
         return None;
     }
 
+    // The baselines before the state, in the order of every lock taker: a
+    // marked grace that starts again is saved before it counts.
+    let bl = baselines.read().unwrap();
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.network.take();
 
     if cfg.network.grace_secs > 0 {
         let now = clock();
@@ -2445,7 +2461,7 @@ fn check_network_violation_with(
                 st.network_link_down_at = Some(now);
                 st.network_down_suspends = suspends.count;
                 st.network_down_held = suspends.running;
-                if suspends.running {
+                if suspends.running.is_some() {
                     info!(
                         "network link down on {} while suspending, grace period ({}s) starts when the suspend is over",
                         change.interface, cfg.network.grace_secs
@@ -2464,22 +2480,35 @@ fn check_network_violation_with(
             }
             Some(down_time) => {
                 // A suspend signal since the grace started or started again
-                // ends it, held or not.
-                let suspended = suspends.count != st.network_down_suspends;
-                if st.network_down_held && !suspended {
-                    if suspends.running {
+                // ends it, held or not. So does a sleep while the daemon was
+                // down, for a grace that was counting down.
+                let suspended =
+                    suspends.count != st.network_down_suspends || slept_start == Some(down_time);
+                if st.network_down_held.is_some() && !suspended {
+                    if suspends.running.is_some() {
                         st.network_grace = None;
                         return None;
                     }
                     st.network_link_down_at = Some(now);
-                    st.network_down_held = false;
-                    info!(
-                        "the suspend is over, network grace period on {} starts again ({}s)",
-                        change.interface, cfg.network.grace_secs
-                    );
-                    if let Some(until) = grace_until(now, grace, now) {
-                        st.network_grace = Some(Grace { until, reason });
-                        return None;
+                    st.network_down_held = None;
+                    match st.save_before_counting(&cfg, &bl, clock()) {
+                        Ok(()) => {
+                            info!(
+                                "the suspend is over, network grace period on {} starts again ({}s)",
+                                change.interface, cfg.network.grace_secs
+                            );
+                            if let Some(until) = grace_until(now, grace, now) {
+                                st.network_grace = Some(Grace { until, reason });
+                                return None;
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                "the suspend is over, but the new start of the network grace period on {} is {e}; it keeps its first start and fires",
+                                change.interface
+                            );
+                            st.network_link_down_at = Some(down_time);
+                        }
                     }
                 } else if !suspended && let Some(until) = grace_until(down_time, grace, now) {
                     st.network_grace = Some(Grace { until, reason });
@@ -2548,11 +2577,13 @@ fn check_lid_violation_with(
 
     if !closed {
         let mut st = daemon_state.lock().unwrap();
+        let slept_start = st.ended_by_sleep.lid.take();
         // The machine slept before any check saw the suspend, so the grace
         // could only run out during the sleep. A lid that reads open after
         // the resume does not cancel it.
-        let fire =
-            cfg.lid.policy != LidPolicy::Monitor && ends_for_sleep(going_to_sleep, &st.lid_grace);
+        let fire = cfg.lid.policy != LidPolicy::Monitor
+            && (ends_for_sleep(going_to_sleep, &st.lid_grace)
+                || slept_start.is_some() && slept_start == st.lid_close_at);
         if st.lid_close_at.is_some() && !fire {
             info!("lid reopened during grace period");
         }
@@ -2589,6 +2620,7 @@ fn check_lid_violation_with(
     }
 
     let mut st = daemon_state.lock().unwrap();
+    let slept_start = st.ended_by_sleep.lid.take();
 
     if cfg.lid.grace_secs > 0 {
         let now = clock();
@@ -2609,9 +2641,9 @@ fn check_lid_violation_with(
                 }
             }
             Some(close_time) => {
-                if !ends_for_sleep(going_to_sleep, &st.lid_grace)
-                    && let Some(until) = grace_until(close_time, grace, now)
-                {
+                let ended = ends_for_sleep(going_to_sleep, &st.lid_grace)
+                    || slept_start == Some(close_time);
+                if !ended && let Some(until) = grace_until(close_time, grace, now) {
                     st.lid_grace = Some(Grace {
                         until,
                         reason: "lid closed".to_string(),
@@ -4947,7 +4979,7 @@ mod tests {
                 // The first suspend signal, and that suspend is running.
                 Suspends {
                     count: u64::from(going_to_sleep),
-                    running: going_to_sleep,
+                    running: going_to_sleep.then(|| signalled(0, 0)),
                 },
             )
         };
@@ -4979,6 +5011,14 @@ mod tests {
         SleepClocks {
             awake: Duration::from_secs(awake),
             slept: Duration::from_secs(slept),
+        }
+    }
+
+    /// The readings of a suspend whose first signal came at `at(awake, slept)`.
+    fn signalled(awake: u64, slept: u64) -> RunningSuspend {
+        RunningSuspend {
+            awake_at_first_signal: Duration::from_secs(awake),
+            slept_at_signal: Duration::from_secs(slept),
         }
     }
 
@@ -5041,7 +5081,7 @@ mod tests {
         }
 
         fn held(&self) -> bool {
-            self.state.lock().unwrap().network_down_held
+            self.state.lock().unwrap().network_down_held.is_some()
         }
     }
 
@@ -5086,7 +5126,7 @@ mod tests {
             wake.suspends(at(2, 0)),
             Suspends {
                 count: 1,
-                running: true
+                running: Some(signalled(1, 0))
             }
         );
         wake.on_prepare_for_sleep_at(false, at(3, 0));
@@ -5094,7 +5134,7 @@ mod tests {
             wake.suspends(at(4, 0)),
             Suspends {
                 count: 1,
-                running: false
+                running: None
             }
         );
         wake.on_prepare_for_sleep_at(true, at(5, 0));
@@ -5102,7 +5142,7 @@ mod tests {
             wake.suspends(at(6, 0)),
             Suspends {
                 count: 2,
-                running: true
+                running: Some(signalled(5, 0))
             }
         );
     }
@@ -5113,7 +5153,7 @@ mod tests {
         assert!(!wake.on_watch_lost(), "no suspend to end");
         wake.on_prepare_for_sleep_at(true, at(1, 0));
         assert!(wake.on_watch_lost());
-        assert!(!wake.suspends(at(2, 0)).running);
+        assert!(wake.suspends(at(2, 0)).running.is_none());
         assert_eq!(wake.suspends(at(2, 0)).count, 1);
     }
 
@@ -5259,7 +5299,7 @@ mod tests {
             let st = rig.state.lock().unwrap();
             st.network_link_down_at.is_none()
                 && st.network_grace.is_none()
-                && !st.network_down_held
+                && st.network_down_held.is_none()
                 && st.network_down_suspends == 0
         };
 
@@ -8775,7 +8815,11 @@ mod tests {
         let (saved, persist) = save_and_load(cfg, bl, state);
         let restored = daemon_state::restore_baselines(&saved, cfg, DISPLAY_RESTORED);
         let mut after = DaemonState::new(saved.mode, PathBuf::new(), persist);
-        after.restore(&saved, &daemon_state::FromSaved::of(&restored));
+        let no_sleep = SleepClocks {
+            slept: saved.slept_at_write,
+            ..SleepClocks::now()
+        };
+        after.restore(&saved, &daemon_state::FromSaved::of(&restored), no_sleep);
         (
             Arc::new(RwLock::new(cfg.clone())),
             Arc::new(RwLock::new(restored)),
@@ -9024,6 +9068,320 @@ mod tests {
             false,
         );
         assert_eq!(fired, None);
+    }
+
+    /// A state directory that outlives the starts of one test, so that a
+    /// start loads what an earlier one wrote. Power, network on eth0 and lid
+    /// are watched with `policy = "kill"` and a grace of 60s. The clocks of
+    /// a test are `base` plus what it adds, so a reading of the sleep
+    /// compares with what the writes recorded.
+    struct Restarts {
+        dir: tempfile::TempDir,
+        uid: u32,
+        base: SleepClocks,
+        config: config::Config,
+    }
+
+    impl Restarts {
+        fn new() -> Self {
+            let mut cfg = power_config(PowerPolicy::AcRequired, 60);
+            cfg.general.watch_network = true;
+            cfg.network.policy = NetworkPolicy::Kill;
+            cfg.network.grace_secs = 60;
+            cfg.general.watch_lid = true;
+            cfg.lid.policy = LidPolicy::Kill;
+            cfg.lid.grace_secs = 60;
+            let (dir, uid) = kill_dir();
+            Self {
+                dir,
+                uid,
+                base: SleepClocks::now(),
+                config: cfg,
+            }
+        }
+
+        /// `awake` seconds after `base` on the monotonic clock, and `slept`
+        /// seconds of sleep since.
+        fn at(&self, awake: u64, slept: u64) -> SleepClocks {
+            SleepClocks {
+                awake: self.base.awake + Duration::from_secs(awake),
+                slept: self.base.slept + Duration::from_secs(slept),
+            }
+        }
+
+        /// The suspend of a signal at `base`, as the poll thread recorded it.
+        fn suspend(&self) -> RunningSuspend {
+            RunningSuspend {
+                awake_at_first_signal: self.base.awake,
+                slept_at_signal: self.base.slept,
+            }
+        }
+
+        /// The last write before a crash, of the state `edit` leaves.
+        fn crash_after(&self, edit: impl FnOnce(&mut DaemonState)) {
+            let persist = begin(self.dir.path(), self.uid);
+            let mut st = DaemonState::new(DaemonMode::Enforce, PathBuf::new(), persist);
+            edit(&mut st);
+            let mut bl = empty_baselines();
+            bl.power = Some(PowerState::Ac);
+            bl.network = Some(net(&[("eth0", "up")]));
+            bl.lid = Some(LidState::Open);
+            daemon_state::save(
+                &RwLock::new(self.config.clone()),
+                &RwLock::new(bl),
+                &Mutex::new(st),
+                BootInstant::now,
+            )
+            .unwrap();
+        }
+
+        /// A start at `clocks` as `main` makes it: the load, the state taken
+        /// over, and the suspend watch.
+        fn start(&self, clocks: SleepClocks) -> (Fixture, PollWake) {
+            let mut persist = begin(self.dir.path(), self.uid);
+            let saved = persist.load(BootInstant::now()).expect("the state loads");
+            let restored = daemon_state::restore_baselines(&saved, &self.config, DISPLAY_RESTORED);
+            let mut st = DaemonState::new(saved.mode, PathBuf::new(), persist);
+            st.restore(&saved, &daemon_state::FromSaved::of(&restored), clocks);
+            let wake = PollWake::resuming(st.network_down_suspends, st.network_down_held);
+            let fixture = (
+                Arc::new(RwLock::new(self.config.clone())),
+                Arc::new(RwLock::new(restored)),
+                Arc::new(Mutex::new(st)),
+            );
+            (fixture, wake)
+        }
+    }
+
+    /// One network check at `clocks`, with the boot clock at `now`.
+    fn network_at(
+        fx: &Fixture,
+        wake: &PollWake,
+        operstate: &'static str,
+        clocks: SleepClocks,
+        now: BootInstant,
+    ) -> Option<String> {
+        check_network_violation_with(
+            move |_| net(&[("eth0", operstate)]),
+            &fx.0,
+            &fx.1,
+            &fx.2,
+            move || now,
+            wake.suspends(clocks),
+        )
+    }
+
+    fn power_at(fx: &Fixture, now: BootInstant) -> Option<String> {
+        check_power_violation_with(
+            || PowerState::Battery,
+            || None,
+            &fx.0,
+            &fx.1,
+            &fx.2,
+            move || now,
+            false,
+        )
+    }
+
+    fn lid_at(fx: &Fixture, now: BootInstant) -> Option<String> {
+        check_lid_violation_with(|| LidState::Closed, &fx.0, &fx.1, &fx.2, move || now, false)
+    }
+
+    fn network_deadline(fx: &Fixture) -> Option<BootInstant> {
+        fx.2.lock().unwrap().network_grace.as_ref().map(|g| g.until)
+    }
+
+    /// A machine that slept while the daemon was down: each grace that was
+    /// counting down fires at the first check, as it would have at the
+    /// suspend, long before its 60s are up.
+    #[test]
+    fn test_a_saved_grace_fires_at_the_first_check_after_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.power_unplug_at = Some(t0);
+            st.network_link_down_at = Some(t0);
+            st.lid_close_at = Some(t0);
+        });
+        let (fx, wake) = rig.start(rig.at(10, 3600));
+        let soon = after(t0, 10);
+
+        assert!(power_at(&fx, soon).is_some(), "power");
+        assert!(
+            is_network_violation(network_at(&fx, &wake, "down", rig.at(10, 3600), soon)),
+            "network"
+        );
+        assert!(lid_at(&fx, soon).is_some(), "lid");
+    }
+
+    /// Without a sleep while the daemon was down, each grace goes on from
+    /// its saved start, and a file without the mark is no suspend.
+    #[test]
+    fn test_a_saved_grace_goes_on_from_its_start_without_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.power_unplug_at = Some(t0);
+            st.network_link_down_at = Some(t0);
+            st.lid_close_at = Some(t0);
+        });
+        let (fx, wake) = rig.start(rig.at(10, 0));
+        assert_eq!(wake.suspends(rig.at(10, 0)).running, None);
+        let soon = after(t0, 10);
+
+        assert_eq!(power_at(&fx, soon), None);
+        assert_eq!(network_at(&fx, &wake, "down", rig.at(10, 0), soon), None);
+        assert_eq!(lid_at(&fx, soon), None);
+        {
+            let st = fx.2.lock().unwrap();
+            let until = Some(after(t0, 60));
+            assert_eq!(st.power_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.network_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.lid_grace.as_ref().map(|g| g.until), until);
+            assert_eq!(st.network_down_held, None);
+        }
+
+        let due = after(t0, 60);
+        assert!(power_at(&fx, due).is_some());
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(60, 0),
+            due
+        )));
+        assert!(lid_at(&fx, due).is_some());
+    }
+
+    /// A marked grace and a sleep while the daemon was down: the suspend is
+    /// over, and the grace starts again once, with the whole 60s.
+    #[test]
+    fn test_a_saved_mark_starts_again_once_after_a_sleep_while_down() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let resumed = BootInstant::now();
+
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(20, 3600), resumed),
+            None
+        );
+        assert_eq!(fx.2.lock().unwrap().network_down_held, None);
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+
+        let later = after(resumed, 30);
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(50, 3600), later),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)), "once");
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(80, 3600),
+            after(resumed, 60)
+        )));
+    }
+
+    /// A marked grace, no sleep, and less than 300s since the signal: it
+    /// stays marked, also past its 60s. At 300s it starts and counts down.
+    #[test]
+    fn test_a_saved_mark_stays_until_300_seconds_after_the_signal() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(100, 0));
+        let held = |fx: &Fixture| fx.2.lock().unwrap().network_down_held.is_some();
+
+        for secs in [100, 299] {
+            let now = after(t0, secs);
+            assert_eq!(network_at(&fx, &wake, "down", rig.at(secs, 0), now), None);
+            assert!(held(&fx), "{secs}s");
+            assert_eq!(network_deadline(&fx), None, "{secs}s");
+        }
+
+        let over = after(t0, 300);
+        assert_eq!(network_at(&fx, &wake, "down", rig.at(300, 0), over), None);
+        assert!(!held(&fx));
+        assert_eq!(network_deadline(&fx), Some(after(over, 60)));
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(360, 0),
+            after(over, 60)
+        )));
+    }
+
+    /// A crash right after a marked grace started again: the file holds the
+    /// new start without the mark, so the next start goes on from it and
+    /// gives no second 60s.
+    #[test]
+    fn test_a_crash_after_a_mark_started_again_gives_no_second_grace() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let resumed = BootInstant::now();
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(20, 3600), resumed),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+        drop((fx, wake));
+
+        let (fx, wake) = rig.start(rig.at(40, 0));
+        assert_eq!(fx.2.lock().unwrap().network_down_held, None);
+        assert_eq!(
+            network_at(&fx, &wake, "down", rig.at(40, 0), after(resumed, 20)),
+            None
+        );
+        assert_eq!(network_deadline(&fx), Some(after(resumed, 60)));
+        assert!(is_network_violation(network_at(
+            &fx,
+            &wake,
+            "down",
+            rig.at(80, 0),
+            after(resumed, 60)
+        )));
+    }
+
+    /// A marked grace whose new start cannot be written keeps its first
+    /// start and fires, though its 60s from there are not up.
+    #[test]
+    fn test_a_mark_whose_new_start_cannot_be_written_fires() {
+        let rig = Restarts::new();
+        let t0 = BootInstant::now();
+        rig.crash_after(|st| {
+            st.network_link_down_at = Some(t0);
+            st.network_down_suspends = 1;
+            st.network_down_held = Some(rig.suspend());
+        });
+        let (fx, wake) = rig.start(rig.at(20, 3600));
+        let name = format!(".{}.tmp", plugkill_core::persist::STATE_FILE_NAME);
+        std::fs::create_dir(rig.dir.path().join(name)).unwrap();
+
+        let fired = network_at(&fx, &wake, "down", rig.at(20, 3600), after(t0, 20));
+
+        assert!(is_network_violation(fired));
+        let st = fx.2.lock().unwrap();
+        assert_eq!(st.network_link_down_at, Some(t0), "its first start");
+        assert_eq!(st.network_down_held, None);
+        assert!(st.network_grace.is_none());
     }
 
     #[test]
