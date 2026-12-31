@@ -219,7 +219,8 @@ first or last in its section: two entries added there conflict. -->
 - `[power] policy = "trigger-once"`: the one trigger is used up only by a
   real kill. An unplug that was only logged in learning mode or simulated
   in dry run fires again after `enforce`, and in learning mode and in dry
-  run it repeats on every poll until AC is back.
+  run it stays a violation until AC is back, logged or simulated once per
+  unplug.
 - In learning mode and in a dry run a violation that stays is logged once,
   and again when it has gone and come back, where it was logged on every
   poll. A dry run simulates the kill once for it. The violation count of
