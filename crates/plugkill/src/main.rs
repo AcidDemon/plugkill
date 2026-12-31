@@ -510,6 +510,7 @@ fn main() {
         .filter_map(|((_, label), on)| on.then_some(*label))
         .collect();
     info!("monitoring buses: {}", active_buses.join(", "));
+    warn_no_mains_supply(&cfg, power::reports_mains_supply);
     warn_monitor_only(&cfg);
 
     // On the record, so the journal can answer afterwards whether this machine
@@ -940,6 +941,7 @@ fn main() {
                         // policy leaves monitor: re-baselining an armed bus
                         // would accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
+                        warn_no_mains_supply(&cfg, power::reports_mains_supply);
                         warn_monitor_only(&cfg);
                         check_swap_tools(&cfg);
                         if cfg.general.watch_lid {
@@ -3075,6 +3077,23 @@ fn warn_waiting_checks(cfg: &config::Config, bl: &Baselines) -> Vec<String> {
         warn!("{line}");
     }
     waiting
+}
+
+/// Warn when power is watched with a policy that kills but this machine has
+/// no AC supply to read, so pulling the charger can never be seen. Returns
+/// the lines it logged.
+fn warn_no_mains_supply(cfg: &config::Config, read_mains: impl FnOnce() -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if cfg.general.watch_power && cfg.power.policy != PowerPolicy::Monitor && !read_mains() {
+        lines.push(format!(
+            "power is watched with policy {}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills",
+            cfg.power.policy
+        ));
+    }
+    for line in &lines {
+        warn!("{line}");
+    }
+    lines
 }
 
 /// Warn for each bus that is switched on with policy `monitor`: it logs a
@@ -5777,6 +5796,28 @@ mod tests {
             Vec::<String>::new(),
             "a shorter deadline that stays on is not the deadline off"
         );
+    }
+
+    #[test]
+    fn test_a_power_check_that_cannot_see_the_charger_warns() {
+        let none = Vec::<String>::new();
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let cfg = power_config(policy, 0);
+            assert_eq!(
+                warn_no_mains_supply(&cfg, || false),
+                [format!(
+                    "power is watched with policy {policy}, but this machine reports no AC supply: pulling the charger is not seen, so the power check never kills"
+                )],
+                "{policy}"
+            );
+            assert_eq!(warn_no_mains_supply(&cfg, || true), none, "{policy}");
+
+            let mut off = power_config(policy, 0);
+            off.general.watch_power = false;
+            assert_eq!(warn_no_mains_supply(&off, || false), none, "{policy}");
+        }
+        let monitor = power_config(PowerPolicy::Monitor, 0);
+        assert_eq!(warn_no_mains_supply(&monitor, || false), none);
     }
 
     #[test]
