@@ -612,7 +612,14 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
     }
 
     if dry_run {
-        info!("[DRY RUN] would shred file: {}", path.display());
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            info!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                path.display()
+            );
+        } else {
+            info!("[DRY RUN] would shred file: {}", path.display());
+        }
         return Ok(());
     }
 
@@ -1910,6 +1917,49 @@ mod tests {
             &mut ShredBudget::new(None),
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed() {
+        const NAME: &str = "kill::tests::test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            for name in ["link", "real.txt", "missing"] {
+                shred_file(&dir.join(name), true, &mut ShredBudget::new(None)).unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        fs::write(&real, "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                link.display()
+            )),
+            "{stderr}"
+        );
+        for other in [&real, &dir.path().join("missing")] {
+            assert!(
+                stderr.contains(&format!("[DRY RUN] would shred file: {}", other.display())),
+                "{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains(&format!("would shred file: {}", link.display())),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "secret");
     }
 
     #[test]
