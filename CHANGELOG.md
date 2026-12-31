@@ -9,6 +9,9 @@ change between minor versions, and any such change is listed here.
 
 ### Added
 
+- Two warnings at start and on reload for `folders_to_remove`: one for a
+  listed folder that is a symlink, which names its target, and one for a
+  listed folder whose directory somebody other than root can write to.
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
@@ -44,6 +47,9 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- A listed folder that is a symlink is no longer followed: a kill removes
+  the link and leaves its target alone, as it already did for a listed
+  file. If `folders_to_remove` names a link, put the real path there.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and

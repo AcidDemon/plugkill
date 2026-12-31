@@ -470,6 +470,7 @@ fn main() {
         .collect();
     info!("monitoring buses: {}", active_buses.join(", "));
     warn_monitor_only(&cfg);
+    warn_folders_to_remove(&cfg);
 
     // On the record, so the journal can answer afterwards whether this machine
     // was asking for a password.
@@ -867,6 +868,7 @@ fn main() {
                         // would accept whatever was plugged in since.
                         let cfg = config_arc.read().unwrap();
                         warn_monitor_only(&cfg);
+                        warn_folders_to_remove(&cfg);
                         check_swap_tools(&cfg);
                         if cfg.general.watch_lid {
                             warn_short_inhibit_delay(&cfg);
@@ -2783,6 +2785,67 @@ fn warn_monitor_only(cfg: &config::Config) {
     for bus in socket::monitor_only_buses(cfg) {
         warn!("{bus} is watched with policy monitor: a change is logged, never killed for");
     }
+}
+
+/// Warn for each entry of `folders_to_remove` that a kill may not shred as
+/// listed: a symlink, or a folder in a directory that somebody other than
+/// root can write to. Only logs, the config is used as it is.
+fn warn_folders_to_remove(cfg: &config::Config) {
+    for line in folder_warnings(&cfg.destruction.folders_to_remove) {
+        warn!("{line}");
+    }
+}
+
+fn folder_warnings(folders: &[PathBuf]) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut lines = Vec::new();
+    for folder in folders {
+        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let target = std::fs::canonicalize(folder)
+                .or_else(|_| std::fs::read_link(folder))
+                .unwrap_or_default();
+            lines.push(format!(
+                "folders_to_remove lists {}, a symlink to {}: a kill removes the link and leaves its target alone, list {} to have it shredded",
+                folder.display(),
+                target.display(),
+                target.display()
+            ));
+        }
+        let Some(parent) = folder.parent() else {
+            continue;
+        };
+        let Ok(parent_meta) = std::fs::metadata(parent) else {
+            continue;
+        };
+        if let Some(why) = writable_by_others(parent_meta.uid(), parent_meta.mode()) {
+            lines.push(format!(
+                "{}, which holds {} from folders_to_remove, can be written by somebody other than root ({why}): whoever can write there can swap the folder for another one before a kill",
+                parent.display(),
+                folder.display()
+            ));
+        }
+    }
+    lines
+}
+
+/// Why somebody other than root can write to a directory with owner `uid`
+/// and mode `mode`, or `None` if only root can.
+fn writable_by_others(uid: u32, mode: u32) -> Option<String> {
+    let mut why = Vec::new();
+    if uid != 0 {
+        why.push(format!("its owner is uid {uid}"));
+    }
+    let perms = mode & 0o7777;
+    if mode & 0o020 != 0 {
+        why.push(format!("its mode {perms:04o} has the group write bit"));
+    }
+    if mode & 0o002 != 0 {
+        why.push(format!("its mode {perms:04o} has the other write bit"));
+    }
+    (!why.is_empty()).then(|| why.join(", "))
 }
 
 /// One line for each change from `old` to `new` that lowers protection, for
@@ -6603,5 +6666,87 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
+    }
+
+    #[test]
+    fn test_writable_by_others() {
+        for (uid, mode, warns) in [
+            (0, 0o40755, false),
+            (0, 0o40775, true),
+            (0, 0o40757, true),
+            (1000, 0o40755, true),
+        ] {
+            assert_eq!(
+                writable_by_others(uid, mode).is_some(),
+                warns,
+                "uid {uid}, mode {mode:o}"
+            );
+        }
+        assert_eq!(
+            writable_by_others(1000, 0o40757).unwrap(),
+            "its owner is uid 1000, its mode 0757 has the other write bit"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_symlinked_folder_and_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&vault, &link).unwrap();
+
+        let lines = folder_warnings(&[real.clone(), link.clone()]);
+
+        let target = std::fs::canonicalize(&vault).unwrap();
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.contains("a symlink")).collect();
+        assert_eq!(symlink_lines.len(), 1, "{lines:?}");
+        assert!(
+            symlink_lines[0].starts_with(&format!(
+                "folders_to_remove lists {}, a symlink to {}:",
+                link.display(),
+                target.display()
+            )),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_skip_a_path_or_parent_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(folder_warnings(&[missing.clone(), missing.join("vault")]).is_empty());
+    }
+
+    /// A folder in a directory the user owns is the usual config: it is
+    /// warned about and still loads.
+    #[test]
+    fn test_a_folder_in_a_users_directory_loads_with_a_warning() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let vault = dir.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let toml = format!(
+            "[destruction]\nfolders_to_remove = [{:?}]\n",
+            vault.display().to_string()
+        );
+        let cfg = config::parse(&toml).unwrap();
+        assert_eq!(cfg.destruction.folders_to_remove, vec![vault.clone()]);
+
+        warn_folders_to_remove(&cfg);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with(&format!(
+                    "{}, which holds {} from folders_to_remove, can be written by somebody other than root (its owner is uid",
+                    dir.path().display(),
+                    vault.display()
+                )),
+                "{lines:?}"
+            );
+        }
     }
 }

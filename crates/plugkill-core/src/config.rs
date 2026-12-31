@@ -684,7 +684,7 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
 }
 
 const FILE_LINK_EFFECT: &str = "only the link is removed, its target is kept";
-const FOLDER_LINK_EFFECT: &str = "the directory it points to is shredded";
+const FOLDER_LINK_EFFECT: &str = "only the link is removed, its target is kept";
 
 /// Entries of `files_to_remove` and `folders_to_remove` that are symlinks
 /// right now, with the config field each one came from and what the kill
