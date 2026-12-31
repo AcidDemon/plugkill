@@ -67,6 +67,35 @@ impl BootInstant {
     }
 }
 
+/// Two readings that show whether the machine has slept between them. Both
+/// are plain `Duration`s so they can be written to a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SleepClocks {
+    /// The monotonic clock, which stops while the machine sleeps.
+    pub awake: Duration,
+    /// How far the boot clock is ahead of the monotonic clock. It grows only
+    /// while the machine sleeps.
+    pub slept: Duration,
+}
+
+impl SleepClocks {
+    #[cfg(target_os = "linux")]
+    pub fn now() -> Self {
+        let awake = read_clock(libc::CLOCK_MONOTONIC);
+        let boot = read_clock(libc::CLOCK_BOOTTIME);
+        Self {
+            awake,
+            slept: boot.saturating_sub(awake),
+        }
+    }
+
+    /// Zero without logind, where the daemon tracks no suspend.
+    #[cfg(not(target_os = "linux"))]
+    pub fn now() -> Self {
+        Self::default()
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn read_clock(clock: libc::clockid_t) -> Duration {
     let mut ts = libc::timespec {
@@ -130,6 +159,16 @@ mod tests {
         let now = BootInstant::now();
         let after = read_clock(libc::CLOCK_BOOTTIME);
         assert!(before <= now.0 && now.0 <= after);
+    }
+
+    /// Without a suspend between them, two readings show no sleep.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_sleep_clocks_show_no_sleep_while_awake() {
+        let a = SleepClocks::now();
+        let b = SleepClocks::now();
+        assert!(b.awake >= a.awake);
+        assert!(b.slept.abs_diff(a.slept) < Duration::from_millis(100));
     }
 
     /// FreeBSD keeps the clock std's Instant reads there.

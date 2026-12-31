@@ -88,11 +88,10 @@ change between minor versions, and any such change is listed here.
   the link still down then. A lid that this check is the first to see
   closed fires without a grace period, where it used to start one. A grace
   period fires at logind's suspend signal even when logind then calls the
-  suspend off. After a resume plugkill checks at once. With
-  `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly
-  ends in a kill at the resume: the network manager takes the link down
-  before the machine sleeps, and the check at the resume comes before the
-  link is back.
+  suspend off. After a resume plugkill checks at once. A network link that
+  goes down after the suspend signal gets its whole `grace_secs` from the
+  resume, where it used to run out during the sleep and kill at the resume.
+  It starts again once: a second suspend before the link is back kills.
 - Linux: a kill that has started blocks sleep. With `watch_lid` on,
   plugkill holds logind's delay inhibitor the whole time, so every suspend
   waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill

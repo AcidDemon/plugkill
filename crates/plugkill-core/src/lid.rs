@@ -420,11 +420,22 @@ fn inhibit(
 #[cfg(target_os = "linux")]
 const SLEEP_WATCH_RETRY: Duration = Duration::from_secs(10);
 
+/// What the suspend watch passes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepEvent {
+    /// A logind `PrepareForSleep` signal: `true` just before the machine
+    /// sleeps, `false` once it has resumed.
+    PrepareForSleep(bool),
+    /// logind's name changed its owner, or the watch ended. A signal may
+    /// have been missed.
+    Lost,
+}
+
 /// Start a thread that calls `on_event` for each logind `PrepareForSleep`
-/// signal: `true` just before the machine sleeps, `false` once it has
-/// resumed. The thread connects again when the bus goes away. FreeBSD has no
+/// signal, and with `Lost` when logind's name changes its owner or the watch
+/// ends. The thread connects again when the bus goes away. FreeBSD has no
 /// logind, so nothing is started there.
-pub fn watch_sleep(on_event: impl Fn(bool) + Send + 'static) {
+pub fn watch_sleep(on_event: impl Fn(SleepEvent) + Send + 'static) {
     #[cfg(target_os = "linux")]
     {
         let spawned = std::thread::Builder::new()
@@ -497,17 +508,29 @@ const LOGIND_OWNER_RULE: &str = "type='signal',sender='org.freedesktop.DBus',\
      path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',\
      member='NameOwnerChanged',arg0='org.freedesktop.login1'";
 
-/// Pass each `PrepareForSleep` signal of logind on until a connection ends.
-///
-/// The subscription to the signal names logind's unique name as its sender,
-/// so zbus drops a signal from any other client before it reaches the queue.
-/// When logind's name changes owner, the watch subscribes again for the new
-/// owner. No method call is made while signals come in: zbus reads each
-/// connection on one thread, and a reply could wait behind a full queue.
+/// Pass each `PrepareForSleep` signal of logind on until a connection ends,
+/// then `Lost`, with or without an error.
 #[cfg(target_os = "linux")]
 fn watch_sleep_on(
     connect: &dyn Fn() -> zbus::Result<zbus::blocking::Connection>,
-    on_event: &dyn Fn(bool),
+    on_event: &dyn Fn(SleepEvent),
+    seen: &dyn Fn(Seen<'_>),
+) -> zbus::Result<()> {
+    let ended = follow_logind(connect, on_event, seen);
+    on_event(SleepEvent::Lost);
+    ended
+}
+
+/// The subscription to the signal names logind's unique name as its sender,
+/// so zbus drops a signal from any other client before it reaches the queue.
+/// When logind's name changes owner, the watch reports `Lost` and subscribes
+/// again for the new owner. No method call is made while signals come in:
+/// zbus reads each connection on one thread, and a reply could wait behind a
+/// full queue.
+#[cfg(target_os = "linux")]
+fn follow_logind(
+    connect: &dyn Fn() -> zbus::Result<zbus::blocking::Connection>,
+    on_event: &dyn Fn(SleepEvent),
     seen: &dyn Fn(Seen<'_>),
 ) -> zbus::Result<()> {
     // Subscribed before the lookup, so no change between the two is missed.
@@ -549,13 +572,14 @@ fn watch_sleep_on(
                         && owner != logind
                     {
                         logind = owner;
+                        on_event(SleepEvent::Lost);
                         break;
                     }
                 }
                 Next::Signal(Some(msg)) => {
                     let logind = logind.as_deref().unwrap_or_default();
                     match prepare_for_sleep(&msg?, logind) {
-                        Some(going) => on_event(going),
+                        Some(going) => on_event(SleepEvent::PrepareForSleep(going)),
                         None => seen(Seen::Ignored),
                     }
                 }
@@ -1196,6 +1220,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     struct TestWatch {
         events: mpsc::Receiver<bool>,
+        /// One message for each `Lost`.
+        lost: mpsc::Receiver<()>,
         /// `(signals, owners, logind)` of each subscription.
         subscribed: mpsc::Receiver<(String, String, String)>,
         ignored: Arc<std::sync::atomic::AtomicUsize>,
@@ -1207,14 +1233,20 @@ mod tests {
         fn start(bus: &TestBus) -> Self {
             let address = bus.address.clone();
             let (events_tx, events) = mpsc::channel();
+            let (lost_tx, lost) = mpsc::channel();
             let (subscribed_tx, subscribed) = mpsc::channel();
             let ignored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let counted = Arc::clone(&ignored);
             std::thread::spawn(move || {
                 let _ = watch_sleep_on(
                     &|| connect_to(&address),
-                    &|going| {
-                        let _ = events_tx.send(going);
+                    &|event| match event {
+                        SleepEvent::PrepareForSleep(going) => {
+                            let _ = events_tx.send(going);
+                        }
+                        SleepEvent::Lost => {
+                            let _ = lost_tx.send(());
+                        }
                     },
                     &|seen| match seen {
                         Seen::Subscribed {
@@ -1236,6 +1268,7 @@ mod tests {
             });
             Self {
                 events,
+                lost,
                 subscribed,
                 ignored,
             }
@@ -1394,5 +1427,45 @@ mod tests {
             Err(mpsc::TryRecvError::Empty),
             "the watch subscribed again"
         );
+    }
+
+    /// An owner change of logind's name is reported as `Lost`, once, and a
+    /// change that leaves the owner as it was is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_an_owner_change_of_loginds_name_reports_lost() {
+        let bus = TestBus::start();
+        let old = bus.connect().unwrap();
+        old.request_name(LOGIND_NAME).unwrap();
+        let watch = TestWatch::start(&bus);
+        watch.next_subscription();
+        assert_eq!(watch.lost.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let new = bus.connect().unwrap();
+        assert!(old.release_name(LOGIND_NAME).unwrap());
+        new.request_name(LOGIND_NAME).unwrap();
+        watch.next_subscription();
+        watch
+            .lost
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the owner change was not reported");
+    }
+
+    /// A watch that ends, here because the bus went away, reports `Lost`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_watch_that_ends_reports_lost() {
+        let bus = TestBus::start();
+        let logind = bus.connect().unwrap();
+        logind.request_name(LOGIND_NAME).unwrap();
+        let watch = TestWatch::start(&bus);
+        watch.next_subscription();
+        assert_eq!(watch.lost.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        drop(bus);
+        watch
+            .lost
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the end of the watch was not reported");
     }
 }
