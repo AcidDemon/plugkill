@@ -11000,6 +11000,124 @@ mod tests {
     }
 
     #[test]
+    fn test_a_learn_mode_pass_forgets_a_handled_violation_after_a_quiet_or_disarmed_pass() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Learn, &baseline);
+        let t0 = BootInstant::now();
+        let live_readers = usb_readers(&live);
+        let quiet_readers = usb_readers(&baseline);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            t0,
+            &config,
+            &baselines,
+            &state,
+            &live_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            1,
+            "the first pass with the device counts the violation"
+        );
+
+        run_poll_pass(
+            after(t0, 1),
+            &config,
+            &baselines,
+            &state,
+            &live_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            1,
+            "the second pass with the device holds back the repeat"
+        );
+
+        run_poll_pass(
+            after(t0, 2),
+            &config,
+            &baselines,
+            &state,
+            &quiet_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        run_poll_pass(
+            after(t0, 3),
+            &config,
+            &baselines,
+            &state,
+            &live_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            2,
+            "the pass with the device after a pass without it counts the violation again"
+        );
+
+        {
+            let mut st = state.lock().unwrap();
+            st.armed = false;
+            st.disarm_until = Some(after(t0, 60));
+        }
+        run_poll_pass(
+            after(t0, 4),
+            &config,
+            &baselines,
+            &state,
+            &live_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        {
+            let mut st = state.lock().unwrap();
+            st.armed = true;
+            st.disarm_until = None;
+        }
+        run_poll_pass(
+            after(t0, 5),
+            &config,
+            &baselines,
+            &state,
+            &live_readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+        assert_eq!(
+            state.lock().unwrap().violations_logged,
+            3,
+            "the armed pass with the device after a disarmed pass counts the violation again"
+        );
+
+        assert!(kills.lock().unwrap().is_empty(), "learn mode never kills");
+    }
+
+    #[test]
     fn test_a_disarm_expires_and_the_rearm_takes_a_device_still_there_in() {
         let stick = usb_id("0781", "5583");
         let second = usb_id("0781", "5584");
