@@ -5,7 +5,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
 use nix::unistd::{Pid, UnlinkatFlags, unlinkat};
 use plugkill_core::clock::BootInstant;
-use plugkill_core::config::{Config, swap_target};
+use plugkill_core::config::{Config, config_dir_is_symlink, config_dir_to_remove, swap_target};
 use plugkill_core::error::Error;
 use plugkill_core::log_queue;
 use plugkill_core::relay_notify;
@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -1473,30 +1473,6 @@ fn clear_nonblock(file: &File) -> nix::Result<()> {
     let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
     fcntl(fd, FcntlArg::F_SETFL(flags.difference(OFlag::O_NONBLOCK)))?;
     Ok(())
-}
-
-/// The directory `melt_self` removes: the one holding the config that was
-/// loaded, so FreeBSD's `/usr/local/etc/plugkill` is not missed and a custom
-/// `--config` is not left behind.
-///
-/// `None` unless that directory is an absolute, traversal-free path whose
-/// final component is literally named `plugkill`. Both documented layouts
-/// (`/etc/plugkill`, `/usr/local/etc/plugkill`) match; anything else refuses,
-/// since this feeds a `remove_dir_all` run right before poweroff and a wrong
-/// guess (e.g. `--config /usr/local/plugkill.toml` shredding `/usr/local`)
-/// cannot be undone or even diagnosed afterward.
-fn config_dir_to_remove(config_path: &Path) -> Option<&Path> {
-    let parent = config_path.parent()?;
-    if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
-        return None;
-    }
-    (parent.file_name() == Some(OsStr::new("plugkill"))).then_some(parent)
-}
-
-/// Whether the directory `melt_self` would remove is a symlink, without
-/// following it.
-fn config_dir_is_symlink(dir: &Path) -> bool {
-    fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Remove the config directory, or the link in its place, and log an error if
@@ -3732,50 +3708,6 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[test]
-    fn test_config_dir_to_remove() {
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/config.toml")),
-            Some(Path::new("/etc/plugkill"))
-        );
-        // FreeBSD path from the README.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/etc/plugkill/config.toml")),
-            Some(Path::new("/usr/local/etc/plugkill"))
-        );
-        // Parent is a top-level directory, not named plugkill: refuse, that
-        // would shred /etc.
-        assert_eq!(config_dir_to_remove(Path::new("/etc/plugkill.toml")), None);
-        assert_eq!(config_dir_to_remove(Path::new("/config.toml")), None);
-        // Config path at the filesystem root itself: parent() is None.
-        assert_eq!(config_dir_to_remove(Path::new("/")), None);
-        // Two levels deep but not plugkill's own directory: refuse. A depth
-        // check alone would have accepted these and shredded someone else's
-        // directory.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/home/alice/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/var/lib/config.toml")),
-            None
-        );
-        // Relative paths and traversal: refuse.
-        assert_eq!(config_dir_to_remove(Path::new("config.toml")), None);
-        assert_eq!(
-            config_dir_to_remove(Path::new("etc/plugkill/config.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/../../config.toml")),
-            None
-        );
-    }
-
     /// Wait up to 10 seconds for the relay to connect, read the notice,
     /// evaluate `check`, and answer `Logged`. The deadline bounds only a
     /// failed run: a passing test returns as soon as the notice arrives.
@@ -3875,25 +3807,6 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
-    }
-
-    #[test]
-    fn test_config_dir_is_symlink() {
-        let dir = tempfile::tempdir().unwrap();
-        let real = dir.path().join("real");
-        fs::create_dir(&real).unwrap();
-        fs::write(real.join("config.toml"), "").unwrap();
-        let link = dir.path().join("plugkill");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-
-        assert!(config_dir_is_symlink(&link));
-
-        let plain_parent = dir.path().join("plain");
-        fs::create_dir(&plain_parent).unwrap();
-        let plain = plain_parent.join("plugkill");
-        fs::create_dir(&plain).unwrap();
-        assert!(!config_dir_is_symlink(&plain));
-        assert!(!config_dir_is_symlink(&dir.path().join("missing")));
     }
 
     #[test]
