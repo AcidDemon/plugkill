@@ -6209,6 +6209,25 @@ mod tests {
         }
     }
 
+    /// Switches power and lid off: without the `watch_*` guards the reload writes
+    /// a reading back into the cleared baseline, and a later reload skips capture.
+    #[test]
+    fn test_a_reload_that_switches_power_and_lid_off_leaves_no_baseline() {
+        let fixture = grace_fixture(
+            power_and_lid_config(PowerPolicy::Monitor, LidPolicy::Monitor),
+            |bl| {
+                bl.power = Some(PowerState::Ac);
+                bl.lid = Some(LidState::Open);
+            },
+        );
+        let mut off = power_and_lid_config(PowerPolicy::AcRequired, LidPolicy::Kill);
+        off.general.watch_power = false;
+        off.general.watch_lid = false;
+        reload_to(off, &fixture, PowerState::Ac, LidState::Open);
+        let bl = fixture.1.read().unwrap();
+        assert_eq!((bl.power, bl.lid), (None, None));
+    }
+
     /// The round trip trigger-once, monitor, trigger-once takes the power
     /// baseline again on the way back, and leaves a spent trigger-once
     /// spent, as every other reload that keeps the bus watched does.

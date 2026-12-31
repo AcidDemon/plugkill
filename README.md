@@ -137,7 +137,7 @@ A reload applies:
 
 A reload does not:
 
-- Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. Use `--arm` for that
+- Re-capture baselines for buses that were already being watched, except power and lid when the reload changes their policy from `monitor`. A baseline of battery, or closed, is kept, since the check already waits on it. Use `--arm` to take the baselines again
 - Re-capture the baseline that `network.interfaces`, `pci.ignore` or `display.ignore` is compared against, so narrowing one of those filters can read as a device change on the next poll. Follow such a change with `--arm`
 - Undo CLI flags. `--dry-run` and the `--no-*` flags keep overriding the file for the life of the process
 - Change the control socket path, which comes from `--socket` and has no config key
