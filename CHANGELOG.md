@@ -9,6 +9,21 @@ change between minor versions, and any such change is listed here.
 
 ### Added
 
+- The daemon saves its state in `/run/plugkill-state`, or
+  `/var/run/plugkill-state` on FreeBSD, set with the new `--state-dir`.
+  A start after a crash loads it and compares against the baselines from
+  before the crash. A deliberate stop removes it. The NixOS module and
+  the FreeBSD rc script make the directory; a systemd unit of your own
+  needs it in `ReadWritePaths` with the `-` prefix and a tmpfiles rule,
+  see the README.
+- `--status` fields `state_saved` and `state_not_saved_reason`, which say
+  whether the state on disk is current, and `state_start` and
+  `state_start_reason`, which say whether the start loaded the saved
+  state (`loaded`), took fresh baselines (`fresh`) or could not read it
+  (`unreadable`).
+- Two warnings at start and on reload for `folders_to_remove`: one for a
+  listed folder that is a symlink, which names its target, and one for a
+  listed folder whose directory somebody other than root can write to.
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
@@ -16,6 +31,11 @@ change between minor versions, and any such change is listed here.
   baseline of closed with policy `kill`. It comes at start, after new
   baselines, and on each reload while the check waits. A line at info
   says when AC is connected or the lid is opened and the check starts.
+- plugkill warns at startup and on reload when power is watched with
+  `trigger-once` or `ac-required` on a machine where it cannot see the
+  charger come out: a Linux machine with no mains supply, or a FreeBSD
+  machine without `hw.acpi.acline`. The power check never kills on such a
+  machine. That was true before, and nothing said so.
 - A warning at start and on reload when `do_wipe_swap` is on and
   `swap_device` does not exist or is a type of file the swap wipe refuses.
   It says "a kill that finds it like this wipes no swap", and the daemon
@@ -27,6 +47,9 @@ change between minor versions, and any such change is listed here.
   the kill.
 - A warning at start and on reload for each bus that is switched on with
   policy `monitor`, which logs a change and never kills for it.
+- A kill with `melt_self` on logs a warning when the config directory is a
+  symlink, and a dry run says that only the link would be removed. What a
+  kill removes has not changed.
 - The `status` reply has three more fields: `bus_states`, which gives each
   bus as `watching`, `monitor_only`, `no_baseline` or `off`;
   `kill_started`, true once a kill has started; and `sleep_ms` from the
@@ -44,6 +67,19 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- A crash, a watchdog kill or an OOM kill no longer accepts what was
+  plugged in or pulled while the daemon was down: the restarted daemon
+  compares against the saved baselines, so that change is a violation.
+  Allowances, a pairing window, disarm, the mode and a running grace
+  period carry over a crash too. On FreeBSD the display baseline does not.
+- The allowance table holds at most 256 allowances. `--allow-last` refuses
+  the 257th, `--pair` opens no window while the table is full, and a
+  window still open when it fills admits nothing.
+- A command that changes the state answers after the state is written,
+  and says so when it could not be written.
+- A listed folder that is a symlink is no longer followed: a kill removes
+  the link and leaves its target alone, as it already did for a listed
+  file. If `folders_to_remove` names a link, put the real path there.
 - Linux, with `watch_lid` on: when plugkill finds nothing to act on at
   logind's suspend signal, it gives its delay inhibitor back and the
   machine sleeps at once. plugkill takes a new one after the resume.
@@ -90,6 +126,12 @@ change between minor versions, and any such change is listed here.
   30 minutes, and a kill command keeps its 30 seconds. The kill then goes
   on with the next step. With the default deadline of 30 seconds the
   deadline comes first. A longer deadline does not lift these limits.
+- What a kill command, `swapoff` or the power-off command writes goes to
+  the log through the queue of plugkill's own lines, so a log that nobody
+  reads no longer holds them until their limit. Their lines are dropped
+  while the queue is half full. The power-off command of plugkill-relay
+  gets the same, with `/dev/null` as standard input, and is killed after
+  5 seconds; before, the relay waited for it without a limit.
 - A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
   is in, and a kill that pass starts runs to its end. A second signal ends
   the daemon at once, unless a kill has started. Stopping while armed logs
@@ -117,11 +159,10 @@ change between minor versions, and any such change is listed here.
   the link still down then. A lid that this check is the first to see
   closed fires without a grace period, where it used to start one. A grace
   period fires at logind's suspend signal even when logind then calls the
-  suspend off. After a resume plugkill checks at once. With
-  `[network] policy = "kill"` and a `grace_secs` above 0, a suspend mostly
-  ends in a kill at the resume: the network manager takes the link down
-  before the machine sleeps, and the check at the resume comes before the
-  link is back.
+  suspend off. After a resume plugkill checks at once. A network link that
+  goes down after the suspend signal gets its whole `grace_secs` from the
+  resume, where it used to run out during the sleep and kill at the resume.
+  It starts again once: a second suspend before the link is back kills.
 - Linux: a kill that has started blocks sleep. With `watch_lid` on, a kill
   that starts on the way to sleep has logind's `InhibitDelayMaxSec` before
   the machine sleeps, 5 seconds by default and `deadline_secs` plus 5 under
@@ -202,6 +243,8 @@ change between minor versions, and any such change is listed here.
   `plugkill_flags`, `plugkill_relay_flags` and a `flags=` override of
   `service -E` reach the program. The new `plugkill_socket_group` names
   the group for `--socket-group`.
+- plugkill and plugkill-relay no longer read `CLICOLOR_FORCE`, and
+  `RUST_LOG_STYLE=always` forces colours.
 - On Linux the test suite needs `dbus-daemon` on the `PATH`: the tests of
   the suspend watch fail without it. The flake adds `dbus` to the check
   inputs; packagers who run the tests elsewhere need it as well.
@@ -314,8 +357,10 @@ change between minor versions, and any such change is listed here.
   window take their colours from the theme, the status colours, the
   countdown ring and the editor's syntax colours included. plugkill draws
   its keys and its wells itself, in the theme's colours, and the theme
-  draws the switches, entries and drop downs. The fixed dark and light
-  palettes are gone.
+  draws the switches, entries and drop downs. A key changes its face at once
+  when the pointer reaches it or presses it: a theme's own fade or press
+  effect does not apply to the keys. The fixed dark and light palettes are
+  gone.
 - The tray menu no longer shows the time since the daemon's last poll.
   That count was new in every status reply, so the menu changed once a
   second even while nothing else did, and the panel was sent each change.
@@ -331,6 +376,10 @@ change between minor versions, and any such change is listed here.
   power-off.
 - NixOS module: `TimeoutStopSec` is `deadline_secs` plus 30 s and at least
   120 s, so a shutdown during a kill no longer ends it before its deadline.
+- The plugkill and plugkill-relay daemons no longer wait for whatever reads
+  their standard error. When it stops taking lines, the lines are dropped,
+  and once it takes them again one line says how many, such as
+  `plugkill log: 17 lines dropped, standard error could not take them`.
 
 ### Fixed
 
@@ -394,12 +443,21 @@ change between minor versions, and any such change is listed here.
   `plugkill --allowances --toml` and `--nix` print such allowances now,
   and in the Settings of plugkill-gui such a device can be added to the
   config from the device list and the violation history.
+- `plugkill --revoke` reads a Linux PCI selector typed with uppercase hex
+  digits as the same device, such as `pci:0000:0A:00.0` for
+  `0000:0a:00.0`. Before, it answered that no allowance existed for it. It
+  also refuses a function of 8 to f, which no device has; before, such a
+  selector was accepted and matched nothing.
 - plugkill-relay exits with an error when its UDP listener cannot bind or
   stops, and when its notify socket stops, so that the service manager can
   restart it. Before, a failed bind ended only the listener, and the relay
   ran on without receiving KILLs.
 - plugkill-gui: the dashboard footer gives the uptime and the number of
   violations on two lines. Before, a long uptime cut the line off.
+- plugkill-gui: the dashboard shows the name of every bus in full, and a
+  reading that does not fit beside the name goes under it. Before, the
+  tile cut the name, so under a wide font Power read "Po..." beside "on
+  battery".
 - An allowance for a PCI device hides that device and no other. Before, an
   allowance for `0000:01:00.0` on Linux also hid `10000:01:00.0`, a device
   behind a VMD controller: no change on that device counted while the

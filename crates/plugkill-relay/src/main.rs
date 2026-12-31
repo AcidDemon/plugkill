@@ -10,6 +10,7 @@ mod trigger;
 use base64::prelude::*;
 use clap::Parser;
 use log::{error, info};
+use plugkill_core::log_queue;
 use std::net::UdpSocket;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -64,9 +65,15 @@ struct Cli {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+    let mut logger =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"));
+    logger
         .format_timestamp_secs()
-        .init();
+        .target(env_logger::Target::Pipe(Box::new(log_queue::writer())));
+    if log_queue::stderr_wants_colour() {
+        logger.write_style(env_logger::WriteStyle::Always);
+    }
+    logger.init();
 
     let cli = Cli::parse();
 
@@ -173,6 +180,8 @@ fn main() {
         }
     }
 
+    // From here a log line never waits for the reader of standard error.
+    log_queue::switch();
     resolve::start(&cfg.peers);
 
     let last_relayed = Arc::new(notify::LastRelayed::default());
@@ -246,6 +255,7 @@ fn main() {
     }
     listener::join_local_kills(&local_kills);
     let _ = std::fs::remove_file(&notify_path);
+    log_queue::drain();
     if failure.is_some() {
         std::process::exit(1);
     }
@@ -336,6 +346,7 @@ fn wait_for_first_lookups(peers: &[config::PeerConfig], limit: Duration) {
 fn exit_removing(notify_path: &Path, why: &str) -> ! {
     error!("{why}");
     let _ = std::fs::remove_file(notify_path);
+    log_queue::drain();
     std::process::exit(1);
 }
 

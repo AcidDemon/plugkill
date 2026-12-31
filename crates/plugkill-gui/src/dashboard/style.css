@@ -102,7 +102,10 @@ window.plugkill-dashboard {
    is set, so a theme that outlines its buttons, as GTK's high contrast
    themes do, keeps that outline in its own colours. The lit and the dark
    edge are inset shadows inside it, and box-shadow is one list: every rule
-   that changes an edge writes all of it. */
+   that changes an edge writes all of it. A theme may draw a press effect or
+   a fade through a button's background, as Catppuccin does. plugkill paints
+   the face, so the size, position and repeat of the theme's background, its
+   animation and its transition are reset with its image. */
 .presets > button,
 .foot > button,
 .dashboard button.rowbtn,
@@ -110,6 +113,11 @@ window.plugkill-dashboard {
 .dashboard button.bigbtn {
   background-color: transparent;
   background-image: none;
+  background-size: auto;
+  background-position: 0 0;
+  background-repeat: repeat;
+  animation: none;
+  transition: none;
   box-shadow: none;
   text-shadow: none;
   min-height: 0;

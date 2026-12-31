@@ -226,9 +226,13 @@ in
     # Create directories with correct ownership. RuntimeDirectory= below
     # re-applies owner and mode to /run/plugkill on every start, so keep this
     # rule in sync with RuntimeDirectoryMode rather than fighting it.
+    # /run/plugkill-state holds the saved state. It is not a RuntimeDirectory,
+    # because systemd removes those on every stop, a crash included, and the
+    # state is there for the start after a crash.
     systemd.tmpfiles.rules = [
       "d /var/log/plugkill 0750 root root -"
       "d /run/plugkill 0755 root root -"
+      "d /run/plugkill-state 0700 root root -"
     ];
 
     systemd.services.plugkill = {
@@ -249,9 +253,11 @@ in
           ++ lib.optional cfg.dryRun "--dry-run");
         Restart = "always";
         RestartSec = 5;
-        # The daemon pings after every poll; a poll loop stuck for 30s is
-        # restarted instead of looking alive with nothing watching.
-        WatchdogSec = 30;
+        # The daemon pings after every poll; a poll loop stuck for the
+        # watchdog window is restarted instead of looking alive with nothing
+        # watching. The watchdog has to outlast the kill deadline, which
+        # counts from the arming after the last ping, so it is deadline + 30.
+        WatchdogSec = deadlineSecs + 30;
         NotifyAccess = "main";
         # The default SIGABRT would core dump the daemon's memory, config and
         # device lists included, to disk where melt_self does not reach.
@@ -306,6 +312,9 @@ in
         ReadWritePaths = [
           "/var/log/plugkill"
           "/run/plugkill"
+          # "-": a missing directory must not stop the unit. The daemon then
+          # runs without saving and says so in its status.
+          "-/run/plugkill-state"
         ] ++ destructionWritePaths;
 
         # Process hardening
