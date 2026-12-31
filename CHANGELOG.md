@@ -44,6 +44,30 @@ change between minor versions, and any such change is listed here.
 
 ### Changed
 
+- Linux, with `watch_lid` on: when plugkill finds nothing to act on at
+  logind's suspend signal, it gives its delay inhibitor back and the
+  machine sleeps at once. plugkill takes a new one after the resume.
+  Before, every suspend waited the full `InhibitDelayMaxSec`. A kill that
+  starts on the way to sleep keeps the inhibitor. The NixOS module sets
+  `services.logind.settings.Login.InhibitDelayMaxSec` to `deadline_secs`
+  plus 5, 35 by default, with `lib.mkDefault`, so that such a kill runs to
+  its end before the machine sleeps. Off NixOS, set `InhibitDelayMaxSec` to
+  at least `deadline_secs` in `/etc/systemd/logind.conf.d/plugkill.conf`,
+  as the README shows. logind takes the new value at the next boot. The
+  limit applies to the delay inhibitors of every program, at a shutdown as
+  well as at a suspend, so a slow program can then hold either that long.
+  plugkill warns at start and on reload while logind's limit is shorter
+  than `deadline_secs`.
+- An entry of `[pci] ignore` that is a full selector, `0000:01:00.0` on
+  Linux or `pci0:1:0:0` on FreeBSD, matches only that device. Before, it
+  matched every selector that contains it, so `0000:01:00.0` also hid
+  `10000:01:00.0`, a device behind a VMD controller, and on FreeBSD
+  `pci0:1:0:1` also hid `pci0:1:0:10` to `pci0:1:0:19` and `pci0:1:0:100`
+  to `pci0:1:0:199`. A shorter entry such as `0000:01:00` matches as
+  before. If you counted on a full selector to hide another device as well,
+  add that device's own selector: with `[pci] policy = "kill"` a change on
+  it now kills. In the Settings of plugkill-gui the Devices panel follows
+  the same rule, and the PCI section says so.
 - A kill has a deadline, `[destruction] deadline_secs`, 30 seconds by
   default. When it runs out the machine powers off, whatever the kill
   sequence is doing, so a long shred or swap wipe can now end early, and
@@ -93,19 +117,16 @@ change between minor versions, and any such change is listed here.
   ends in a kill at the resume: the network manager takes the link down
   before the machine sleeps, and the check at the resume comes before the
   link is back.
-- Linux: a kill that has started blocks sleep. With `watch_lid` on,
-  plugkill holds logind's delay inhibitor the whole time, so every suspend
-  waits the full `InhibitDelayMaxSec`, 5 seconds by default, and a kill
-  that starts on the way to sleep has only that long before the machine
-  sleeps. What is left of it runs after the resume, and until then the
-  keys stay in memory. With `general.relay_socket` set, up to 300 ms
-  of that time go to the notice for the relay. If the whole kill has to
-  run before the sleep, raise `InhibitDelayMaxSec` in `logind.conf`, and
-  every suspend then waits that long. With `watch_lid` off, logind does
-  not wait for such a kill, which then runs after the resume, and raising
-  `InhibitDelayMaxSec` changes nothing. A reload that switches `watch_lid`
-  on takes the delay inhibitor, which needed a restart before. FreeBSD has
-  no logind and behaves as before.
+- Linux: a kill that has started blocks sleep. With `watch_lid` on, a kill
+  that starts on the way to sleep has logind's `InhibitDelayMaxSec` before
+  the machine sleeps, 5 seconds by default and `deadline_secs` plus 5 under
+  the NixOS module. What is left of it runs after the resume, and until
+  then the keys stay in memory. With `general.relay_socket` set, up to
+  300 ms of that time go to the notice for the relay. With `watch_lid` off,
+  logind does not wait for such a kill, which then runs after the resume,
+  and raising `InhibitDelayMaxSec` changes nothing. A reload that switches
+  `watch_lid` on takes the delay inhibitor, which needed a restart before.
+  FreeBSD has no logind and behaves as before.
 - With `[network] policy = "kill"` and an empty `network.interfaces`, a
   physical link that comes up after the baseline is watched from then on,
   such as a dock's Ethernet port, USB tethering or Wi-Fi switched on later.
@@ -374,6 +395,11 @@ change between minor versions, and any such change is listed here.
   ran on without receiving KILLs.
 - plugkill-gui: the dashboard footer gives the uptime and the number of
   violations on two lines. Before, a long uptime cut the line off.
+- An allowance for a PCI device hides that device and no other. Before, an
+  allowance for `0000:01:00.0` on Linux also hid `10000:01:00.0`, a device
+  behind a VMD controller: no change on that device counted while the
+  allowance lasted, and if the device was in the baseline, the next check
+  reported it as removed, a kill under `[pci] policy = "kill"`.
 
 ### Security
 
