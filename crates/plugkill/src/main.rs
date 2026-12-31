@@ -9082,11 +9082,8 @@ mod tests {
         Arc::new(|_, _, _| Ok(()))
     }
 
-    /// Device readers for a pass: the capture and the live enumeration can
-    /// differ, so a test can set what a re-arm baseline holds apart from what
-    /// the checker sees.
-    fn usb_readers_for(captured: &DeviceSnapshot, live: &DeviceSnapshot) -> DeviceReaders {
-        let captured = captured.clone();
+    fn usb_readers(live: &DeviceSnapshot) -> DeviceReaders {
+        let captured = live.clone();
         let live = live.clone();
         DeviceReaders {
             capture_usb: Box::new(move || Ok((captured.clone(), UsbNames::new()))),
@@ -9094,10 +9091,6 @@ mod tests {
             read_power: Box::new(|| PowerState::Unknown),
             read_lid: Box::new(|| LidState::Unknown),
         }
-    }
-
-    fn usb_readers(live: &DeviceSnapshot) -> DeviceReaders {
-        usb_readers_for(live, live)
     }
 
     #[allow(clippy::too_many_arguments)]
