@@ -431,6 +431,16 @@ fn main() {
 
     kill::install_panic_hook(&kill::SystemPowerOff);
 
+    finish_started_kill(
+        &persist,
+        || config::load(&cli.config),
+        &cli.config,
+        BootInstant::now(),
+        &kill::SystemPowerOff,
+        || prepare_started_kill(notify_socket.clone()),
+        &block_sleep_for_kill,
+    );
+
     let mut cfg = match config::load(&cli.config) {
         Ok(c) => c,
         Err(e) => {
@@ -978,7 +988,7 @@ fn main() {
         // it happens.
         let suspends = wake.suspends(SleepClocks::now());
         let watch_lid = config_arc.read().unwrap().general.watch_lid;
-        let (violation, from_remote_kill) = match poll_action(remote_kill, is_armed) {
+        let violation = match poll_action(remote_kill, is_armed) {
             PollAction::Skip => {
                 release_unless_killing(&mut sleep_inhibitor, going_to_sleep, false);
                 retake_after_resume(
@@ -992,32 +1002,22 @@ fn main() {
                 signals.unblocked(|| wake.wait(sleep_duration));
                 continue;
             }
-            PollAction::Kill(description) => (Some(Violation::event("relay", description)), true),
-            PollAction::Check => (
-                detect_violations(&config_arc, &baselines, &daemon_state, now)
-                    .or_else(|| {
-                        check_power_violation(
-                            &config_arc,
-                            &baselines,
-                            &daemon_state,
-                            going_to_sleep,
-                        )
+            PollAction::Kill(description) => Some(Violation::event("relay", description)),
+            PollAction::Check => detect_violations(&config_arc, &baselines, &daemon_state, now)
+                .or_else(|| {
+                    check_power_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
                         .map(|d| Violation::event("power", d))
-                    })
-                    .or_else(|| {
-                        check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
-                            .map(|d| Violation::event("network", d))
-                    })
-                    .or_else(|| {
-                        check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
-                            .map(|d| Violation::event("lid", d))
-                    })
-                    .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
-                    .or_else(|| {
-                        check_display_violation(&config_arc, &baselines, &daemon_state, now)
-                    }),
-                false,
-            ),
+                })
+                .or_else(|| {
+                    check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
+                        .map(|d| Violation::event("network", d))
+                })
+                .or_else(|| {
+                    check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
+                        .map(|d| Violation::event("lid", d))
+                })
+                .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
+                .or_else(|| check_display_violation(&config_arc, &baselines, &daemon_state, now)),
         };
 
         // A device appearing while a pairing window is open is admitted rather
@@ -1025,37 +1025,18 @@ fn main() {
         let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
 
         // Process violation outside of read locks
-        let mut kill = None;
-        if let Some(violation) = violation {
-            let description = violation.description.clone();
-            let bus = violation.bus;
-            daemon_state.lock().unwrap().record_violation(violation);
-            if handle_violation(
-                &daemon_state,
-                bus,
-                &description,
-                &config_arc.read().unwrap(),
-            ) {
-                kill = Some(description);
-            } else if from_remote_kill {
-                // handle_kill checked the mode at the socket and answered
-                // ok:true, so the relay will not fall back to a poweroff. A
-                // learn command landing between that answer and this drain
-                // therefore drops a kill nothing else covers. Accepted design
-                // limit, but it does not get to be silent.
-                warn!(
-                    "drained remote kill dropped: daemon entered learn mode after the socket accepted it"
-                );
-            }
-        }
-
-        let dry_run = config_arc.read().unwrap().general.dry_run;
+        let kill = violation.and_then(|v| poll_kill(&daemon_state, v, &config_arc.read().unwrap()));
         release_unless_killing(
             &mut sleep_inhibitor,
             going_to_sleep,
-            kill.is_some() && !dry_run,
+            kill.as_ref().is_some_and(|k| !k.dry_run),
         );
-        if let Some(description) = kill {
+        if let Some(PollKill {
+            description,
+            recorded,
+            dry_run,
+        }) = kill
+        {
             // A real kill can run for minutes (shredding, swap wipe,
             // commands with their own timeout) and pings nothing
             // meanwhile. The watchdog must not abort it halfway.
@@ -1073,6 +1054,12 @@ fn main() {
                 &kill::SystemPowerOff,
                 &block_sleep_for_kill,
                 deadline.as_ref(),
+                kill::KillStart {
+                    recorded,
+                    record: &|at, reason| {
+                        record_kill_in_background(&daemon_state, at, reason);
+                    },
+                },
             );
             if dry_run {
                 warn!("[DRY RUN] continuing patrol");
@@ -1127,6 +1114,118 @@ fn stop_patrol(socket_path: &std::path::Path, state: &Mutex<DaemonState>) {
     st.remove_saved();
     drop(st);
     socket::cleanup_socket(socket_path);
+}
+
+/// What a start does with the kill that the start record holds.
+#[derive(Debug)]
+enum StartedKill {
+    /// No kill recorded: the start goes on as usual.
+    None,
+    /// Power off at once, for the reason given.
+    PowerOff(String),
+    /// Go on with the kill under this config.
+    GoOn(Box<config::Config>, daemon_state::KillRecord),
+}
+
+/// Decide what a start does with a kill that the start record holds, at
+/// `now` on the boot clock. The kill goes on whatever the config says, learn
+/// mode and dry run included. The machine powers off at once instead when the
+/// count of this start could not be written, when this is a start past
+/// `MAX_STARTS_WITHOUT_POLL`, when the config does not load, and when the
+/// deadline counted from the recorded start has passed.
+fn started_kill(
+    persist: &daemon_state::Persist,
+    load_config: impl FnOnce() -> Result<config::Config, Error>,
+    now: BootInstant,
+) -> StartedKill {
+    let Some(kill) = persist.kill() else {
+        return StartedKill::None;
+    };
+    if !persist.record_saved() {
+        return StartedKill::PowerOff("the count of starts cannot be written".to_string());
+    }
+    if persist.starts() > daemon_state::MAX_STARTS_WITHOUT_POLL {
+        return StartedKill::PowerOff(format!(
+            "this is start {} in a row without a completed poll",
+            persist.starts()
+        ));
+    }
+    let config = match load_config() {
+        Ok(config) => config,
+        Err(e) => return StartedKill::PowerOff(format!("the config does not load: {e}")),
+    };
+    let deadline_secs = config.destruction.deadline_secs;
+    if deadline_secs > 0 {
+        if kill.started_at() > now {
+            return StartedKill::PowerOff("the recorded start lies in the future".to_string());
+        }
+        if now.saturating_duration_since(kill.started_at()) >= Duration::from_secs(deadline_secs) {
+            return StartedKill::PowerOff(format!("its deadline of {deadline_secs}s has passed"));
+        }
+    }
+    StartedKill::GoOn(Box::new(config), kill.clone())
+}
+
+/// A start that finds a kill in the start record finishes it and does not
+/// return. Without one it returns at once. `prepare` blocks the signals,
+/// holds the watchdog and starts the deadline thread, as the poll loop has
+/// done before a kill; the deadline counts from the recorded start.
+fn finish_started_kill(
+    persist: &daemon_state::Persist,
+    load_config: impl FnOnce() -> Result<config::Config, Error>,
+    config_path: &std::path::Path,
+    now: BootInstant,
+    power: &dyn kill::PowerOff,
+    prepare: impl FnOnce() -> Option<kill::Deadline>,
+    block_sleep: &dyn Fn(),
+) {
+    let (config, record) = match started_kill(persist, load_config, now) {
+        StartedKill::None => return,
+        StartedKill::PowerOff(why) => {
+            let reason = persist.kill().map_or("", |k| k.reason());
+            error!("the start record holds a kill ({reason}), and {why}: powering off now");
+            kill::power_off(power)
+        }
+        StartedKill::GoOn(config, record) => (config, record),
+    };
+    let deadline = prepare();
+    kill::execute_kill_sequence(
+        &config,
+        config_path,
+        record.reason(),
+        power,
+        block_sleep,
+        deadline.as_ref(),
+        kill::KillStart {
+            recorded: Some(record.started_at()),
+            record: &kill::no_record,
+        },
+    );
+    // A recorded kill is never a dry run, so the sequence has not returned.
+    kill::power_off(power)
+}
+
+/// The `prepare` of `finish_started_kill` in the daemon.
+fn prepare_started_kill(notify_socket: Option<std::ffi::OsString>) -> Option<kill::Deadline> {
+    lock_memory();
+    if let Err(e) = kill::block_all_signals() {
+        error!("cannot block signals for the kill sequence: {e}");
+    }
+    log_queue::switch();
+    let retry_socket = notify_socket.clone();
+    hold_watchdog_for_kill(
+        false,
+        |message| sd_notify(notify_socket.as_deref(), message, Duration::ZERO),
+        move |message| sd_notify(retry_socket.as_deref(), message, NOTIFY_SEND_TIMEOUT),
+        || std::thread::sleep(WATCHDOG_HOLD_RETRY_PAUSE),
+    );
+    match kill::Deadline::start(&kill::SystemPowerOff) {
+        Ok(deadline) => Some(deadline),
+        Err(e) => {
+            error!("cannot start the kill deadline thread, the kill has no deadline: {e}");
+            None
+        }
+    }
 }
 
 /// The allowances of a loaded state that are still running at `now`. A start
@@ -1544,6 +1643,32 @@ impl PollWake {
 fn block_sleep_for_kill() {
     #[cfg(target_os = "linux")]
     kill::block_sleep_in_background(lid::block_sleep);
+}
+
+/// The kill sequence's write of "kill started" into the start record, on a
+/// thread of its own, so the sequence waits neither for the state lock nor
+/// for the file. A write that fails is logged, and the kill goes on.
+fn record_kill_in_background(
+    state: &Arc<Mutex<DaemonState>>,
+    at: BootInstant,
+    reason: &str,
+) -> Option<std::thread::JoinHandle<()>> {
+    let state = Arc::clone(state);
+    let reason = reason.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("plugkill-record-kill".into())
+        .spawn(move || {
+            if let Err(e) = state.lock().unwrap().persist.record_kill(at, &reason) {
+                error!("cannot record the kill in the start record, the kill goes on: {e}");
+            }
+        });
+    match spawned {
+        Ok(thread) => Some(thread),
+        Err(e) => {
+            error!("cannot start a thread to record the kill, the kill goes on: {e}");
+            None
+        }
+    }
 }
 
 /// The startup's sleep inhibitor, also taken when a reload switches lid
@@ -2531,6 +2656,37 @@ fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
     going_to_sleep && grace.is_some()
 }
 
+/// The kill a poll runs for a violation.
+#[derive(Debug, PartialEq, Eq)]
+struct PollKill {
+    description: String,
+    /// The start the start record holds, which the deadline counts from.
+    recorded: Option<BootInstant>,
+    dry_run: bool,
+}
+
+/// Record a violation in the history and decide whether the poll kills for
+/// it. A kill in the start record runs for real whatever the config says
+/// now, so that no record stays behind while the daemon patrols.
+fn poll_kill(
+    state: &Arc<Mutex<DaemonState>>,
+    violation: Violation,
+    config: &config::Config,
+) -> Option<PollKill> {
+    let description = violation.description.clone();
+    let bus = violation.bus;
+    state.lock().unwrap().record_violation(violation);
+    if !handle_violation(state, bus, &description, config) {
+        return None;
+    }
+    let recorded = state.lock().unwrap().recorded_kill();
+    Some(PollKill {
+        description,
+        recorded,
+        dry_run: config.general.dry_run && recorded.is_none(),
+    })
+}
+
 /// Handle a violation according to the current daemon mode.
 /// Returns true if the kill sequence should proceed (enforce mode),
 /// false if the violation was only logged (learn mode).
@@ -2538,6 +2694,10 @@ fn ends_for_sleep(going_to_sleep: bool, grace: &Option<Grace>) -> bool {
 /// A trigger-once power violation is spent here, under the same lock as the
 /// mode, and only when it leads to a real kill: an unplug that was only
 /// logged or simulated in dry run fires again after `enforce`.
+///
+/// A kill from a relay peer skips the mode check: the socket refused it in
+/// learn mode, and once accepted, a `learn` before this poll does not call
+/// it off.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
     bus: &str,
@@ -2545,10 +2705,16 @@ fn handle_violation(
     config: &config::Config,
 ) -> bool {
     let mut st = state.lock().unwrap();
-    match st.mode {
+    let mode = if bus == "relay" {
+        DaemonMode::Enforce
+    } else {
+        st.mode
+    };
+    match mode {
         DaemonMode::Enforce => {
-            if config.general.dry_run {
-                // A real kill logs this after the deadline is armed.
+            // A real kill logs this after the deadline is armed. A recorded
+            // kill is real whatever the config says.
+            if config.general.dry_run && st.recorded_kill().is_none() {
                 error!("{description}");
             }
             if bus == "power"
@@ -7286,6 +7452,7 @@ mod tests {
                     &UNWIND_POWER_OFF,
                     &|| (),
                     Some(&deadline),
+                    kill::KillStart::unrecorded(),
                 );
             }));
             assert!(out.is_err(), "the fake power-off must stop the sequence");
@@ -7551,6 +7718,820 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         }
         assert_eq!(missing_swap_tools(Some(bin.path().as_os_str())), vec!["dd"]);
+    }
+
+    // --- a kill that had started ----------------------------------------------
+
+    use daemon_state::KillRecord;
+    use plugkill_core::persist::{BootId, StartRecord, load_start_record, save_start_record};
+    use std::cell::{Cell, RefCell};
+    use std::sync::OnceLock;
+
+    /// A state directory as the daemon wants it. The directory owner stands
+    /// in for root.
+    fn kill_dir() -> (tempfile::TempDir, u32) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        (dir, uid)
+    }
+
+    fn kill_boot() -> Result<Option<BootId>, String> {
+        Ok(Some(BootId::from_bytes([5; 16])))
+    }
+
+    fn begin(dir: &std::path::Path, uid: u32) -> daemon_state::Persist {
+        daemon_state::Persist::begin(dir, uid, kill_boot())
+    }
+
+    /// The start record a kill that died left behind, with the count a
+    /// completed poll set back to zero.
+    fn leave_kill(dir: &std::path::Path, at: BootInstant, reason: &str) {
+        let record = StartRecord {
+            boot_id: kill_boot().unwrap(),
+            starts: 0,
+            kill: Some(KillRecord::new(at, reason)),
+        };
+        save_start_record(dir, &record).unwrap();
+    }
+
+    fn on_disk(dir: &std::path::Path, uid: u32) -> StartRecord {
+        load_start_record(dir, uid, kill_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record")
+    }
+
+    /// The writer's temporary name taken by a directory makes every write of
+    /// the start record fail.
+    fn break_start_record_writes(dir: &std::path::Path) {
+        let name = format!(".{}.tmp", plugkill_core::persist::START_FILE_NAME);
+        std::fs::create_dir(dir.join(name)).unwrap();
+    }
+
+    /// The boot clock `before` ago. The machine has been up for longer than
+    /// any test asks for.
+    fn ago(before: Duration) -> BootInstant {
+        let now = BootInstant::now().to_duration();
+        BootInstant::from_duration(now.checked_sub(before).expect("up for longer than that"))
+    }
+
+    fn secs_after(at: BootInstant, secs: u64) -> BootInstant {
+        at.checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    /// A real kill that destroys one file in `dir` and logs there.
+    fn kill_config(dir: &std::path::Path) -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.general.log_file = dir.join("plugkill.log");
+        cfg.destruction.do_sync = false;
+        cfg.destruction.files_to_remove = vec![dir.join("secret.txt")];
+        std::fs::write(dir.join("secret.txt"), "secret").unwrap();
+        cfg
+    }
+
+    fn secret_there(dir: &std::path::Path) -> bool {
+        dir.join("secret.txt").exists()
+    }
+
+    fn no_config() -> Result<config::Config, Error> {
+        Err(Error::Config("no such file".to_string()))
+    }
+
+    /// Runs `run` and says whether it ended in the fake power-off.
+    fn powers_off(run: impl FnOnce()) -> bool {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(()) => false,
+            Err(payload) if payload.is::<StopUnwind>() => true,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// A start with what `persist` holds and `cfg` as the config on disk,
+    /// where the power-off unwinds. `prepare` must not run.
+    fn start_powers_off_at_once(
+        persist: &daemon_state::Persist,
+        load: impl FnOnce() -> Result<config::Config, Error>,
+        now: BootInstant,
+    ) -> bool {
+        let prepared = Cell::new(false);
+        let off = powers_off(|| {
+            finish_started_kill(
+                persist,
+                load,
+                std::path::Path::new("/nonexistent/config.toml"),
+                now,
+                &UNWIND_POWER_OFF,
+                || {
+                    prepared.set(true);
+                    None
+                },
+                &|| panic!("a step of the kill ran"),
+            )
+        });
+        assert!(!prepared.get(), "the kill went on");
+        off
+    }
+
+    fn state_in(dir: &std::path::Path, uid: u32, mode: DaemonMode) -> Arc<Mutex<DaemonState>> {
+        Arc::new(Mutex::new(DaemonState::new(
+            mode,
+            PathBuf::new(),
+            begin(dir, uid),
+        )))
+    }
+
+    /// What one poll does with a kill a relay peer queued, as the loop does.
+    fn poll_queued_kill(state: &Arc<Mutex<DaemonState>>, cfg: &config::Config) -> Option<PollKill> {
+        let (remote, armed) = {
+            let mut st = state.lock().unwrap();
+            (st.kill_pending.take(), st.armed)
+        };
+        match poll_action(remote, armed) {
+            PollAction::Kill(description) => {
+                poll_kill(state, Violation::event("relay", description), cfg)
+            }
+            other => panic!("no kill at the poll: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_start_without_a_kill_goes_on_as_usual() {
+        let (dir, uid) = kill_dir();
+        let persist = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&persist, no_config, BootInstant::now()),
+            StartedKill::None
+        ));
+        finish_started_kill(
+            &persist,
+            no_config,
+            std::path::Path::new("/nonexistent/config.toml"),
+            BootInstant::now(),
+            &UNWIND_POWER_OFF,
+            || panic!("prepared a kill"),
+            &|| panic!("a step of the kill ran"),
+        );
+    }
+
+    #[test]
+    fn test_a_start_with_a_kill_goes_on_also_in_a_dry_run_config() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        match started_kill(&begin(dir.path(), uid), || Ok(cfg), BootInstant::now()) {
+            StartedKill::GoOn(cfg, record) => {
+                assert!(cfg.general.dry_run);
+                assert_eq!(record.reason(), "usb");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_a_kill_whose_config_does_not_load_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let persist = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&persist, no_config, BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("config does not load")
+        ));
+        assert!(start_powers_off_at_once(
+            &persist,
+            no_config,
+            BootInstant::now()
+        ));
+    }
+
+    #[test]
+    fn test_a_kill_past_its_deadline_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        let started = BootInstant::now();
+        leave_kill(dir.path(), started, "usb");
+        let persist = begin(dir.path(), uid);
+        let cfg = kill_config(dir.path());
+        assert_eq!(cfg.destruction.deadline_secs, 30);
+
+        let still_on = secs_after(started, 29);
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), still_on),
+            StartedKill::GoOn(..)
+        ));
+        let passed = secs_after(started, 30);
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), passed),
+            StartedKill::PowerOff(why) if why.contains("deadline of 30s has passed")
+        ));
+        assert!(start_powers_off_at_once(&persist, || Ok(cfg), passed));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_a_kill_recorded_in_the_future_powers_off_with_no_step_run() {
+        let (dir, uid) = kill_dir();
+        let now = BootInstant::now();
+        leave_kill(dir.path(), secs_after(now, 60), "usb");
+        let persist = begin(dir.path(), uid);
+        let cfg = kill_config(dir.path());
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), now),
+            StartedKill::PowerOff(why) if why.contains("future")
+        ));
+        assert!(start_powers_off_at_once(&persist, || Ok(cfg), now));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_with_the_deadline_off_a_kill_from_long_ago_goes_on() {
+        let (dir, uid) = kill_dir();
+        leave_kill(
+            dir.path(),
+            BootInstant::from_duration(Duration::ZERO),
+            "usb",
+        );
+        let mut cfg = kill_config(dir.path());
+        cfg.destruction.deadline_secs = 0;
+        let start_now = secs_after(BootInstant::now(), 3600);
+        assert!(matches!(
+            started_kill(&begin(dir.path(), uid), || Ok(cfg), start_now),
+            StartedKill::GoOn(..)
+        ));
+    }
+
+    /// Half the deadline has passed at the start: the deadline thread holds
+    /// the other half before the first step, and the kill runs whatever the
+    /// config says, dry run included.
+    #[test]
+    fn test_a_start_arms_the_rest_of_the_deadline_before_the_first_step() {
+        const NAME: &str =
+            "tests::test_a_start_arms_the_rest_of_the_deadline_before_the_first_step";
+        if let Some(dir) = child_dir(NAME) {
+            let uid = std::fs::metadata(&dir).map(|m| {
+                use std::os::unix::fs::MetadataExt;
+                m.uid()
+            });
+            let uid = uid.unwrap();
+            let started = ago(Duration::from_secs(10));
+            leave_kill(&dir, started, "usb");
+            let mut cfg = kill_config(&dir);
+            cfg.general.dry_run = true;
+            cfg.destruction.deadline_secs = 20;
+            let persist = begin(&dir, uid);
+            let due: OnceLock<Arc<OnceLock<BootInstant>>> = OnceLock::new();
+            let at_first_step = Cell::new(None);
+
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || {
+                    let deadline = kill::Deadline::start(&UNWIND_POWER_OFF).unwrap();
+                    due.set(deadline.due()).unwrap();
+                    Some(deadline)
+                },
+                &|| {
+                    let armed = due.get().and_then(|d| d.get().copied());
+                    at_first_step.set(Some((armed, secret_there(&dir))));
+                },
+            )));
+
+            assert_eq!(
+                at_first_step.get(),
+                Some((Some(secs_after(started, 20)), true)),
+                "armed at the recorded start plus the deadline, before the first step"
+            );
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_with_the_deadline_off_a_start_runs_the_whole_kill_again() {
+        const NAME: &str = "tests::test_with_the_deadline_off_a_start_runs_the_whole_kill_again";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            leave_kill(&dir, BootInstant::from_duration(Duration::ZERO), "usb");
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 0;
+            let persist = begin(&dir, uid);
+
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || None,
+                &|| (),
+            )));
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_the_fourth_start_after_a_kill_died_powers_off() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        let cfg = kill_config(dir.path());
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert_eq!(persist.starts(), start);
+            assert!(
+                matches!(
+                    started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                    StartedKill::GoOn(..)
+                ),
+                "start {start}"
+            );
+        }
+        let fourth = begin(dir.path(), uid);
+        assert!(matches!(
+            started_kill(&fourth, || Ok(cfg.clone()), BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("start 4 in a row")
+        ));
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+        assert!(secret_there(dir.path()));
+    }
+
+    #[test]
+    fn test_a_state_file_that_does_not_load_does_not_stop_the_count_of_a_kill() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        std::fs::write(
+            dir.path().join(plugkill_core::persist::STATE_FILE_NAME),
+            b"not a state file",
+        )
+        .unwrap();
+        let cfg = kill_config(dir.path());
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert_eq!(on_disk(dir.path(), uid).starts, start);
+            assert!(matches!(
+                started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                StartedKill::GoOn(..)
+            ));
+        }
+        let fourth = begin(dir.path(), uid);
+        assert_eq!(on_disk(dir.path(), uid).starts, 4);
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    #[test]
+    fn test_a_kill_whose_count_cannot_be_written_powers_off() {
+        let (dir, uid) = kill_dir();
+        leave_kill(dir.path(), BootInstant::now(), "usb");
+        break_start_record_writes(dir.path());
+        let persist = begin(dir.path(), uid);
+        assert!(persist.kill().is_some());
+        let cfg = kill_config(dir.path());
+        assert!(matches!(
+            started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+            StartedKill::PowerOff(why) if why.contains("count of starts")
+        ));
+        assert!(start_powers_off_at_once(
+            &persist,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    /// A real kill writes its record, with its reason and start, from a
+    /// thread of its own. A dry run and a violation in learn mode write none.
+    #[test]
+    fn test_a_real_kill_leaves_its_record_and_a_dry_run_or_learn_mode_none() {
+        const NAME: &str =
+            "tests::test_a_real_kill_leaves_its_record_and_a_dry_run_or_learn_mode_none";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let writer = RefCell::new(None);
+            let before = BootInstant::now();
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            let kill = on_disk(&dir, uid).kill.expect("the kill is recorded");
+            assert_eq!(kill.reason(), "USB VIOLATION: stick");
+            assert!(before <= kill.started_at() && kill.started_at() <= BootInstant::now());
+            assert_eq!(
+                state.lock().unwrap().recorded_kill(),
+                Some(kill.started_at())
+            );
+            return;
+        }
+        let (dir, uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+
+        let (dir, uid2) = (kill_dir().0, uid);
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        let state = state_in(dir.path(), uid2, DaemonMode::Enforce);
+        kill::execute_kill_sequence(
+            &cfg,
+            &dir.path().join("config.toml"),
+            "USB VIOLATION: stick",
+            &UNWIND_POWER_OFF,
+            &|| (),
+            None,
+            kill::KillStart {
+                recorded: None,
+                record: &|_: BootInstant, _: &str| panic!("a dry run recorded a kill"),
+            },
+        );
+        assert!(on_disk(dir.path(), uid2).kill.is_none());
+
+        let learn = state_in(dir.path(), uid2, DaemonMode::Learn);
+        cfg.general.dry_run = false;
+        let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        assert_eq!(poll_kill(&learn, violation, &cfg), None);
+        assert!(on_disk(dir.path(), uid2).kill.is_none());
+        drop(state);
+    }
+
+    #[test]
+    fn test_a_failed_write_of_the_record_is_logged_and_the_kill_powers_off() {
+        const NAME: &str =
+            "tests::test_a_failed_write_of_the_record_is_logged_and_the_kill_powers_off";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let records = install_recording_log(None);
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            break_start_record_writes(&dir);
+            let writer = RefCell::new(None);
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            assert!(!secret_there(&dir), "the kill did not run");
+            let records = records.lock().unwrap();
+            assert!(
+                records.iter().any(|r| r.level == log::Level::Error
+                    && r.message.contains("cannot record the kill")),
+                "{records:?}"
+            );
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// SIGTERM during a kill: the kill runs to its power-off and the record
+    /// stays.
+    #[test]
+    fn test_sigterm_during_a_kill_does_not_end_it_and_the_record_stays() {
+        const NAME: &str = "tests::test_sigterm_during_a_kill_does_not_end_it_and_the_record_stays";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let _stopping = register_stop_signals().unwrap();
+            let _signals = kill::SignalsBlocked::new();
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let cfg = kill_config(&dir);
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let writer = RefCell::new(None);
+            let sent = dir.join("sigterm-sent");
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                "USB VIOLATION: stick",
+                &UNWIND_POWER_OFF,
+                &|| {
+                    std::fs::write(dir.join("in-kill"), b"").unwrap();
+                    wait_for("the SIGTERM", || sent.exists());
+                    thread::sleep(Duration::from_millis(200));
+                },
+                None,
+                kill::KillStart {
+                    recorded: None,
+                    record: &|at, reason| {
+                        *writer.borrow_mut() = record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            writer
+                .into_inner()
+                .expect("a writer thread")
+                .join()
+                .unwrap();
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, uid) = kill_dir();
+        let mut child = spawn_child(NAME, dir.path());
+        wait_for("the kill", || dir.path().join("in-kill").exists());
+        child.send(nix::sys::signal::Signal::SIGTERM);
+        std::fs::write(dir.path().join("sigterm-sent"), b"").unwrap();
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+        let kill = on_disk(dir.path(), uid).kill.expect("the record stays");
+        assert_eq!(kill.reason(), "USB VIOLATION: stick");
+    }
+
+    #[test]
+    fn test_a_deliberate_stop_keeps_a_start_record_that_holds_a_kill() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let cfg = Arc::new(RwLock::new(config::Config::default()));
+        assert!(socket::handle_kill(&state, &cfg, "peer lost power", Some(0)).ok);
+
+        stop_patrol(&dir.path().join("plugkill.sock"), &state);
+
+        let kill = on_disk(dir.path(), uid).kill.expect("the record stays");
+        assert_eq!(kill.reason(), "peer lost power");
+    }
+
+    /// A kill a peer sent and the daemon accepted, and a daemon that dies
+    /// before its next poll: the next start goes on with it, with the
+    /// deadline counted from the acceptance.
+    #[test]
+    fn test_an_accepted_kill_goes_on_at_the_next_start_from_its_acceptance() {
+        const NAME: &str =
+            "tests::test_an_accepted_kill_goes_on_at_the_next_start_from_its_acceptance";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let mut cfg = kill_config(&dir);
+            cfg.destruction.deadline_secs = 60;
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let before = BootInstant::now();
+            let config = Arc::new(RwLock::new(cfg.clone()));
+            assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+            let accepted = BootInstant::now();
+            drop(state);
+
+            let persist = begin(&dir, uid);
+            let started = persist.kill().expect("a recorded kill").started_at();
+            assert!(before <= started && started <= accepted);
+            let due: OnceLock<Arc<OnceLock<BootInstant>>> = OnceLock::new();
+            let armed = Cell::new(None);
+            assert!(powers_off(|| finish_started_kill(
+                &persist,
+                || Ok(cfg),
+                &dir.join("config.toml"),
+                BootInstant::now(),
+                &UNWIND_POWER_OFF,
+                || {
+                    let deadline = kill::Deadline::start(&UNWIND_POWER_OFF).unwrap();
+                    due.set(deadline.due()).unwrap();
+                    Some(deadline)
+                },
+                &|| armed.set(due.get().and_then(|d| d.get().copied())),
+            )));
+            assert_eq!(armed.get(), Some(secs_after(started, 60)));
+            assert!(!secret_there(&dir), "the kill did not run");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_an_accepted_kill_and_four_starts_that_die_the_fourth_powers_off() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        let baselines = Arc::new(RwLock::new(no_baselines()));
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        daemon_state::finish_poll(&config, &baselines, &state, BootInstant::now);
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        drop(state);
+
+        for start in 1..=daemon_state::MAX_STARTS_WITHOUT_POLL {
+            let persist = begin(dir.path(), uid);
+            assert!(
+                matches!(
+                    started_kill(&persist, || Ok(cfg.clone()), BootInstant::now()),
+                    StartedKill::GoOn(..)
+                ),
+                "start {start}"
+            );
+        }
+        let fourth = begin(dir.path(), uid);
+        assert!(start_powers_off_at_once(
+            &fourth,
+            || Ok(cfg),
+            BootInstant::now()
+        ));
+    }
+
+    /// C1: a `learn` between the answer and the poll does not call off a
+    /// kill the relay was told is on its way.
+    #[test]
+    fn test_an_accepted_kill_runs_when_learn_comes_before_the_poll() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        state.lock().unwrap().mode = DaemonMode::Learn;
+
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+        assert!(!kill.dry_run);
+        assert_eq!(kill.recorded, state.lock().unwrap().recorded_kill());
+        assert!(kill.recorded.is_some());
+        assert!(kill.description.contains("peer lost power"));
+    }
+
+    /// C3: a reload that switches dry run on between the answer and the poll
+    /// leaves the kill real, so no record stays behind while the daemon
+    /// patrols.
+    #[test]
+    fn test_an_accepted_kill_is_real_when_a_reload_switches_dry_run_on() {
+        const NAME: &str = "tests::test_an_accepted_kill_is_real_when_a_reload_switches_dry_run_on";
+        if let Some(dir) = child_dir(NAME) {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata(&dir).unwrap().uid();
+            let state = state_in(&dir, uid, DaemonMode::Enforce);
+            let config = Arc::new(RwLock::new(kill_config(&dir)));
+            assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+            config.write().unwrap().general.dry_run = true;
+            let cfg = config.read().unwrap().clone();
+
+            let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+            assert!(!kill.dry_run, "a recorded kill ran as a dry run");
+            let recorded = kill.recorded.expect("the start of the record");
+            assert!(powers_off(|| kill::execute_kill_sequence(
+                &cfg,
+                &dir.join("config.toml"),
+                &kill.description,
+                &UNWIND_POWER_OFF,
+                &|| (),
+                None,
+                kill::KillStart {
+                    recorded: Some(recorded),
+                    record: &|at, reason| {
+                        record_kill_in_background(&state, at, reason);
+                    },
+                },
+            )));
+            assert!(!secret_there(&dir), "the kill was simulated");
+            return;
+        }
+        let (dir, _uid) = kill_dir();
+        let status = spawn_child(NAME, dir.path()).wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    #[test]
+    fn test_a_kill_accepted_in_a_dry_run_records_nothing_and_is_simulated() {
+        let (dir, uid) = kill_dir();
+        let mut cfg = kill_config(dir.path());
+        cfg.general.dry_run = true;
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(cfg.clone()));
+        assert!(socket::handle_kill(&state, &config, "peer lost power", Some(0)).ok);
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+        assert_eq!(state.lock().unwrap().recorded_kill(), None);
+
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill is simulated");
+        assert_eq!(kill.recorded, None);
+        assert!(kill.dry_run);
+        kill::execute_kill_sequence(
+            &cfg,
+            &dir.path().join("config.toml"),
+            &kill.description,
+            &UNWIND_POWER_OFF,
+            &|| (),
+            None,
+            kill::KillStart {
+                recorded: kill.recorded,
+                record: &|_: BootInstant, _: &str| panic!("a dry run recorded a kill"),
+            },
+        );
+        assert!(secret_there(dir.path()));
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+    }
+
+    #[test]
+    fn test_two_kills_before_the_poll_leave_one_record_with_the_first_start_and_reason() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(config::Config::default()));
+        let before = BootInstant::now();
+        assert!(socket::handle_kill(&state, &config, "first peer", Some(0)).ok);
+        let between = BootInstant::now();
+        thread::sleep(Duration::from_millis(5));
+        assert!(socket::handle_kill(&state, &config, "second peer", Some(0)).ok);
+
+        let kill = on_disk(dir.path(), uid).kill.expect("a record");
+        assert_eq!(kill.reason(), "first peer");
+        assert!(before <= kill.started_at() && kill.started_at() <= between);
+        assert_eq!(
+            state.lock().unwrap().kill_pending.as_deref(),
+            Some("first peer")
+        );
+    }
+
+    /// C4: a poll whose reset of the count is held between its read and its
+    /// write while `handle_kill` comes in. The kill waits for the state lock,
+    /// and the record survives the reset.
+    #[test]
+    fn test_a_reset_of_the_count_does_not_write_over_an_accepted_kill() {
+        let (dir, uid) = kill_dir();
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        let config = Arc::new(RwLock::new(config::Config::default()));
+        let baselines = Arc::new(RwLock::new(no_baselines()));
+        let (in_reset, reset_reached) = std::sync::mpsc::channel();
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        state.lock().unwrap().persist.reset_hook = Some(Box::new(move || {
+            in_reset.send(()).unwrap();
+            held.lock().unwrap().recv().unwrap();
+        }));
+
+        let poll = {
+            let (config, baselines, state) = (config.clone(), baselines.clone(), state.clone());
+            thread::spawn(move || {
+                daemon_state::finish_poll(&config, &baselines, &state, BootInstant::now)
+            })
+        };
+        reset_reached.recv().unwrap();
+        let kill = {
+            let (config, state) = (config.clone(), state.clone());
+            thread::spawn(move || socket::handle_kill(&state, &config, "peer", Some(0)).ok)
+        };
+        thread::sleep(Duration::from_millis(50));
+        assert!(!kill.is_finished(), "the kill did not wait for the reset");
+        go_on.send(()).unwrap();
+        poll.join().unwrap();
+        assert!(kill.join().unwrap());
+
+        let record = on_disk(dir.path(), uid);
+        assert_eq!(record.starts, 0);
+        assert_eq!(record.kill.expect("the record survives").reason(), "peer");
+    }
+
+    #[test]
+    fn test_a_kill_whose_record_cannot_be_written_is_answered_ok_and_runs() {
+        let (dir, uid) = kill_dir();
+        let cfg = kill_config(dir.path());
+        let state = state_in(dir.path(), uid, DaemonMode::Enforce);
+        break_start_record_writes(dir.path());
+        let config = Arc::new(RwLock::new(cfg.clone()));
+
+        let answer = socket::handle_kill(&state, &config, "peer lost power", Some(0));
+
+        assert!(answer.ok, "{answer:?}");
+        assert!(on_disk(dir.path(), uid).kill.is_none());
+        let kill = poll_queued_kill(&state, &cfg).expect("the kill runs");
+        assert!(!kill.dry_run);
+        assert!(kill.recorded.is_some(), "the copy in memory holds the kill");
     }
 
     // --- restart after a crash ------------------------------------------------
