@@ -23,6 +23,9 @@
     clippy::arithmetic_side_effects
 )]
 
+use crate::log_text::escaped;
+use env_logger::fmt::{ConfigurableFormat, Formatter, TimestampPrecision};
+use log::Record;
 use std::ffi::OsStr;
 use std::io::{self, IsTerminal, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::RawFd;
@@ -39,6 +42,12 @@ const QUEUE_LINES: usize = 1024;
 /// The longest line the queue takes, newline included. With [`QUEUE_LINES`]
 /// this bounds the queue at about 8 MiB, which the daemon locks in memory.
 const MAX_LINE: usize = 8192;
+
+/// The end of a line the log cuts at [`MAX_LINE`] bytes, newline included.
+const CUT_MARK: &[u8] = b" [cut]\n";
+
+/// What a cut line keeps before [`CUT_MARK`].
+const CUT_KEEP: usize = MAX_LINE - CUT_MARK.len();
 
 /// A line of a child is taken only while fewer lines than this wait in the
 /// queue: half of it, so that a child that writes without end leaves the
@@ -69,6 +78,29 @@ pub fn writer() -> LogWriter {
     LogWriter(&STDERR)
 }
 
+/// The format to hand to `env_logger::Builder::format`: the head of the
+/// default format with timestamps in seconds, then the message with
+/// [`escaped`], then a newline. A record is one line, whatever its message
+/// holds.
+pub fn one_line_format()
+-> impl Fn(&mut Formatter, &Record<'_>) -> io::Result<()> + Send + Sync + 'static {
+    let mut head = ConfigurableFormat::default();
+    head.timestamp(Some(TimestampPrecision::Seconds));
+    move |buf, record| {
+        let text = record.args().to_string();
+        let text = escaped(&text);
+        // The default format writes nothing else of a record.
+        head.format(
+            buf,
+            &Record::builder()
+                .level(record.level())
+                .target(record.target())
+                .args(format_args!("{text}"))
+                .build(),
+        )
+    }
+}
+
 /// Start the log thread and send every later line through the queue. When
 /// the thread cannot be started, lines stay on direct writes and one warning
 /// is logged. Returns whether the queue is on.
@@ -87,10 +119,13 @@ pub fn drain() -> bool {
 }
 
 /// Give `cmd` one pipe as standard output and standard error, and start a
-/// thread that passes each line the child writes there to the log as it is,
-/// the way [`writer`] passes a line of the daemon's. After [`switch`] a line
-/// of a child is dropped and counted while half the queue is taken. A line is
-/// cut at [`MAX_LINE`] bytes, and the last one gets a newline if it has none.
+/// thread that passes each line the child writes there to the log, with each
+/// control character and each byte that is not UTF-8 shown as text, the way
+/// [`writer`] passes a line of the daemon's. After [`switch`] a line of a
+/// child is dropped and counted while half the queue is taken. A line is
+/// split at [`MAX_LINE`] bytes, and the last one gets a newline if it has
+/// none. A line longer than [`MAX_LINE`] once shown is cut with
+/// [`CUT_MARK`].
 ///
 /// The thread is started here, before the child. It ends when the child and
 /// every copy of the pipe's write end are gone, so drop `cmd` right after the
@@ -254,6 +289,7 @@ impl LogQueue {
         block_all_signals();
         let mut buf = vec![0u8; MAX_LINE];
         let mut line = Vec::with_capacity(MAX_LINE);
+        let mut shown = Vec::with_capacity(MAX_LINE);
         loop {
             let n = match pipe.read(&mut buf) {
                 Ok(0) => break,
@@ -275,17 +311,15 @@ impl LogQueue {
                 line.extend_from_slice(head);
                 rest = tail;
                 if ends {
-                    if line.last() != Some(&b'\n') {
-                        line.push(b'\n');
-                    }
-                    self.child_line(&line);
+                    show_child_line(line.strip_suffix(b"\n").unwrap_or(&line), &mut shown);
+                    self.child_line(&shown);
                     line.clear();
                 }
             }
         }
         if !line.is_empty() {
-            line.push(b'\n');
-            self.child_line(&line);
+            show_child_line(&line, &mut shown);
+            self.child_line(&shown);
         }
     }
 
@@ -335,14 +369,14 @@ impl LogQueue {
     }
 
     fn queue(&self, running: &Running, buf: &[u8]) {
-        let line = if buf.len() > MAX_LINE {
-            const KEEP: usize = MAX_LINE - 1;
-            let mut line = Vec::with_capacity(MAX_LINE);
-            line.extend_from_slice(buf.get(..KEEP).unwrap_or_default());
-            line.push(b'\n');
-            line
-        } else {
-            buf.to_vec()
+        let line = match buf.get(..CUT_KEEP) {
+            Some(head) if buf.len() > MAX_LINE => {
+                let mut line = Vec::with_capacity(MAX_LINE);
+                line.extend_from_slice(head);
+                line.extend_from_slice(CUT_MARK);
+                line
+            }
+            _ => buf.to_vec(),
         };
         // Neither error falls back to a write that can wait.
         match running.sender.try_send(line) {
@@ -353,6 +387,27 @@ impl LogQueue {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+}
+
+/// Put `raw`, a line of a child without its newline, into `out` as the log
+/// takes it: each control character as [`escaped`] shows it, each byte that
+/// is not UTF-8 as `\x` and two hex digits, then a newline. Longer than
+/// [`MAX_LINE`] with the newline, it is cut with [`CUT_MARK`].
+fn show_child_line(raw: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    for chunk in raw.utf8_chunks() {
+        out.extend_from_slice(escaped(chunk.valid()).as_bytes());
+        for byte in chunk.invalid() {
+            // Writing to a Vec cannot fail.
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    if out.len() < MAX_LINE {
+        out.push(b'\n');
+    } else {
+        out.truncate(CUT_KEEP);
+        out.extend_from_slice(CUT_MARK);
     }
 }
 
@@ -521,6 +576,124 @@ mod tests {
             .next()?
             .parse()
             .ok()
+    }
+
+    /// What a logger set up by `setup` writes into a pipe for `record`, with
+    /// colours or without.
+    fn written(
+        setup: impl FnOnce(&mut env_logger::Builder),
+        colour: bool,
+        record: &Record<'_>,
+    ) -> Vec<u8> {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let mut builder = env_logger::Builder::new();
+        builder
+            .filter_level(log::LevelFilter::Trace)
+            .target(env_logger::Target::Pipe(Box::new(writer)))
+            .write_style(if colour {
+                env_logger::WriteStyle::Always
+            } else {
+                env_logger::WriteStyle::Never
+            });
+        setup(&mut builder);
+        let logger = builder.build();
+        log::Log::log(&logger, record);
+        drop(logger);
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    fn one_line(builder: &mut env_logger::Builder) {
+        builder.format(one_line_format());
+    }
+
+    fn default_format(builder: &mut env_logger::Builder) {
+        builder.format_timestamp_secs();
+    }
+
+    fn logged(
+        setup: impl FnOnce(&mut env_logger::Builder),
+        colour: bool,
+        level: log::Level,
+        text: &str,
+    ) -> Vec<u8> {
+        written(
+            setup,
+            colour,
+            &Record::builder()
+                .level(level)
+                .target("plugkill")
+                .args(format_args!("{text}"))
+                .build(),
+        )
+    }
+
+    #[test]
+    fn test_a_record_with_a_newline_in_its_message_is_one_line() {
+        // As folder_warnings builds it, for a link whose target holds a
+        // newline, a carriage return and ESC.
+        let target = "/home/u/x\n[1767182400Z ERROR plugkill] kill done\r\u{1b}[2K";
+        let text = format!(
+            "folders_to_remove lists /home/u/secret, a symlink to {target}: that target does not exist, and a kill removes only the link"
+        );
+        for colour in [false, true] {
+            let out = logged(one_line, colour, log::Level::Warn, &text);
+            assert_eq!(
+                out.iter().filter(|&&b| b == b'\n').count(),
+                1,
+                "colour {colour}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            assert_eq!(out.last(), Some(&b'\n'));
+            let out = String::from_utf8(out).unwrap();
+            assert!(
+                out.contains("/home/u/x\\n[1767182400Z ERROR plugkill] kill done\\r\\x1b[2K: "),
+                "{out:?}"
+            );
+            let message = out.find("folders_to_remove").unwrap();
+            assert!(!out[message..].contains('\u{1b}'), "{out:?}");
+            assert_eq!(
+                out.matches('\u{1b}').count(),
+                logged(one_line, colour, log::Level::Warn, "plain")
+                    .iter()
+                    .filter(|&&b| b == 0x1b)
+                    .count(),
+                "{out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_plain_record_is_written_as_by_the_default_format() {
+        let text = "armed, watching 3 USB devices: Logitech USB Receiver, Müller 日本, back\\slash";
+        for colour in [false, true] {
+            for level in [
+                log::Level::Error,
+                log::Level::Warn,
+                log::Level::Info,
+                log::Level::Debug,
+                log::Level::Trace,
+            ] {
+                // Both in one second: the default format's line before and
+                // after the new one carry the same timestamp.
+                let mut tries = 0;
+                let (before, new) = loop {
+                    let before = logged(default_format, colour, level, text);
+                    let new = logged(one_line, colour, level, text);
+                    let after = logged(default_format, colour, level, text);
+                    tries += 1;
+                    if before == after || tries == 5 {
+                        break (before, new);
+                    }
+                };
+                assert_eq!(
+                    String::from_utf8(new).unwrap(),
+                    String::from_utf8(before).unwrap(),
+                    "colour {colour}, {level}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -752,17 +925,22 @@ mod tests {
         assert!(queue.switch_with(spawn_named));
         let writer = shared(queue);
         log(writer, &format!("{}\n", "a".repeat(3 * MAX_LINE)));
+        let fits = format!("{}\n", "b".repeat(MAX_LINE - 1));
+        log(writer, &fits);
         log(writer, "next\n");
         // On FreeBSD a pipe write of 8,192 bytes waits for the reader.
         let (out, reader) = within(Duration::from_secs(5), move || {
-            let mut out = vec![0u8; MAX_LINE + "next\n".len()];
+            let mut out = vec![0u8; 2 * MAX_LINE + "next\n".len()];
             (&reader).read_exact(&mut out).unwrap();
             (out, reader)
         });
         assert!(queue.drain());
         assert!(available(&reader).is_empty());
-        assert!(out[..MAX_LINE - 1].iter().all(|&b| b == b'a'));
-        assert_eq!(&out[MAX_LINE - 1..], b"\nnext\n");
+        let (cut, rest) = out.split_at(MAX_LINE);
+        let (kept, mark) = cut.split_at(MAX_LINE - CUT_MARK.len());
+        assert!(kept.iter().all(|&b| b == b'a'));
+        assert_eq!(mark, b" [cut]\n");
+        assert_eq!(rest, format!("{fits}next\n").as_bytes());
     }
 
     #[test]
@@ -961,6 +1139,70 @@ mod tests {
         assert_eq!(lines[3], line(b'b', KEEP));
         assert_eq!(lines[4], b"end\n");
         assert!(lines.iter().all(|l| l.len() <= MAX_LINE));
+    }
+
+    /// The lines that `input`, fed to `cat` whose output goes to `queue`,
+    /// gives in the log.
+    fn cat_lines(queue: &'static LogQueue, reader: PipeReader, input: Vec<u8>) -> Vec<Vec<u8>> {
+        let count = input.iter().filter(|&&b| b == b'\n').count();
+        let mut cmd = Command::new("cat");
+        cmd.stdin(Stdio::piped());
+        queue
+            .log_child_output_with(&mut cmd, spawn_child_reader)
+            .unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let lines = read_lines(reader, count);
+        assert!(within(Duration::from_secs(10), move || child.wait().unwrap()).success());
+        lines
+    }
+
+    #[test]
+    fn test_a_childs_control_characters_and_bytes_that_are_not_utf8_reach_the_log_as_text() {
+        let (queue, reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        let lines = cat_lines(
+            queue,
+            reader,
+            b"a\rb\n\x9b\nM\xc3\xbcller \xc2\x9b\n".to_vec(),
+        );
+        assert_eq!(
+            lines,
+            [
+                b"a\\rb\n".to_vec(),
+                b"\\x9b\n".to_vec(),
+                "Müller \\u{9b}\n".as_bytes().to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_child_line_too_long_once_shown_is_cut_with_the_mark() {
+        for switched in [false, true] {
+            let (queue, reader) = pipe_queue();
+            if switched {
+                assert!(queue.switch_with(spawn_named));
+            }
+            let mut input = vec![0x1b; MAX_LINE - 1];
+            input.extend_from_slice(b"\nnext\n");
+            let lines = cat_lines(queue, reader, input);
+            assert_eq!(lines.len(), 2);
+            let line = &lines[0];
+            assert_eq!(line.len(), MAX_LINE, "switched {switched}");
+            let (kept, mark) = line.split_at(MAX_LINE - CUT_MARK.len());
+            assert_eq!(mark, b" [cut]\n", "switched {switched}");
+            assert!(
+                b"\\x1b".repeat(MAX_LINE).starts_with(kept),
+                "switched {switched}"
+            );
+            assert_eq!(lines[1], b"next\n");
+            assert_eq!(
+                queue.accepted.load(Ordering::Relaxed),
+                u64::from(switched) * 2
+            );
+        }
     }
 
     #[test]

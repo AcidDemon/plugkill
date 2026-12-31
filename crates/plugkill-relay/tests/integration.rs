@@ -270,6 +270,33 @@ fn peers_only_without_trigger_is_a_usage_error() {
     assert!(stderr.contains("--trigger"), "{stderr}");
 }
 
+/// The TOML error has several lines, and the log shows them in one.
+#[test]
+fn a_config_error_of_several_lines_is_logged_as_one_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "this is not valid toml [[[").unwrap();
+    let out = relay()
+        .env_remove("RUST_LOG")
+        .env_remove("RUST_LOG_STYLE")
+        .arg("--config")
+        .arg(&config)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(!lines.is_empty(), "{stderr}");
+    for line in &lines {
+        assert!(line.starts_with('['), "{stderr}");
+    }
+    let failed: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("failed to load config"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{stderr}");
+    assert!(failed[0].contains("\\n"), "{stderr}");
+}
+
 /// A serving relay's settings: `port`, and its sockets in `sockets`.
 fn serving(port: u16, sockets: &std::path::Path) -> String {
     format!(

@@ -154,6 +154,37 @@ fn test_malformed_config() {
         .stderr(predicates::str::contains("failed to load config"));
 }
 
+/// The TOML error has several lines, and the log shows them in one.
+#[test]
+fn test_a_config_error_of_several_lines_is_logged_as_one_line() {
+    if !nix::unistd::geteuid().is_root() {
+        return;
+    }
+
+    let (_dir, path) = write_config("this is not valid toml [[[");
+
+    let out = Command::cargo_bin("plugkill")
+        .unwrap()
+        .env_remove("RUST_LOG")
+        .env_remove("RUST_LOG_STYLE")
+        .arg("--config")
+        .arg(path)
+        .assert()
+        .failure();
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(!lines.is_empty(), "{stderr}");
+    for line in &lines {
+        assert!(line.starts_with('['), "{stderr}");
+    }
+    let failed: Vec<&&str> = lines
+        .iter()
+        .filter(|l| l.contains("failed to load config"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{stderr}");
+    assert!(failed[0].contains("\\n"), "{stderr}");
+}
+
 // --- Network and lid flags ---
 
 #[test]

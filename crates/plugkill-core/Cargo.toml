@@ -16,6 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 log = "0.4"
+env_logger = "0.11"
 # write(2) and the signal mask of the log queue, clock_gettime(CLOCK_BOOTTIME)
 # on Linux, sysctl on FreeBSD.
 libc = "0.2"

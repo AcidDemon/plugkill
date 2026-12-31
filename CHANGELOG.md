@@ -559,6 +559,12 @@ first or last in its section: two entries added there conflict. -->
   out while the machine sleeps. Before, their time stood still during a
   suspend, so a disarm with ten minutes left when the lid closed still had
   ten minutes at the resume.
+- A control character in a log line of plugkill or plugkill-relay, in a
+  line of a program that a kill starts and in the kill log file is shown as
+  text, such as `\n` for a newline, so a device name or a file name can no
+  longer add a line of its own to the log. A message of several lines, such
+  as a TOML error at start, is now one line with `\n` in it. A log line
+  longer than 8192 bytes ends with ` [cut]`.
 - plugkill-relay does not start when the folder of its `notify_socket`
   belongs to another user or gives other users any access, because that
   user could put a socket of their own in its place. The folder must have

@@ -8,6 +8,7 @@ use plugkill_core::clock::BootInstant;
 use plugkill_core::config::{Config, config_dir_is_symlink, config_dir_to_remove, swap_target};
 use plugkill_core::error::Error;
 use plugkill_core::log_queue;
+use plugkill_core::log_text::escaped;
 use plugkill_core::relay_notify;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File, OpenOptions};
@@ -451,7 +452,7 @@ fn log_kill_event(config: &Config, reason: &str) {
     }
 
     let timestamp = chrono_free_timestamp();
-    let entry = format!("\n{timestamp} KILL: {reason}\n");
+    let entry = format!("\n{timestamp} KILL: {}\n", escaped(reason));
 
     match OpenOptions::new().create(true).append(true).open(log_path) {
         Ok(mut f) => {
@@ -4050,6 +4051,28 @@ mod tests {
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
         assert!(config.general.log_file.exists());
+    }
+
+    /// A device name with a newline in the reason writes no line of its own
+    /// into the kill log file.
+    #[test]
+    fn test_the_kill_log_file_shows_a_newline_in_the_reason_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.general.log_file = dir.path().join("plugkill.log");
+        log_kill_event(
+            &config,
+            "unknown USB device Evil\n0.00 KILL: nothing happened",
+        );
+
+        let written = fs::read_to_string(&config.general.log_file).unwrap();
+        let lines: Vec<&str> = written.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 1, "{written:?}");
+        assert_eq!(lines[0].matches("KILL:").count(), 2, "{written:?}");
+        assert!(
+            lines[0].ends_with(" KILL: unknown USB device Evil\\n0.00 KILL: nothing happened"),
+            "{written:?}"
+        );
     }
 
     #[test]
