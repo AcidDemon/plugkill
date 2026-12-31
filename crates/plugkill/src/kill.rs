@@ -330,27 +330,54 @@ fn wait_for_deadline(due: &OnceLock<BootInstant>, power: &dyn PowerOff) -> ! {
 /// still running then is left to finish on its own. True if it returned in
 /// time.
 fn sync_within(sync: impl FnOnce() + Send + 'static, limit: Duration) -> bool {
+    match call_within(sync, limit) {
+        Within::Returned(()) => true,
+        Within::NotStarted(e) => {
+            error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
+            false
+        }
+        Within::TimedOut => {
+            warn!("sync has not returned after {limit:?}, going on without waiting for it");
+            false
+        }
+        Within::EndedEarly => {
+            warn!("the sync thread ended before sync returned, going on without it");
+            false
+        }
+    }
+}
+
+/// How a call run by [`call_within`] ended.
+enum Within<T> {
+    Returned(T),
+    /// The helper thread could not be started.
+    NotStarted(io::Error),
+    /// The call had not returned at the limit.
+    TimedOut,
+    /// The helper thread ended without the call returning.
+    EndedEarly,
+}
+
+/// Run `call` on a helper thread and wait for it for at most `limit`. A call
+/// still running then is left to finish on its own. Logs nothing, so the
+/// caller can name what ran.
+fn call_within<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+    limit: Duration,
+) -> Within<T> {
     let (done, returned) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("plugkill-sync".into())
         .spawn(move || {
-            sync();
-            let _ = done.send(());
+            let _ = done.send(call());
         });
     if let Err(e) = spawned {
-        error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
-        return false;
+        return Within::NotStarted(e);
     }
     match returned.recv_timeout(limit) {
-        Ok(()) => true,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("sync has not returned after {limit:?}, going on without waiting for it");
-            false
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("the sync thread ended before sync returned, going on without it");
-            false
-        }
+        Ok(value) => Within::Returned(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => Within::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Within::EndedEarly,
     }
 }
 
@@ -840,7 +867,8 @@ fn open_error(path: &Path, e: io::Error) -> Error {
 }
 
 /// Overwrite the open file `file` (`path`) with random data, `SHRED_PASSES`
-/// times with an fsync after each, up to the size it has now.
+/// times with an fsync after each and one more after the last, up to the
+/// size it has now.
 ///
 /// `expected` is the file the caller looked at before it opened `path`. The
 /// name can be pointed at another file between the look and the open, for
@@ -932,6 +960,18 @@ fn overwrite_open_file(
         file.sync_all()
             .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
     }
+
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // first fsync, and the second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    if budget.reached_stop() {
+        return Err(Error::Kill(format!(
+            "overwriting {} was cut short at the stop time of the shredding",
+            path.display()
+        )));
+    }
+    file.sync_all()
+        .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
 
     Ok(())
 }
@@ -1418,7 +1458,21 @@ const MIB: u64 = 1 << 20;
 /// during the first dd run. The descriptor for the last run is moved into the
 /// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
 /// device when its last opener closes, and that flush belongs in the child.
+///
+/// A regular file gets one more fsync after the last dd run, from the daemon
+/// on a clone of the descriptor it checked. The sequence waits for it for at
+/// most [`SYNC_TIMEOUT`].
 fn overwrite_swap(path: &Path) -> Result<(), Error> {
+    overwrite_swap_with(path, |file| file.sync_all(), SYNC_TIMEOUT)
+}
+
+/// [`overwrite_swap`], with `fsync` as the fsync of a regular file after the
+/// last dd run, waited for at most `limit`.
+fn overwrite_swap_with(
+    path: &Path,
+    fsync: impl FnOnce(File) -> io::Result<()> + Send + 'static,
+    limit: Duration,
+) -> Result<(), Error> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         Error::Kill(format!("{what} swap device {}: {e}", path.display()))
     };
@@ -1465,19 +1519,46 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
         Err(e) => return Err(fail("cannot clear O_NONBLOCK on", &e)),
     }
 
+    let kept = if meta.file_type().is_file() {
+        Some(file.try_clone().map_err(|e| fail("cannot clone", &e))?)
+    } else {
+        None
+    };
+
     let (whole, rest) = (size / MIB, size % MIB);
     if rest == 0 {
-        return overwrite_part(file, MIB, whole, 0, path);
+        overwrite_part(file, MIB, whole, 0, path)?;
+    } else {
+        if whole > 0 {
+            // The clone shares the file offset, which the rewind puts back at 0.
+            let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+            overwrite_part(clone, MIB, whole, 0, path)?;
+            file.rewind()
+                .map_err(|e| fail("cannot seek to the start of", &e))?;
+        }
+        let bs = 1 << rest.trailing_zeros();
+        overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)?;
     }
-    if whole > 0 {
-        // The clone shares the file offset, which the rewind puts back at 0.
-        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
-        overwrite_part(clone, MIB, whole, 0, path)?;
-        file.rewind()
-            .map_err(|e| fail("cannot seek to the start of", &e))?;
+
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // fsync of dd, and this second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    let unconfirmed = |why: &dyn std::fmt::Display| {
+        Error::Kill(format!(
+            "overwrote swap file {}, but its last fsync was not confirmed: {why}",
+            path.display()
+        ))
+    };
+    match call_within(move || fsync(kept), limit) {
+        Within::Returned(Ok(())) => Ok(()),
+        Within::Returned(Err(e)) => Err(unconfirmed(&e)),
+        Within::NotStarted(e) => Err(unconfirmed(&format!("cannot start a thread for it: {e}"))),
+        Within::TimedOut => Err(unconfirmed(&format!("it has not returned after {limit:?}"))),
+        Within::EndedEarly => Err(unconfirmed(&"its thread ended before it returned")),
     }
-    let bs = 1 << rest.trailing_zeros();
-    overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)
 }
 
 /// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
@@ -1485,9 +1566,11 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 /// makes a short read from /dev/urandom still count as a full block.
 /// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
 /// cuts a regular file on its standard output to the end of the run without
-/// it. `conv=fsync` gets the data to disk before power-off, which does not
-/// sync. Any exit status other than success is an error, and so is a run
-/// longer than [`DD_TIMEOUT`], which is killed.
+/// it. `conv=fsync` makes dd fsync the target before it exits, since the
+/// power-off does not sync. On ext4 with `data=journal`, Linux 6.1 leaves the
+/// data of that fsync in the journal, see [`overwrite_swap`]. Any exit status
+/// other than success is an error, and so is a run longer than
+/// [`DD_TIMEOUT`], which is killed.
 fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
     let mut dd = Command::new("dd");
     dd.arg("if=/dev/urandom")
@@ -2932,6 +3015,37 @@ mod tests {
     }
 
     #[test]
+    fn test_the_overwrite_stops_before_the_second_fsync_after_the_last_pass_at_the_stop_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one_chunk.bin");
+        zero_file(&path, SHRED_BUF_SIZE);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let id = FileId::of(&lstat(&path).unwrap());
+
+        // The file is one chunk, so before the second fsync there is one
+        // chunk check and one fsync check per pass.
+        let t0 = BootInstant::now();
+        let reads = Cell::new(0u32);
+        let checks_before_second_fsync = 2 * SHRED_PASSES;
+        let mut budget = budget_stopping_at(later(t0, 1), || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= checks_before_second_fsync {
+                t0
+            } else {
+                later(t0, 2)
+            }
+        });
+
+        let err = overwrite_open_file(&mut file, &path, id, &mut budget).unwrap_err();
+
+        assert!(err.to_string().contains("cut short"), "{err}");
+        assert_eq!(reads.get(), checks_before_second_fsync + 1);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), SHRED_BUF_SIZE);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[test]
     fn test_a_configured_file_after_the_stop_time_is_not_opened() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.txt");
@@ -3442,6 +3556,81 @@ mod tests {
         let data = fs::read(&path).unwrap();
         assert_eq!(data.len(), 6144);
         assert!(data.chunks(2048).all(|b| b.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_last_fsync_of_a_swap_file_that_never_returns_holds_the_wipe_until_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let (started_at, started) = mpsc::channel();
+        let (never, hang) = mpsc::channel::<()>();
+        std::mem::forget(never);
+
+        let start = Instant::now();
+        let err = overwrite_swap_with(
+            &path,
+            move |_file| {
+                let _ = started_at.send(Instant::now());
+                let _ = hang.recv();
+                Ok(())
+            },
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        let in_fsync = started.recv().unwrap().elapsed();
+
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(in_fsync < Duration::from_millis(500), "{in_fsync:?}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: \
+                 it has not returned after 300ms",
+                path.display()
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_failed_last_fsync_of_a_swap_file_is_returned_after_the_full_overwrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let ino = fs::metadata(&path).unwrap().ino();
+
+        let err = overwrite_swap_with(
+            &path,
+            move |file| {
+                assert_eq!(file.metadata().unwrap().ino(), ino);
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            },
+            SYNC_TIMEOUT,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: {}",
+                path.display(),
+                io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
     }
 
     #[cfg(target_os = "linux")]
