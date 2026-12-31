@@ -1,4 +1,6 @@
 use crate::allowances::DeviceRef;
+use crate::config::emit::{nix_string, toml_string};
+use crate::log_text::escaped;
 use crate::sdcard::{self, SdCardDeviceInfo};
 use crate::thunderbolt::{self, ThunderboltDeviceInfo};
 use crate::usb::{self, UsbDeviceInfo};
@@ -745,14 +747,16 @@ fn allowance_table(list: &[serde_json::Value]) -> String {
             None => "never".to_string(),
         };
         let age = format_duration(a.get("age_secs").and_then(|v| v.as_u64()).unwrap_or(0));
-        out.push_str(&format!(
-            "{:<width$}  {:<8}  {:<9}  {:<9}  {}\n",
+        let row = format!(
+            "{:<width$}  {:<8}  {:<9}  {:<9}  {}",
             text(a, "selector"),
             text(a, "granted_by"),
             age,
             expires,
             text(a, "name"),
-        ));
+        );
+        out.push_str(&escaped(&row));
+        out.push('\n');
     }
     out
 }
@@ -819,7 +823,7 @@ fn allowance_toml(bus: &ByBus) -> String {
     if !bus.pci.is_empty() {
         out.push_str("\n[pci]\nignore = [\n");
         for selector in &bus.pci {
-            out.push_str(&format!("    \"{selector}\",\n"));
+            out.push_str(&format!("    {},\n", toml_string(selector)));
         }
         out.push_str("]\n");
     }
@@ -837,8 +841,9 @@ fn allowance_nix(bus: &ByBus) -> String {
         .map(|d| {
             nix_item(
                 &format!(
-                    "vendor_id = \"{}\"; product_id = \"{}\"; count = 1;",
-                    d.vendor_id, d.product_id
+                    "vendor_id = {}; product_id = {}; count = 1;",
+                    nix_string(&d.vendor_id),
+                    nix_string(&d.product_id)
                 ),
                 d.product.as_deref(),
             )
@@ -849,7 +854,7 @@ fn allowance_nix(bus: &ByBus) -> String {
         .iter()
         .map(|d| {
             nix_item(
-                &format!("unique_id = \"{}\";", d.unique_id),
+                &format!("unique_id = {};", nix_string(&d.unique_id)),
                 d.device_name.as_deref(),
             )
         })
@@ -857,9 +862,14 @@ fn allowance_nix(bus: &ByBus) -> String {
     let sdcard: Vec<String> = bus
         .sdcard
         .iter()
-        .map(|d| nix_item(&format!("serial = \"{}\";", d.serial), d.name.as_deref()))
+        .map(|d| {
+            nix_item(
+                &format!("serial = {};", nix_string(&d.serial)),
+                d.name.as_deref(),
+            )
+        })
         .collect();
-    let pci: Vec<String> = bus.pci.iter().map(|s| format!("\"{s}\"")).collect();
+    let pci: Vec<String> = bus.pci.iter().map(|s| nix_string(s)).collect();
 
     for (path, items) in [
         ("whitelist.devices", &usb),
@@ -882,7 +892,7 @@ fn allowance_nix(bus: &ByBus) -> String {
 
 fn nix_item(fields: &str, name: Option<&str>) -> String {
     match name {
-        Some(name) => format!("{{ {fields} }}  # {name}"),
+        Some(name) => format!("{{ {fields} }}  # {}", escaped(name)),
         None => format!("{{ {fields} }}"),
     }
 }
@@ -1429,6 +1439,101 @@ mod tests {
 
         let back: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
         assert_eq!(back, list);
+    }
+
+    /// The name in a row is the one the device gave, handed back by the daemon.
+    #[test]
+    fn test_allowance_table_shows_control_characters_as_text() {
+        let table = |name: &str| {
+            render_allowances(
+                &[allowance("usb:1d6b:0002", name, None)],
+                AllowanceOutput::Table,
+            )
+        };
+        let plain = table("Kingston DataTraveler");
+        let odd = table("Kingston\nusb:dead:beef  paired\u{1b}[2K");
+
+        assert_eq!(odd.lines().count(), plain.lines().count(), "{odd}");
+        let row = odd.lines().nth(1).unwrap_or_default();
+        assert!(
+            row.contains("Kingston\\nusb:dead:beef") && row.contains("\\x1b[2K"),
+            "{odd}"
+        );
+    }
+
+    /// The selector was checked when it was parsed, and the emitter does not
+    /// count on that: a quote or a backslash in it would end the string.
+    #[test]
+    fn test_allowance_toml_pci_selector_cannot_end_its_string() {
+        let odd = "0000:01:00.0\"\\\n    \"0000:02:00.0\",";
+        let toml_for = |selector: &str| {
+            allowance_toml(&ByBus {
+                pci: vec![selector.to_string(), "0000:03:00.0".to_string()],
+                ..Default::default()
+            })
+        };
+        let block = toml_for(odd);
+        let plain = toml_for("0000:01:00.0");
+
+        let config = crate::config::parse(&block).unwrap_or_else(|e| panic!("{e}\n{block}"));
+        assert_eq!(config.pci.ignore, [odd, "0000:03:00.0"], "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+    }
+
+    /// In Nix a newline ends the comment, and what follows it would be code
+    /// in the user's `configuration.nix`.
+    #[test]
+    fn test_allowance_nix_name_cannot_add_a_line() {
+        let nix = |name: &str| {
+            render_allowances(
+                &[allowance("usb:1d6b:0002", name, None)],
+                AllowanceOutput::Nix,
+            )
+        };
+        let plain = nix("Kingston DataTraveler");
+        let odd = nix("Kingston\n];\nsystem.activationScripts.x = \"id\";\nx = [");
+
+        assert_eq!(odd.lines().count(), plain.lines().count(), "{odd}");
+        assert!(odd.contains("# Kingston\\n];\\nsystem"), "{odd}");
+    }
+
+    /// A quote, a backslash and `${` in a serial, evaluated by nix: the value
+    /// read back is the serial that was put in.
+    #[test]
+    fn test_allowance_nix_serial_evaluates_to_itself() {
+        let serial = "0x1234\"5678\\${builtins.currentTime}";
+        let list = [allowance(&format!("sdcard:{serial}"), "SanDisk", None)];
+        let nix = render_allowances(&list, AllowanceOutput::Nix);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("allowances.nix");
+        std::fs::write(&path, format!("{{\n{nix}}}\n")).unwrap();
+        let out = match std::process::Command::new("nix-instantiate")
+            .args(["--eval", "--strict", "--json"])
+            .arg(&path)
+            .output()
+        {
+            Ok(out) => out,
+            // Skip where nix is not installed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("running nix-instantiate: {e}"),
+        };
+        let err = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() {
+            // As in config::emit: only a complaint about the text is a verdict.
+            assert!(
+                !err.contains("syntax error") && !err.contains("undefined variable"),
+                "nix-instantiate rejected:\n{nix}\n{err}"
+            );
+            return;
+        }
+        let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            got.pointer("/services/plugkill/settings/sdcard_whitelist/devices/0/serial")
+                .and_then(|v| v.as_str()),
+            Some(serial),
+            "{nix}"
+        );
     }
 
     #[test]

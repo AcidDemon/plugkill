@@ -8,6 +8,7 @@ pub mod error;
 pub mod ipc;
 pub mod lid;
 pub mod log_queue;
+pub mod log_text;
 pub mod network;
 pub mod pci;
 // BootInstant can be written out on these two only.
