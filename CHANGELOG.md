@@ -83,6 +83,12 @@ change between minor versions, and any such change is listed here.
   30 minutes, and a kill command keeps its 30 seconds. The kill then goes
   on with the next step. With the default deadline of 30 seconds the
   deadline comes first. A longer deadline does not lift these limits.
+- What a kill command, `swapoff` or the power-off command writes goes to
+  the log through the queue of plugkill's own lines, so a log that nobody
+  reads no longer holds them until their limit. Their lines are dropped
+  while the queue is half full. The power-off command of plugkill-relay
+  gets the same, with `/dev/null` as standard input, and is killed after
+  5 seconds; before, the relay waited for it without a limit.
 - A SIGTERM or SIGINT stops the daemon at its next sleep, after the pass it
   is in, and a kill that pass starts runs to its end. A second signal ends
   the daemon at once, unless a kill has started. Stopping while armed logs
