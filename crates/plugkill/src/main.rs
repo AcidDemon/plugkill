@@ -188,6 +188,9 @@ struct Cli {
     socket_group: Option<String>,
 }
 
+/// Takes over a saved state at a start, as `main` and `Restarts::start` do:
+/// restores it if there is one, and resumes the suspend watch from the state
+/// after that.
 fn take_over(
     mut state: DaemonState,
     saved: Option<&plugkill_core::persist::SavedState>,
