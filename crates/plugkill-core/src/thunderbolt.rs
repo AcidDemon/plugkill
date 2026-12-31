@@ -13,7 +13,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// A unique identifier for a Thunderbolt device (by unique_id UUID).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThunderboltDeviceId {
     pub unique_id: String,
 }
@@ -108,21 +108,33 @@ impl ThunderboltSnapshot {
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
     /// Presence/absence by unique_id; no count logic.
+    /// With several additions or several removals it returns the first by ID,
+    /// so a poll reports the same one as the poll before it.
     pub fn detect_changes(
         &self,
         baseline: &ThunderboltSnapshot,
         whitelist: &ThunderboltSnapshot,
     ) -> Option<ThunderboltChange> {
-        for device in &self.devices {
-            if !baseline.devices.contains(device) && !whitelist.devices.contains(device) {
-                return Some(ThunderboltChange::Added(device.clone()));
-            }
+        let added = self
+            .devices
+            .iter()
+            .filter(|device| {
+                !baseline.devices.contains(*device) && !whitelist.devices.contains(*device)
+            })
+            .min();
+
+        if let Some(device) = added {
+            return Some(ThunderboltChange::Added(device.clone()));
         }
 
-        for device in &baseline.devices {
-            if !self.devices.contains(device) {
-                return Some(ThunderboltChange::Removed(device.clone()));
-            }
+        let removed = baseline
+            .devices
+            .iter()
+            .filter(|device| !self.devices.contains(*device))
+            .min();
+
+        if let Some(device) = removed {
+            return Some(ThunderboltChange::Removed(device.clone()));
         }
 
         None
@@ -453,6 +465,48 @@ mod tests {
         let whitelist = tb_snapshot(&["uuid-new"]);
 
         assert_eq!(current.detect_changes(&baseline, &whitelist), None);
+    }
+
+    #[test]
+    fn test_first_added_device_by_id_on_every_poll() {
+        let baseline = ThunderboltSnapshot::new();
+        let whitelist = ThunderboltSnapshot::new();
+        let ids = ["uuid-ccc", "uuid-aaa", "uuid-bbb"];
+
+        for _ in 0..64 {
+            let current = tb_snapshot(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(ThunderboltChange::Added(tb_id("uuid-aaa")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_first_removed_device_by_id_on_every_poll() {
+        let current = ThunderboltSnapshot::new();
+        let whitelist = ThunderboltSnapshot::new();
+        let ids = ["uuid-ccc", "uuid-aaa", "uuid-bbb"];
+
+        for _ in 0..64 {
+            let baseline = tb_snapshot(&ids);
+            assert_eq!(
+                current.detect_changes(&baseline, &whitelist),
+                Some(ThunderboltChange::Removed(tb_id("uuid-aaa")))
+            );
+        }
+    }
+
+    #[test]
+    fn test_added_device_reported_before_removed_device_with_smaller_id() {
+        let baseline = tb_snapshot(&["uuid-aaa"]);
+        let current = tb_snapshot(&["uuid-zzz"]);
+        let whitelist = ThunderboltSnapshot::new();
+
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            Some(ThunderboltChange::Added(tb_id("uuid-zzz")))
+        );
     }
 
     #[test]
