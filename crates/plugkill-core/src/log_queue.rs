@@ -9,6 +9,9 @@
 //! thread writes the count before the next line it takes. [`drain`] waits a
 //! short time for the queue where the process ends on purpose.
 //!
+//! [`log_child_output`] sends what a program the daemon starts writes to
+//! standard output and standard error the same way, line by line.
+//!
 //! `env_logger` calls the writer under a mutex of its own and expects no
 //! panic there: one poisons that mutex, and every later log call on every
 //! thread panics. Hence the lints.
@@ -20,8 +23,10 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::io::{self, IsTerminal, Write};
+use std::ffi::OsStr;
+use std::io::{self, IsTerminal, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::RawFd;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -35,6 +40,11 @@ const QUEUE_LINES: usize = 1024;
 /// this bounds the queue at about 8 MiB, which the daemon locks in memory.
 const MAX_LINE: usize = 8192;
 
+/// A line of a child is taken only while fewer lines than this wait in the
+/// queue: half of it, so that a child that writes without end leaves the
+/// other half to the daemon's own lines.
+const CHILD_LINES: u64 = QUEUE_LINES as u64 / 2;
+
 /// The longest wait of [`drain`], and of all drains of one process together.
 const DRAIN_LIMIT: Duration = Duration::from_millis(200);
 
@@ -43,6 +53,8 @@ const DRAIN_LIMIT: Duration = Duration::from_millis(200);
 const POLL_LIMIT_MS: libc::c_int = 1000;
 
 const THREAD_NAME: &str = "plugkill-log";
+
+const CHILD_THREAD_NAME: &str = "plugkill-child-log";
 
 static STDERR: LogQueue = LogQueue::new(libc::STDERR_FILENO);
 
@@ -68,13 +80,56 @@ pub fn drain() -> bool {
     STDERR.drain()
 }
 
+/// Give `cmd` one pipe as standard output and standard error, and start a
+/// thread that passes each line the child writes there to the log as it is,
+/// the way [`writer`] passes a line of the daemon's. After [`switch`] a line
+/// of a child is dropped and counted while half the queue is taken. A line is
+/// cut at [`MAX_LINE`] bytes, and the last one gets a newline if it has none.
+///
+/// The thread is started here, before the child. It ends when the child and
+/// every copy of the pipe's write end are gone, so drop `cmd` right after the
+/// spawn: it holds the parent's copies. Nothing waits for the thread. When it
+/// cannot be started the child gets `/dev/null` for both, and the error is
+/// returned for the caller to log. Logs nothing itself.
+pub fn log_child_output(cmd: &mut Command) -> io::Result<()> {
+    STDERR.log_child_output_with(cmd, spawn_child_reader)
+}
+
 /// Whether the daemon should ask `env_logger` for colours. `env_logger`
-/// colours no `Target::Pipe` by itself, and plain standard error gets colours
-/// when it is a terminal and nobody has asked otherwise.
+/// colours no `Target::Pipe` by itself, so this decides as it did for plain
+/// standard error, see [`wants_colour`].
 pub fn stderr_wants_colour() -> bool {
-    std::env::var_os("RUST_LOG_STYLE").is_none()
-        && std::env::var_os("NO_COLOR").is_none()
-        && io::stderr().is_terminal()
+    let var = std::env::var_os;
+    wants_colour(
+        var("RUST_LOG_STYLE").as_deref(),
+        var("NO_COLOR").as_deref(),
+        var("CLICOLOR").as_deref(),
+        var("TERM").as_deref(),
+        io::stderr().is_terminal(),
+    )
+}
+
+/// Colours for a log on a terminal, unless asked otherwise. `env_logger`
+/// reads `RUST_LOG_STYLE` set to `always` or `never` itself, and any other
+/// value as automatic. A non-empty `NO_COLOR` or `CLICOLOR=0` turns colours
+/// off, and so does a `TERM` that is unset or `dumb`, unless `CLICOLOR` is
+/// set to anything but `0`. `CLICOLOR_FORCE` is not read.
+fn wants_colour(
+    rust_log_style: Option<&OsStr>,
+    no_color: Option<&OsStr>,
+    clicolor: Option<&OsStr>,
+    term: Option<&OsStr>,
+    terminal: bool,
+) -> bool {
+    let automatic = !rust_log_style.is_some_and(|s| s == "always" || s == "never");
+    let no_color = no_color.is_some_and(|v| !v.is_empty());
+    let clicolor_on = clicolor.map(|v| v != "0");
+    let term_colours = term.is_some_and(|t| t != "dumb");
+    automatic
+        && !no_color
+        && clicolor_on != Some(false)
+        && (term_colours || clicolor_on == Some(true))
+        && terminal
 }
 
 struct Running {
@@ -86,7 +141,9 @@ struct LogQueue {
     fd: RawFd,
     running: OnceLock<Running>,
     /// Lines that went into the queue. `env_logger` calls the writer under
-    /// its mutex, so this counts in queue order.
+    /// its mutex, so this counts its lines in queue order. The reader of a
+    /// child's output counts beside it, so a drain can end while a line
+    /// counted just before it is still in the queue.
     accepted: AtomicU64,
     /// Lines the log thread has written or failed to write.
     finished: AtomicU64,
@@ -150,6 +207,100 @@ impl LogQueue {
             }
             write_all_fd(self.fd, &line);
             self.finished.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// What [`log_child_output`] does, with the reader started through
+    /// `spawn`.
+    fn log_child_output_with(
+        &'static self,
+        cmd: &mut Command,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<Thread>,
+    ) -> io::Result<()> {
+        match self.start_child_reader(spawn) {
+            Ok((stdout, stderr)) => {
+                cmd.stdout(stdout).stderr(stderr);
+                Ok(())
+            }
+            Err(e) => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                Err(e)
+            }
+        }
+    }
+
+    /// Make the pipe, hand its read end to a reader started through `spawn`,
+    /// and return two copies of the write end for the child. `io::pipe` sets
+    /// `O_CLOEXEC`, so no other child gets a copy.
+    fn start_child_reader(
+        &'static self,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<Thread>,
+    ) -> io::Result<(PipeWriter, PipeWriter)> {
+        let (reader, stdout) = io::pipe()?;
+        let stderr = stdout.try_clone()?;
+        spawn(Box::new(move || self.read_child(reader)))?;
+        Ok((stdout, stderr))
+    }
+
+    /// The reader of a child's output.
+    fn read_child(&self, mut pipe: PipeReader) {
+        const KEEP: usize = MAX_LINE - 1;
+        block_all_signals();
+        let mut buf = vec![0u8; MAX_LINE];
+        let mut line = Vec::with_capacity(MAX_LINE);
+        loop {
+            let n = match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut rest = buf.get(..n).unwrap_or_default();
+            while !rest.is_empty() {
+                let room = KEEP.saturating_sub(line.len());
+                // One byte past the room: a newline there still ends the line.
+                let window = rest.get(..room.saturating_add(1)).unwrap_or(rest);
+                let (take, ends) = match window.iter().position(|&b| b == b'\n') {
+                    Some(newline) => (newline.saturating_add(1), true),
+                    // Full, and the byte after it is no newline.
+                    None => (room, room < rest.len()),
+                };
+                let (head, tail) = rest.split_at_checked(take).unwrap_or((rest, &[]));
+                line.extend_from_slice(head);
+                rest = tail;
+                if ends {
+                    if line.last() != Some(&b'\n') {
+                        line.push(b'\n');
+                    }
+                    self.child_line(&line);
+                    line.clear();
+                }
+            }
+        }
+        if !line.is_empty() {
+            line.push(b'\n');
+            self.child_line(&line);
+        }
+    }
+
+    /// Pass on one line of a child as [`LogWriter::write`] passes a line, but
+    /// after [`switch`] only while fewer than [`CHILD_LINES`] lines wait.
+    fn child_line(&self, line: &[u8]) {
+        match self.running.get() {
+            Some(running) => {
+                let waiting = self
+                    .accepted
+                    .load(Ordering::Acquire)
+                    .saturating_sub(self.finished.load(Ordering::Acquire));
+                if waiting < CHILD_LINES {
+                    self.queue(running, line);
+                } else {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            None => {
+                write_all_fd(self.fd, line);
+            }
         }
     }
 
@@ -267,6 +418,13 @@ fn block_all_signals() {
 fn spawn_named(body: Box<dyn FnOnce() + Send>) -> io::Result<Thread> {
     std::thread::Builder::new()
         .name(THREAD_NAME.into())
+        .spawn(body)
+        .map(|handle| handle.thread().clone())
+}
+
+fn spawn_child_reader(body: Box<dyn FnOnce() + Send>) -> io::Result<Thread> {
+    std::thread::Builder::new()
+        .name(CHILD_THREAD_NAME.into())
         .spawn(body)
         .map(|handle| handle.thread().clone())
 }
@@ -702,6 +860,230 @@ mod tests {
         while blocked_mask(tid) != full {
             assert!(Instant::now() < deadline, "mask {}", blocked_mask(tid));
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Start `cmd` with its output going to `queue`, and wait for it.
+    fn run_logged(queue: &'static LogQueue, mut cmd: Command) -> std::process::ExitStatus {
+        queue
+            .log_child_output_with(&mut cmd, spawn_child_reader)
+            .unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        within(Duration::from_secs(10), move || child.wait().unwrap())
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    /// Read `count` lines from `reader`, waiting for them.
+    fn read_lines(reader: PipeReader, count: usize) -> Vec<Vec<u8>> {
+        within(Duration::from_secs(10), move || {
+            let mut reader = BufReader::new(reader);
+            (0..count)
+                .map(|_| {
+                    let mut line = Vec::new();
+                    reader.read_until(b'\n', &mut line).unwrap();
+                    line
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn test_a_childs_output_and_error_reach_the_log_each_as_a_line() {
+        let (queue, reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        let status = run_logged(queue, sh("echo out; echo err >&2"));
+        assert!(status.success());
+        assert_eq!(
+            read_lines(reader, 2),
+            [b"out\n".to_vec(), b"err\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn test_a_childs_lines_are_written_directly_before_the_switch() {
+        let (queue, reader) = pipe_queue();
+        let status = run_logged(queue, sh("echo out; echo err >&2"));
+        assert!(status.success());
+        assert_eq!(
+            read_lines(reader, 2),
+            [b"out\n".to_vec(), b"err\n".to_vec()]
+        );
+        assert_eq!(queue.accepted.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_a_long_child_line_is_cut_and_the_last_gets_a_newline() {
+        const KEEP: usize = MAX_LINE - 1;
+        let (queue, reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        // Two cuts and a rest, a line that fits exactly, and one with no end.
+        let mut input = vec![b'a'; 2 * KEEP + 10];
+        input.push(b'\n');
+        input.extend(std::iter::repeat_n(b'b', KEEP));
+        input.extend_from_slice(b"\nend");
+        let mut cmd = Command::new("cat");
+        cmd.stdin(Stdio::piped());
+        queue
+            .log_child_output_with(&mut cmd, spawn_child_reader)
+            .unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::spawn(move || stdin.write_all(&input).unwrap());
+        let lines = read_lines(reader, 5);
+        assert!(within(Duration::from_secs(10), move || child.wait().unwrap()).success());
+
+        let line = |byte: u8, n: usize| {
+            let mut l = vec![byte; n];
+            l.push(b'\n');
+            l
+        };
+        assert_eq!(lines[0], line(b'a', KEEP));
+        assert_eq!(lines[1], line(b'a', KEEP));
+        assert_eq!(lines[2], line(b'a', 10));
+        assert_eq!(lines[3], line(b'b', KEEP));
+        assert_eq!(lines[4], b"end\n");
+        assert!(lines.iter().all(|l| l.len() <= MAX_LINE));
+    }
+
+    #[test]
+    fn test_a_child_that_floods_leaves_room_for_the_daemons_lines() {
+        let (queue, _reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        let writer = shared(queue);
+        let (done, ended) = mpsc::channel();
+        let mut cmd = sh(&format!("yes {} | head -n 10000", "x".repeat(100)));
+        queue
+            .log_child_output_with(&mut cmd, move |body| {
+                spawn_child_reader(Box::new(move || {
+                    body();
+                    let _ = done.send(());
+                }))
+            })
+            .unwrap();
+        let mut child = cmd.spawn().unwrap();
+        drop(cmd);
+        // Nobody reads the log: the child ends only because its lines are
+        // taken or dropped.
+        assert!(within(Duration::from_secs(10), move || child.wait().unwrap()).success());
+        ended.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(queue.dropped.load(Ordering::Relaxed) > 0);
+
+        let accepted = queue.accepted.load(Ordering::Relaxed);
+        log(writer, "daemon line\n");
+        assert_eq!(
+            queue.accepted.load(Ordering::Relaxed),
+            accepted + 1,
+            "the daemon's line was dropped"
+        );
+        let waiting = accepted - queue.finished.load(Ordering::Relaxed);
+        assert!(waiting <= CHILD_LINES, "{waiting} lines of the child wait");
+    }
+
+    #[test]
+    fn test_a_failed_start_of_the_reader_gives_the_child_dev_null() {
+        let (queue, reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        #[cfg(target_os = "linux")]
+        let script =
+            "echo out; echo err >&2; [ /dev/fd/1 -ef /dev/null ] && [ /dev/fd/2 -ef /dev/null ]";
+        #[cfg(not(target_os = "linux"))]
+        let script = "echo out; echo err >&2";
+        let mut cmd = sh(script);
+        let e = queue
+            .log_child_output_with(&mut cmd, |_| Err(io::Error::other("injected")))
+            .unwrap_err();
+        assert_eq!(e.to_string(), "injected");
+        let status = within(Duration::from_secs(10), move || cmd.status().unwrap());
+        assert!(status.success(), "{status}");
+        assert!(queue.drain());
+        assert!(available(&reader).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_reader_of_a_child_blocks_every_signal() {
+        let full = std::thread::spawn(|| {
+            block_all_signals();
+            blocked_mask(unsafe { libc::gettid() })
+        })
+        .join()
+        .unwrap();
+
+        let (queue, _reader) = pipe_queue();
+        let (tid_tx, tid_rx) = mpsc::channel();
+        // The reader lives as long as the write ends in `cmd`.
+        let cmd = std::thread::spawn(move || {
+            unsafe {
+                let mut none: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut none);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+            }
+            let mut cmd = Command::new("true");
+            queue
+                .log_child_output_with(&mut cmd, move |body| {
+                    spawn_child_reader(Box::new(move || {
+                        tid_tx.send(unsafe { libc::gettid() }).unwrap();
+                        body();
+                    }))
+                })
+                .unwrap();
+            cmd
+        })
+        .join()
+        .unwrap();
+        let tid = tid_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(full, "0000000000000000");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while blocked_mask(tid) != full {
+            assert!(Instant::now() < deadline, "mask {}", blocked_mask(tid));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(cmd);
+    }
+
+    #[test]
+    fn test_colours_as_for_plain_standard_error() {
+        const TERM: Option<&str> = Some("xterm-256color");
+        // RUST_LOG_STYLE, NO_COLOR, CLICOLOR, TERM, a terminal, colours.
+        type Row = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            bool,
+        );
+        let rows: [Row; 14] = [
+            (None, None, None, TERM, true, true),
+            (None, None, None, TERM, false, false),
+            (None, Some(""), None, TERM, true, true),
+            (None, Some("1"), None, TERM, true, false),
+            (None, None, Some("0"), TERM, true, false),
+            (None, None, Some("1"), TERM, true, true),
+            (None, None, None, Some("dumb"), true, false),
+            (None, None, None, None, true, false),
+            (None, None, Some("1"), Some("dumb"), true, true),
+            (None, None, Some("1"), None, true, true),
+            (Some("never"), None, None, TERM, true, false),
+            (Some("always"), None, None, TERM, true, false),
+            (Some("auto"), None, None, TERM, true, true),
+            (Some("auto"), None, None, TERM, false, false),
+        ];
+        for (style, no_color, clicolor, term, terminal, colours) in rows {
+            let os = |v: Option<&'static str>| v.map(OsStr::new);
+            assert_eq!(
+                wants_colour(os(style), os(no_color), os(clicolor), os(term), terminal),
+                colours,
+                "RUST_LOG_STYLE={style:?} NO_COLOR={no_color:?} CLICOLOR={clicolor:?} \
+                 TERM={term:?} terminal={terminal}"
+            );
         }
     }
 }

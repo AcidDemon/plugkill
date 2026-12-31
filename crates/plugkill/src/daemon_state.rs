@@ -2,6 +2,7 @@ use log::{error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::clock::BootInstant;
 use plugkill_core::config::Config;
+pub use plugkill_core::persist::KillRecord;
 use plugkill_core::persist::{
     self, BootId, BusState as SavedBus, SavedBuses, SavedPairing, SavedState, StartRecord,
 };
@@ -482,20 +483,36 @@ impl DaemonState {
 
     /// A deliberate stop: remove both files, and write neither again, so a
     /// socket command answered during the shutdown cannot bring one back.
+    /// A start record that holds a kill stays: the running daemon never
+    /// removes a kill, and the next start in this boot goes on with it.
     pub fn remove_saved(&mut self) {
         let Some(dir) = self.persist.dir.take() else {
             return;
         };
         self.persist.saving = Saving::Off("the daemon is stopping".to_string());
-        for (what, removed) in [
-            ("state file", persist::remove_state(&dir)),
-            ("start record", persist::remove_start_record(&dir)),
-        ] {
-            if let Err(e) = removed {
+        let keep_record = self.persist.record.kill.is_some();
+        let mut removed = vec![("state file", persist::remove_state(&dir))];
+        if !keep_record {
+            removed.push(("start record", persist::remove_start_record(&dir)));
+        }
+        for (what, result) in removed {
+            if let Err(e) = result {
                 error!("cannot remove the {what} in {}: {e}", dir.display());
             }
         }
-        info!("removed the saved state: the next start takes fresh baselines");
+        if keep_record {
+            warn!(
+                "removed the state file and kept the start record, which holds a kill: \
+                 the next start in this boot goes on with the kill"
+            );
+        } else {
+            info!("removed the saved state: the next start takes fresh baselines");
+        }
+    }
+
+    /// The start of the kill the start record holds, if it holds one.
+    pub fn recorded_kill(&self) -> Option<BootInstant> {
+        self.persist.kill().map(KillRecord::started_at)
     }
 }
 
@@ -560,6 +577,8 @@ pub struct Persist {
     /// Every write of the start record is a full rewrite of this copy, under
     /// the state lock.
     record: StartRecord,
+    /// The file holds what `record` holds.
+    record_saved: bool,
     may_load: bool,
     start: StartLoad,
     saving: Saving,
@@ -568,6 +587,10 @@ pub struct Persist {
     /// What `journal` logged, for the tests that count lines.
     #[cfg(test)]
     logged: Vec<String>,
+    /// Runs in `reset_starts` between building the new record and writing
+    /// it, so a test can hold a reset there.
+    #[cfg(test)]
+    pub reset_hook: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Persist {
@@ -588,6 +611,7 @@ impl Persist {
                 starts: 0,
                 kill: None,
             },
+            record_saved: false,
             may_load: false,
             start: StartLoad::Fresh(why.clone()),
             saving: Saving::Off(why),
@@ -595,6 +619,8 @@ impl Persist {
             reset_failed: false,
             #[cfg(test)]
             logged: Vec::new(),
+            #[cfg(test)]
+            reset_hook: None,
         }
     }
 
@@ -639,6 +665,7 @@ impl Persist {
                 starts: 0,
                 kill: None,
             },
+            record_saved: false,
             may_load: true,
             start: StartLoad::Fresh("no saved state".to_string()),
             saving: Saving::NotYet,
@@ -646,6 +673,8 @@ impl Persist {
             reset_failed: false,
             #[cfg(test)]
             logged: Vec::new(),
+            #[cfg(test)]
+            reset_hook: None,
         };
         match persist::load_start_record(dir, owner, boot_id.as_ref()) {
             Ok(Some(record)) => p.record = record,
@@ -653,8 +682,9 @@ impl Persist {
             Err(e) => p.no_load(format!("the start record cannot be read: {e}")),
         }
         p.record.starts = p.record.starts.saturating_add(1);
-        if let Err(e) = persist::save_start_record(dir, &p.record) {
-            p.no_load(format!("the count of starts cannot be written: {e}"));
+        match persist::save_start_record(dir, &p.record) {
+            Ok(()) => p.record_saved = true,
+            Err(e) => p.no_load(format!("the count of starts cannot be written: {e}")),
         }
         p
     }
@@ -709,9 +739,42 @@ impl Persist {
     }
 
     /// The count of starts the start record holds now.
-    #[cfg(test)]
     pub fn starts(&self) -> u64 {
         self.record.starts
+    }
+
+    /// The kill the start record holds, if it holds one.
+    pub fn kill(&self) -> Option<&KillRecord> {
+        self.record.kill.as_ref()
+    }
+
+    /// Whether the file holds what the copy in memory holds. False at a
+    /// start whose count could not be written.
+    pub fn record_saved(&self) -> bool {
+        self.record_saved
+    }
+
+    /// Record a kill that started at `at`, for `reason`. A kill recorded
+    /// already stays, with its start and its reason. The copy in memory
+    /// holds the kill even when the write fails, and the next call tries the
+    /// write again. The caller holds the state lock.
+    pub fn record_kill(&mut self, at: BootInstant, reason: &str) -> Result<(), String> {
+        if self.record.kill.is_none() {
+            self.record.kill = Some(KillRecord::new(at, reason));
+            self.record_saved = false;
+        }
+        if self.record_saved {
+            return Ok(());
+        }
+        let Some(dir) = self.dir.as_deref() else {
+            return Err(match &self.saving {
+                Saving::Off(why) => format!("nothing is written in this run: {why}"),
+                _ => "nothing is written in this run".to_string(),
+            });
+        };
+        persist::save_start_record(dir, &self.record).map_err(|e| e.to_string())?;
+        self.record_saved = true;
+        Ok(())
     }
 
     fn not_saved(&self) -> Option<String> {
@@ -743,9 +806,14 @@ impl Persist {
             starts: 0,
             ..self.record.clone()
         };
+        #[cfg(test)]
+        if let Some(hook) = &self.reset_hook {
+            hook();
+        }
         match persist::save_start_record(dir, &reset) {
             Ok(()) => {
                 self.record = reset;
+                self.record_saved = true;
                 self.reset_failed = false;
             }
             Err(e) => {
@@ -1939,5 +2007,53 @@ mod tests {
         assert_eq!(st.power_unplug_at, None);
         assert!(!st.power_trigger_once_fired);
         assert_eq!(st.network_link_down_at, None);
+    }
+
+    #[test]
+    fn test_a_recorded_kill_keeps_its_first_start_and_reason() {
+        let (dir, uid) = state_dir();
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        let first = BootInstant::now();
+        p.record_kill(first, "usb").unwrap();
+        let later = first.checked_add(Duration::from_secs(5)).unwrap();
+        p.record_kill(later, "relay").unwrap();
+
+        let on_disk = load_start_record(dir.path(), uid, this_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record");
+        assert_eq!(on_disk.kill, Some(KillRecord::new(first, "usb")));
+        assert_eq!(on_disk.starts, 1);
+        assert_eq!(p.kill(), Some(&KillRecord::new(first, "usb")));
+    }
+
+    #[test]
+    fn test_a_kill_whose_write_fails_stays_in_memory_and_is_written_on_the_next_call() {
+        let (dir, uid) = state_dir();
+        let mut p = Persist::begin(dir.path(), uid, this_boot());
+        let blocker = dir.path().join(format!(".{START_FILE_NAME}.tmp"));
+        fs::create_dir(&blocker).unwrap();
+        let at = BootInstant::now();
+
+        assert!(p.record_kill(at, "usb").is_err());
+        assert!(!p.record_saved());
+        assert_eq!(p.kill(), Some(&KillRecord::new(at, "usb")));
+        assert_eq!(starts_on_disk(dir.path(), uid), 1);
+
+        fs::remove_dir(&blocker).unwrap();
+        p.record_kill(BootInstant::now(), "relay").unwrap();
+        assert!(p.record_saved());
+        let on_disk = load_start_record(dir.path(), uid, this_boot().unwrap().as_ref())
+            .unwrap()
+            .expect("a start record");
+        assert_eq!(on_disk.kill, Some(KillRecord::new(at, "usb")));
+    }
+
+    #[test]
+    fn test_a_kill_with_nothing_saved_in_this_run_is_held_in_memory() {
+        let mut p = Persist::off("no state directory".to_string());
+        let at = BootInstant::now();
+        let err = p.record_kill(at, "usb").unwrap_err();
+        assert!(err.contains("no state directory"), "{err}");
+        assert_eq!(p.kill(), Some(&KillRecord::new(at, "usb")));
     }
 }

@@ -5,7 +5,7 @@ use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::stat::{FileStat, Mode, fstat, fstatat, lstat};
 use nix::unistd::{Pid, UnlinkatFlags, unlinkat};
 use plugkill_core::clock::BootInstant;
-use plugkill_core::config::{Config, swap_target};
+use plugkill_core::config::{Config, config_dir_is_symlink, config_dir_to_remove, swap_target};
 use plugkill_core::error::Error;
 use plugkill_core::log_queue;
 use plugkill_core::relay_notify;
@@ -15,7 +15,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -87,6 +87,31 @@ fn mark_kill_started() {
     let _ = KILL_THREAD.set(std::thread::current().id());
 }
 
+/// Where a kill sequence takes its start from, and how it leaves the record
+/// that a later start goes on from.
+pub(crate) struct KillStart<'a> {
+    /// The start the start record holds already. The sequence counts its
+    /// deadline from it, and runs as a real kill whatever the config says.
+    pub(crate) recorded: Option<BootInstant>,
+    /// Writes "kill started" with its start and reason into the start record.
+    /// Must return at once: the kill does not wait for the write.
+    pub(crate) record: &'a dyn Fn(BootInstant, &str),
+}
+
+impl KillStart<'static> {
+    /// A kill that nothing has recorded yet, and that records nothing.
+    #[cfg(test)]
+    pub(crate) fn unrecorded() -> Self {
+        Self {
+            recorded: None,
+            record: &no_record,
+        }
+    }
+}
+
+/// The `record` of a kill whose record is written already.
+pub(crate) fn no_record(_: BootInstant, _: &str) {}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.
@@ -96,8 +121,9 @@ fn mark_kill_started() {
 /// [`SystemPowerOff`] everywhere but in tests. `block_sleep` asks for a
 /// logind block inhibitor and must return at once; outside tests it is
 /// [`block_sleep_in_background`]. `deadline` is armed with
-/// `destruction.deadline_secs` before anything else happens, and `None` only
-/// when its thread could not be started.
+/// `destruction.deadline_secs` from the start before anything else happens,
+/// and `None` only when its thread could not be started. The start is the
+/// recorded one of `start`, or else now.
 pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
@@ -105,21 +131,30 @@ pub(crate) fn execute_kill_sequence(
     power: &dyn PowerOff,
     block_sleep: &dyn Fn(),
     deadline: Option<&Deadline>,
+    start: KillStart<'_>,
 ) {
-    let dry_run = config.general.dry_run;
+    let dry_run = config.general.dry_run && start.recorded.is_none();
     let deadline_secs = config.destruction.deadline_secs;
     let mut armed = false;
+    let now = BootInstant::now();
+    let started = start.recorded.unwrap_or(now);
 
     if !dry_run {
         mark_kill_started();
         if deadline_secs > 0
             && let Some(deadline) = deadline
         {
-            armed = deadline.arm(Duration::from_secs(deadline_secs));
+            armed = deadline.arm(started, Duration::from_secs(deadline_secs));
         }
     }
-    let shred_for = (deadline_secs > 0).then(|| Duration::from_secs(deadline_secs) / 2);
-    let stop = shred_for.and_then(|d| BootInstant::now().checked_add(d));
+    // Half of the time left before the deadline, so the steps after the
+    // shredding get the other half. A kill that goes on from its record has
+    // less time left than a new one.
+    let shred_for = (deadline_secs > 0)
+        .then(|| started.checked_add(Duration::from_secs(deadline_secs)))
+        .flatten()
+        .map(|end| end.saturating_duration_since(now) / 2);
+    let stop = shred_for.and_then(|d| now.checked_add(d));
 
     if !dry_run {
         // Helper threads were started with every signal blocked, so once this
@@ -128,15 +163,23 @@ pub(crate) fn execute_kill_sequence(
             error!("cannot block signals for the kill sequence: {e}");
         }
 
+        (start.record)(started, reason);
         block_sleep();
     }
 
-    notify_relay(config, reason);
+    notify_relay(config, dry_run, reason);
 
     if dry_run {
         info!("KILL SEQUENCE INITIATED: {reason}");
     } else {
         error!("KILL SEQUENCE INITIATED: {reason}");
+    }
+
+    if let Some(at) = start.recorded {
+        info!(
+            "the kill goes on from its recorded start, {}s ago",
+            BootInstant::now().saturating_duration_since(at).as_secs()
+        );
     }
 
     match (dry_run, deadline_secs, armed) {
@@ -154,7 +197,7 @@ pub(crate) fn execute_kill_sequence(
     match (dry_run, stop.and(shred_for)) {
         (true, Some(d)) => info!("[DRY RUN] would stop the shredding {d:?} after the start"),
         (true, None) => info!("[DRY RUN] the shredding would have no stop time"),
-        (false, Some(d)) => info!("the shredding stops {d:?} after the start"),
+        (false, Some(d)) => info!("the shredding stops in {d:?}"),
         (false, None) => info!("the shredding has no stop time"),
     }
 
@@ -244,11 +287,11 @@ impl Deadline {
         })
     }
 
-    /// Power off `after` from now. Takes no lock. A deadline once armed stays
-    /// armed, and a second call does not move it. False when `after` is too
-    /// long for the clock.
-    fn arm(&self, after: Duration) -> bool {
-        let Some(at) = BootInstant::now().checked_add(after) else {
+    /// Power off `after` from `start`. Takes no lock. A deadline once armed
+    /// stays armed, and a second call does not move it. False when `after` is
+    /// too long for the clock.
+    fn arm(&self, start: BootInstant, after: Duration) -> bool {
+        let Some(at) = start.checked_add(after) else {
             return false;
         };
         let _ = self.due.set(at);
@@ -259,6 +302,13 @@ impl Deadline {
     #[cfg(test)]
     pub(crate) fn is_armed(&self) -> bool {
         self.due.get().is_some()
+    }
+
+    /// When the deadline powers off once armed, for a test to read while the
+    /// sequence runs.
+    #[cfg(test)]
+    pub(crate) fn due(&self) -> Arc<OnceLock<BootInstant>> {
+        Arc::clone(&self.due)
     }
 }
 
@@ -280,27 +330,54 @@ fn wait_for_deadline(due: &OnceLock<BootInstant>, power: &dyn PowerOff) -> ! {
 /// still running then is left to finish on its own. True if it returned in
 /// time.
 fn sync_within(sync: impl FnOnce() + Send + 'static, limit: Duration) -> bool {
+    match call_within(sync, limit) {
+        Within::Returned(()) => true,
+        Within::NotStarted(e) => {
+            error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
+            false
+        }
+        Within::TimedOut => {
+            warn!("sync has not returned after {limit:?}, going on without waiting for it");
+            false
+        }
+        Within::EndedEarly => {
+            warn!("the sync thread ended before sync returned, going on without it");
+            false
+        }
+    }
+}
+
+/// How a call run by [`call_within`] ended.
+enum Within<T> {
+    Returned(T),
+    /// The helper thread could not be started.
+    NotStarted(io::Error),
+    /// The call had not returned at the limit.
+    TimedOut,
+    /// The helper thread ended without the call returning.
+    EndedEarly,
+}
+
+/// Run `call` on a helper thread and wait for it for at most `limit`. A call
+/// still running then is left to finish on its own. Logs nothing, so the
+/// caller can name what ran.
+fn call_within<T: Send + 'static>(
+    call: impl FnOnce() -> T + Send + 'static,
+    limit: Duration,
+) -> Within<T> {
     let (done, returned) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("plugkill-sync".into())
         .spawn(move || {
-            sync();
-            let _ = done.send(());
+            let _ = done.send(call());
         });
     if let Err(e) = spawned {
-        error!("cannot start a thread to sync filesystems, going on without syncing: {e}");
-        return false;
+        return Within::NotStarted(e);
     }
     match returned.recv_timeout(limit) {
-        Ok(()) => true,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("sync has not returned after {limit:?}, going on without waiting for it");
-            false
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("the sync thread ended before sync returned, going on without it");
-            false
-        }
+        Ok(value) => Within::Returned(value),
+        Err(mpsc::RecvTimeoutError::Timeout) => Within::TimedOut,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Within::EndedEarly,
     }
 }
 
@@ -329,16 +406,11 @@ pub(crate) fn block_sleep_in_background<T: 'static>(
 /// Tell plugkill-relay that a kill is starting, so the peers hear of it before
 /// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
 /// on whatever the relay answers.
-fn notify_relay(config: &Config, reason: &str) {
+fn notify_relay(config: &Config, dry_run: bool, reason: &str) {
     let Some(socket) = &config.general.relay_socket else {
         return;
     };
-    match relay_notify::notify_kill(
-        socket,
-        reason,
-        config.general.dry_run,
-        relay_notify::NOTIFY_BUDGET,
-    ) {
+    match relay_notify::notify_kill(socket, reason, dry_run, relay_notify::NOTIFY_BUDGET) {
         Ok(answer @ relay_notify::Answer::NotSent) => {
             error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
         }
@@ -433,7 +505,7 @@ fn shred_targets_until(targets: &[Target], dry_run: bool, stop: Option<BootInsta
         shred_and_report(&owned, false, &mut ShredBudget::new(stop), &worker_progress);
     };
     match shred_on_worker(targets, &progress, stop, work) {
-        Ok(left) => report_unfinished(left),
+        Ok((left, why)) => report_unfinished(left, why),
         Err(e) => {
             error!("cannot start a thread for the shredding, shredding on this thread: {e}");
             shred_and_report(targets, false, &mut ShredBudget::new(stop), &progress);
@@ -449,21 +521,21 @@ fn shred_and_report(
     progress: &AtomicUsize,
 ) {
     if let Some(from) = shred_targets(targets, dry_run, budget, progress) {
-        report_unfinished(&targets[from..]);
+        report_unfinished(&targets[from..], Unfinished::StopTime);
     }
 }
 
 /// Start `work`, which shreds `targets` and counts them in `progress`, on a
 /// new thread, and wait for it until `stop`. It inherits the signal mask of
 /// the caller. Returns the targets the worker has neither finished nor
-/// reported, for the caller to report. An error means the thread did not
-/// start and `work` did not run.
+/// reported, for the caller to report, and why they were not finished. An
+/// error means the thread did not start and `work` did not run.
 fn shred_on_worker<'t>(
     targets: &'t [Target],
     progress: &AtomicUsize,
     stop: Option<BootInstant>,
     work: impl FnOnce() + Send + 'static,
-) -> io::Result<&'t [Target]> {
+) -> io::Result<(&'t [Target], Unfinished)> {
     let (done, answered) = mpsc::channel();
     std::thread::Builder::new()
         .name("plugkill-shred".into())
@@ -471,18 +543,20 @@ fn shred_on_worker<'t>(
             work();
             let _ = done.send(());
         })?;
-    match wait_until(&answered, stop) {
-        Ok(()) => {}
+    let why = match wait_until(&answered, stop) {
+        Ok(()) => Unfinished::StopTime,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("the shredding has not ended at its stop time, going on without waiting for it")
+            warn!("the shredding has not ended at its stop time, going on without waiting for it");
+            Unfinished::StopTime
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("the shredding thread ended early, going on without it")
+            warn!("the shredding thread ended early, going on without it");
+            Unfinished::ThreadEnded
         }
-    }
+    };
     match progress.swap(REPORTED, Ordering::SeqCst) {
-        REPORTED => Ok(&[]),
-        from => Ok(&targets[from.min(targets.len())..]),
+        REPORTED => Ok((&[], why)),
+        from => Ok((&targets[from.min(targets.len())..], why)),
     }
 }
 
@@ -546,13 +620,25 @@ fn shred_targets(
     None
 }
 
+/// Why the shredding did not finish a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfinished {
+    StopTime,
+    ThreadEnded,
+}
+
 /// Log one line for each target the shredding did not finish.
-fn report_unfinished(targets: &[Target]) {
+fn report_unfinished(targets: &[Target], why: Unfinished) {
     for target in targets {
-        error!(
-            "the shredding reached its stop time before it finished {}, what is left of it stays on disk",
-            target.path().display()
-        );
+        let path = target.path().display();
+        match why {
+            Unfinished::StopTime => error!(
+                "the shredding reached its stop time before it finished {path}, what is left of it stays on disk"
+            ),
+            Unfinished::ThreadEnded => error!(
+                "the shredding thread ended before it finished {path}, what is left of it stays on disk"
+            ),
+        }
     }
 }
 
@@ -603,7 +689,14 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
     }
 
     if dry_run {
-        info!("[DRY RUN] would shred file: {}", path.display());
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            info!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                path.display()
+            );
+        } else {
+            info!("[DRY RUN] would shred file: {}", path.display());
+        }
         return Ok(());
     }
 
@@ -617,17 +710,8 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
         ))
     })?;
 
-    // A symlink is removed, never followed: the target is not what the config
-    // named for destruction.
     if file_type(&st) == libc::S_IFLNK {
-        warn!(
-            "refusing to shred symlink {} (would follow to target)",
-            path.display()
-        );
-        // Remove the symlink itself but don't shred the target
-        fs::remove_file(path)
-            .map_err(|e| Error::Kill(format!("cannot remove symlink {}: {e}", path.display())))?;
-        return Ok(());
+        return remove_symlink(path);
     }
 
     // Opening a FIFO blocks until a reader appears, and writing to a device
@@ -653,6 +737,17 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
 
     debug!("shredded and removed: {}", path.display());
     Ok(())
+}
+
+/// Remove the configured path `path`, a symlink, without following it: the
+/// target is not what the config named for destruction.
+fn remove_symlink(path: &Path) -> Result<(), Error> {
+    warn!(
+        "refusing to shred symlink {} (would follow to target)",
+        path.display()
+    );
+    fs::remove_file(path)
+        .map_err(|e| Error::Kill(format!("cannot remove symlink {}: {e}", path.display())))
 }
 
 /// Open `path`, relative to the directory `dir` if given, for writing without
@@ -772,7 +867,8 @@ fn open_error(path: &Path, e: io::Error) -> Error {
 }
 
 /// Overwrite the open file `file` (`path`) with random data, `SHRED_PASSES`
-/// times with an fsync after each, up to the size it has now.
+/// times with an fsync after each and one more after the last, up to the
+/// size it has now.
 ///
 /// `expected` is the file the caller looked at before it opened `path`. The
 /// name can be pointed at another file between the look and the open, for
@@ -865,13 +961,24 @@ fn overwrite_open_file(
             .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
     }
 
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // first fsync, and the second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    if budget.reached_stop() {
+        return Err(Error::Kill(format!(
+            "overwriting {} was cut short at the stop time of the shredding",
+            path.display()
+        )));
+    }
+    file.sync_all()
+        .map_err(|e| Error::Kill(format!("fsync failed for {}: {e}", path.display())))?;
+
     Ok(())
 }
 
 /// Recursively shred all files in a directory, then remove the directory tree.
 ///
-/// If `path` itself is a symlink to a directory, the target is resolved once
-/// and walked. Below that, symlinks are removed and never followed.
+/// Symlinks are removed and never followed, `path` itself included.
 fn shred_directory(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -880,24 +987,24 @@ fn shred_directory(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Resu
         )));
     }
 
+    let kind = fs::symlink_metadata(path).map(|m| m.file_type());
     if dry_run {
-        info!("[DRY RUN] would shred directory: {}", path.display());
+        if kind.is_ok_and(|t| t.is_symlink()) {
+            info!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                path.display()
+            );
+        } else {
+            info!("[DRY RUN] would shred directory: {}", path.display());
+        }
         return Ok(());
     }
 
     debug!("shredding directory: {}", path.display());
 
-    let dir = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(target) => target,
-            Err(_) => return Ok(()),
-        },
-        Ok(_) => path.to_path_buf(),
-        Err(_) => return Ok(()),
-    };
-
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => shred_tree(&dir, budget),
+    match kind {
+        Ok(t) if t.is_symlink() => remove_symlink(path),
+        Ok(t) if t.is_dir() => shred_tree(path, budget),
         _ => Ok(()),
     }
 }
@@ -911,16 +1018,17 @@ struct Level {
     path: PathBuf,
 }
 
-/// Open the configured folder `path` as the first level of the walk.
+/// Open the configured folder `path` as the first level of the walk. Fails if
+/// `path` is a symlink.
 fn open_folder(path: &Path) -> Result<Level, Error> {
-    let dir =
-        Dir::open(path, OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, Mode::empty()).map_err(|e| {
-            Error::Kill(format!(
-                "cannot read directory {}: {}",
-                path.display(),
-                io::Error::from(e)
-            ))
-        })?;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = Dir::open(path, flags, Mode::empty()).map_err(|e| {
+        Error::Kill(format!(
+            "cannot read directory {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
     Ok(Level {
         entries: dir.into_iter(),
         name: CString::default(),
@@ -934,7 +1042,17 @@ fn open_folder(path: &Path) -> Result<Level, Error> {
 /// directory and the entry name, so an entry that is replaced by a symlink
 /// while the walk runs cannot lead it out of the folder.
 fn shred_tree(path: &Path, budget: &mut ShredBudget) -> Result<(), Error> {
-    let mut levels = vec![open_folder(path)?];
+    let first = match open_folder(path) {
+        Ok(level) => level,
+        // Replaced by a symlink since the caller looked at it.
+        Err(e) => {
+            return match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => remove_symlink(path),
+                _ => Err(e),
+            };
+        }
+    };
+    let mut levels = vec![first];
     walk(&mut levels, budget);
     if budget.stopped {
         return Err(stopped_error(path));
@@ -1217,6 +1335,15 @@ fn run_limited(mut cmd: Command, limit: Limit) -> io::Result<Finished> {
     }
 }
 
+/// Send the standard output and standard error of `cmd` to the log, see
+/// [`log_queue::log_child_output`], and warn when they go to /dev/null
+/// instead.
+fn log_output_of(cmd: &mut Command, name: &str) {
+    if let Err(e) = log_queue::log_child_output(cmd) {
+        warn!("the output of {name:?} goes to /dev/null, no thread to read it: {e}");
+    }
+}
+
 /// Execute a command safely without shell interpolation, for at most `limit`.
 fn execute_command(argv: &[String], dry_run: bool, limit: Limit) -> Result<(), Error> {
     if argv.is_empty() {
@@ -1232,6 +1359,7 @@ fn execute_command(argv: &[String], dry_run: bool, limit: Limit) -> Result<(), E
 
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]);
+    log_output_of(&mut cmd, &argv[0]);
     match run_limited(cmd, limit) {
         Ok(Finished::Exited(status)) if status.success() => {}
         Ok(finished) => warn!("command {:?} {finished}", argv[0]),
@@ -1264,6 +1392,7 @@ fn wipe_swap(device: &str, dry_run: bool) -> Result<(), Error> {
 
     let mut swapoff = Command::new("swapoff");
     swapoff.arg(device);
+    log_output_of(&mut swapoff, "swapoff");
     let swapoff = run_limited(swapoff, Limit::kill_after(SWAPOFF_TIMEOUT));
     swapoff_allows_overwrite(device, &swapoff, cfg!(target_os = "linux"))?;
 
@@ -1329,7 +1458,21 @@ const MIB: u64 = 1 << 20;
 /// during the first dd run. The descriptor for the last run is moved into the
 /// dd `Command`, which is dropped right after `spawn()`: Linux flushes a block
 /// device when its last opener closes, and that flush belongs in the child.
+///
+/// A regular file gets one more fsync after the last dd run, from the daemon
+/// on a clone of the descriptor it checked. The sequence waits for it for at
+/// most [`SYNC_TIMEOUT`].
 fn overwrite_swap(path: &Path) -> Result<(), Error> {
+    overwrite_swap_with(path, |file| file.sync_all(), SYNC_TIMEOUT)
+}
+
+/// [`overwrite_swap`], with `fsync` as the fsync of a regular file after the
+/// last dd run, waited for at most `limit`.
+fn overwrite_swap_with(
+    path: &Path,
+    fsync: impl FnOnce(File) -> io::Result<()> + Send + 'static,
+    limit: Duration,
+) -> Result<(), Error> {
     let fail = |what: &str, e: &dyn std::fmt::Display| {
         Error::Kill(format!("{what} swap device {}: {e}", path.display()))
     };
@@ -1376,19 +1519,46 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
         Err(e) => return Err(fail("cannot clear O_NONBLOCK on", &e)),
     }
 
+    let kept = if meta.file_type().is_file() {
+        Some(file.try_clone().map_err(|e| fail("cannot clone", &e))?)
+    } else {
+        None
+    };
+
     let (whole, rest) = (size / MIB, size % MIB);
     if rest == 0 {
-        return overwrite_part(file, MIB, whole, 0, path);
+        overwrite_part(file, MIB, whole, 0, path)?;
+    } else {
+        if whole > 0 {
+            // The clone shares the file offset, which the rewind puts back at 0.
+            let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
+            overwrite_part(clone, MIB, whole, 0, path)?;
+            file.rewind()
+                .map_err(|e| fail("cannot seek to the start of", &e))?;
+        }
+        let bs = 1 << rest.trailing_zeros();
+        overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)?;
     }
-    if whole > 0 {
-        // The clone shares the file offset, which the rewind puts back at 0.
-        let clone = file.try_clone().map_err(|e| fail("cannot clone", &e))?;
-        overwrite_part(clone, MIB, whole, 0, path)?;
-        file.rewind()
-            .map_err(|e| fail("cannot seek to the start of", &e))?;
+
+    let Some(kept) = kept else {
+        return Ok(());
+    };
+    // On ext4 with data=journal, Linux 6.1 only commits the journal in the
+    // fsync of dd, and this second one writes the data to the file's own
+    // blocks. 6.6 and later write it in the first.
+    let unconfirmed = |why: &dyn std::fmt::Display| {
+        Error::Kill(format!(
+            "overwrote swap file {}, but its last fsync was not confirmed: {why}",
+            path.display()
+        ))
+    };
+    match call_within(move || fsync(kept), limit) {
+        Within::Returned(Ok(())) => Ok(()),
+        Within::Returned(Err(e)) => Err(unconfirmed(&e)),
+        Within::NotStarted(e) => Err(unconfirmed(&format!("cannot start a thread for it: {e}"))),
+        Within::TimedOut => Err(unconfirmed(&format!("it has not returned after {limit:?}"))),
+        Within::EndedEarly => Err(unconfirmed(&"its thread ended before it returned")),
     }
-    let bs = 1 << rest.trailing_zeros();
-    overwrite_part(file, bs, rest / bs, whole * MIB / bs, path)
 }
 
 /// Overwrite `count` blocks of `bs` bytes of a swap target, starting `seek`
@@ -1396,9 +1566,11 @@ fn overwrite_swap(path: &Path) -> Result<(), Error> {
 /// makes a short read from /dev/urandom still count as a full block.
 /// `conv=notrunc` is there although dd gets no `of=`, because uutils dd 0.10.0
 /// cuts a regular file on its standard output to the end of the run without
-/// it. `conv=fsync` gets the data to disk before power-off, which does not
-/// sync. Any exit status other than success is an error, and so is a run
-/// longer than [`DD_TIMEOUT`], which is killed.
+/// it. `conv=fsync` makes dd fsync the target before it exits, since the
+/// power-off does not sync. On ext4 with `data=journal`, Linux 6.1 leaves the
+/// data of that fsync in the journal, see [`overwrite_swap`]. Any exit status
+/// other than success is an error, and so is a run longer than
+/// [`DD_TIMEOUT`], which is killed.
 fn overwrite_part(file: File, bs: u64, count: u64, seek: u64, path: &Path) -> Result<(), Error> {
     let mut dd = Command::new("dd");
     dd.arg("if=/dev/urandom")
@@ -1431,31 +1603,26 @@ fn clear_nonblock(file: &File) -> nix::Result<()> {
     Ok(())
 }
 
-/// The directory `melt_self` removes: the one holding the config that was
-/// loaded, so FreeBSD's `/usr/local/etc/plugkill` is not missed and a custom
-/// `--config` is not left behind.
-///
-/// `None` unless that directory is an absolute, traversal-free path whose
-/// final component is literally named `plugkill`. Both documented layouts
-/// (`/etc/plugkill`, `/usr/local/etc/plugkill`) match; anything else refuses,
-/// since this feeds a `remove_dir_all` run right before poweroff and a wrong
-/// guess (e.g. `--config /usr/local/plugkill.toml` shredding `/usr/local`)
-/// cannot be undone or even diagnosed afterward.
-fn config_dir_to_remove(config_path: &Path) -> Option<&Path> {
-    let parent = config_path.parent()?;
-    if !parent.is_absolute() || parent.components().any(|c| c == Component::ParentDir) {
-        return None;
+/// Remove the config directory, or the link in its place, and log an error if
+/// that fails.
+fn remove_config_dir(dir: &Path) {
+    if let Err(e) = fs::remove_dir_all(dir) {
+        error!("cannot remove config directory {}: {e}", dir.display());
     }
-    (parent.file_name() == Some(OsStr::new("plugkill"))).then_some(parent)
 }
 
 /// Remove the plugkill binary, the directory holding the loaded config, and
 /// the log directory `/var/log/plugkill`.
 fn melt_self(dry_run: bool, config_path: &Path) {
     let target = config_dir_to_remove(config_path);
+    let target_is_symlink = target.is_some_and(config_dir_is_symlink);
 
     if dry_run {
         match target {
+            Some(dir) if target_is_symlink => info!(
+                "[DRY RUN] would melt self (remove binary, the symlink {} but not the directory it points to, and log directory)",
+                dir.display()
+            ),
             Some(dir) => info!(
                 "[DRY RUN] would melt self (remove binary, {} and log directory)",
                 dir.display()
@@ -1468,13 +1635,20 @@ fn melt_self(dry_run: bool, config_path: &Path) {
         return;
     }
 
-    // Emit the refusal, if any, before any removal happens: it is the one
-    // diagnostic that matters here, and it should get the most possible time
-    // to reach its destination before the log directory disappears too.
+    // Emit the refusal or symlink warning before any removal happens: they are
+    // the diagnostics that matter here, and they should get the most possible
+    // time to reach their destination before the log directory disappears too.
     if target.is_none() {
         warn!(
             "refusing to remove the config directory of {}: not a directory named plugkill",
             config_path.display()
+        );
+    } else if let Some(dir) = target
+        && target_is_symlink
+    {
+        warn!(
+            "the config directory {} is a symlink: removing the link and not the directory it points to",
+            dir.display()
         );
     }
 
@@ -1486,10 +1660,8 @@ fn melt_self(dry_run: bool, config_path: &Path) {
         error!("cannot remove own binary {}: {e}", exe.display());
     }
 
-    if let Some(dir) = target
-        && let Err(e) = fs::remove_dir_all(dir)
-    {
-        error!("cannot remove config directory {}: {e}", dir.display());
+    if let Some(dir) = target {
+        remove_config_dir(dir);
     }
 
     if let Err(e) = fs::remove_dir_all("/var/log/plugkill") {
@@ -1670,13 +1842,26 @@ fn poweroff_command() -> Result<(), String> {
     let (cmd, args) = ("shutdown", ["-p", "now"].as_slice());
     #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
     let (cmd, args) = ("shutdown", ["-h", "now"].as_slice());
+    run_poweroff_command(cmd, args)
+}
 
+/// Run `cmd` with `args` as [`poweroff_command`] runs the power-off command,
+/// with its output going to the log. Logs nothing, since the deadline thread
+/// runs it: the error says when the output went to /dev/null instead.
+fn run_poweroff_command(cmd: &str, args: &[&str]) -> Result<(), String> {
     let mut command = Command::new(cmd);
     command.args(args);
-    match run_limited(command, Limit::kill_after(POWEROFF_COMMAND_TIMEOUT)) {
-        Ok(Finished::Exited(status)) if status.success() => Ok(()),
-        Ok(finished) => Err(format!("{cmd} {finished}")),
-        Err(e) => Err(format!("cannot run {cmd}: {e}")),
+    let output = log_queue::log_child_output(&mut command);
+    let failure = match run_limited(command, Limit::kill_after(POWEROFF_COMMAND_TIMEOUT)) {
+        Ok(Finished::Exited(status)) if status.success() => return Ok(()),
+        Ok(finished) => format!("{cmd} {finished}"),
+        Err(e) => format!("cannot run {cmd}: {e}"),
+    };
+    match output {
+        Ok(()) => Err(failure),
+        Err(e) => Err(format!(
+            "{failure}; its output went to /dev/null, no thread to read it: {e}"
+        )),
     }
 }
 
@@ -1688,7 +1873,7 @@ enum OnPanic {
     /// Power off from the panicking thread.
     PowerOff,
     /// Power off from the panicking deadline thread the way that thread does:
-    /// [`DEADLINE_METHODS`], with no log line for each.
+    /// [`DEADLINE_METHODS`], and with no log line, not even for the panic.
     PowerOffLikeDeadline,
     /// Return from the hook. The thread unwinds and ends, gives its locks back
     /// poisoned, and the kill thread goes on to its own power-off.
@@ -1750,7 +1935,6 @@ pub(crate) fn install_panic_hook(power: &'static dyn PowerOff) {
                 power_off(power);
             }
             OnPanic::PowerOffLikeDeadline => {
-                error!("panic on thread {name} during the kill sequence, powering off: {info}");
                 escalate(power, false, DEADLINE_METHODS);
             }
             OnPanic::Unwind => {
@@ -1903,6 +2087,49 @@ mod tests {
     }
 
     #[test]
+    fn test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed() {
+        const NAME: &str = "kill::tests::test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            for name in ["link", "real.txt", "missing"] {
+                shred_file(&dir.join(name), true, &mut ShredBudget::new(None)).unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        fs::write(&real, "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                link.display()
+            )),
+            "{stderr}"
+        );
+        for other in [&real, &dir.path().join("missing")] {
+            assert!(
+                stderr.contains(&format!("[DRY RUN] would shred file: {}", other.display())),
+                "{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains(&format!("would shred file: {}", link.display())),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "secret");
+    }
+
+    #[test]
     fn test_shred_file_real() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret.txt");
@@ -2030,14 +2257,114 @@ mod tests {
 
         shred_directory(&configured, false, &mut ShredBudget::new(None)).unwrap();
 
-        assert!(fs::symlink_metadata(&real).is_err());
-        assert!(fs::symlink_metadata(&configured).is_ok());
-        assert!(!real.join("secret.txt").exists());
-        assert!(!real.join("sub").exists());
-        assert!(fs::symlink_metadata(real.join("link")).is_err());
+        assert!(fs::symlink_metadata(&configured).is_err());
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        assert_eq!(
+            fs::read_to_string(real.join("sub").join("secret2.txt")).unwrap(),
+            "secret2"
+        );
+        assert_eq!(fs::read_link(real.join("link")).unwrap(), outside);
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 3);
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
             "not named in the config"
+        );
+    }
+
+    /// With a trailing "/" or "/." the kernel follows the link even under
+    /// lstat and O_NOFOLLOW. The loader drops both.
+    #[test]
+    fn test_shred_directory_removes_a_link_listed_with_a_trailing_slash() {
+        for suffix in ["/", "/."] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("secret.txt"), "secret").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}]\n",
+                format!("{}{suffix}", link.display())
+            ))
+            .unwrap();
+            let [listed] = config.destruction.folders_to_remove.as_slice() else {
+                panic!("{:?}", config.destruction.folders_to_remove);
+            };
+
+            let result = shred_directory(listed, false, &mut ShredBudget::new(None));
+
+            assert_eq!(
+                fs::read_to_string(real.join("secret.txt")).ok().as_deref(),
+                Some("secret"),
+                "{suffix}"
+            );
+            assert_eq!(fs::read_dir(&real).unwrap().count(), 1, "{suffix}");
+            result.unwrap();
+            assert!(fs::symlink_metadata(&link).is_err(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn test_open_folder_does_not_follow_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(open_folder(&link).is_err());
+
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// The configured folder is a directory when `shred_directory` looks at
+    /// it and a symlink when the walk opens it.
+    #[test]
+    fn test_a_configured_folder_swapped_for_a_symlink_before_the_open_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_tree(&configured, &mut ShredBudget::new(None)).unwrap();
+
+        assert!(fs::symlink_metadata(&configured).is_err());
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_on_a_configured_symlink_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_directory(&configured, true, &mut ShredBudget::new(None)).unwrap();
+
+        assert_eq!(fs::read_link(&configured).unwrap(), real);
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
         );
     }
 
@@ -2688,6 +3015,37 @@ mod tests {
     }
 
     #[test]
+    fn test_the_overwrite_stops_before_the_second_fsync_after_the_last_pass_at_the_stop_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one_chunk.bin");
+        zero_file(&path, SHRED_BUF_SIZE);
+        let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+        let id = FileId::of(&lstat(&path).unwrap());
+
+        // The file is one chunk, so before the second fsync there is one
+        // chunk check and one fsync check per pass.
+        let t0 = BootInstant::now();
+        let reads = Cell::new(0u32);
+        let checks_before_second_fsync = 2 * SHRED_PASSES;
+        let mut budget = budget_stopping_at(later(t0, 1), || {
+            reads.set(reads.get() + 1);
+            if reads.get() <= checks_before_second_fsync {
+                t0
+            } else {
+                later(t0, 2)
+            }
+        });
+
+        let err = overwrite_open_file(&mut file, &path, id, &mut budget).unwrap_err();
+
+        assert!(err.to_string().contains("cut short"), "{err}");
+        assert_eq!(reads.get(), checks_before_second_fsync + 1);
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), SHRED_BUF_SIZE);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[test]
     fn test_a_configured_file_after_the_stop_time_is_not_opened() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.txt");
@@ -2743,7 +3101,7 @@ mod tests {
             let stop = BootInstant::now()
                 .checked_add(Duration::from_millis(100))
                 .unwrap();
-            let left = shred_on_worker(&targets, &waiting_progress, Some(stop), move || {
+            let (left, _) = shred_on_worker(&targets, &waiting_progress, Some(stop), move || {
                 worker_progress.store(1, Ordering::SeqCst);
                 let _ = blocked.recv();
             })
@@ -2776,7 +3134,7 @@ mod tests {
         let start = Instant::now();
         let stop = later(BootInstant::now(), 60);
 
-        let left = shred_on_worker(&targets, &progress, Some(stop), move || {
+        let (left, _) = shred_on_worker(&targets, &progress, Some(stop), move || {
             worker_progress.store(1, Ordering::SeqCst);
         })
         .unwrap();
@@ -2846,6 +3204,7 @@ mod tests {
                 &NoPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             return;
         }
@@ -2868,6 +3227,57 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("folder").join("entry.txt")).unwrap(),
             "secret2"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link() {
+        const NAME: &str = "kill::tests::test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let link = dir.join("link").display().to_string();
+            let mut config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}, {:?}]\n",
+                link,
+                format!("{link}/")
+            ))
+            .unwrap();
+            config.general.dry_run = true;
+            config.general.log_file = dir.join("plugkill.log");
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &NoPowerOff,
+                &|| (),
+                None,
+                KillStart::unrecorded(),
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("entry.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let line = format!(
+            "[DRY RUN] would remove symlink {} and leave its target alone",
+            link.display()
+        );
+        assert_eq!(stderr.matches(&line).count(), 2, "{stderr}");
+        assert!(!stderr.contains("would shred directory"), "{stderr}");
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(
+            fs::read_to_string(real.join("entry.txt")).unwrap(),
+            "secret"
         );
     }
 
@@ -3146,6 +3556,81 @@ mod tests {
         let data = fs::read(&path).unwrap();
         assert_eq!(data.len(), 6144);
         assert!(data.chunks(2048).all(|b| b.iter().any(|&b| b != 0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_the_last_fsync_of_a_swap_file_that_never_returns_holds_the_wipe_until_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let (started_at, started) = mpsc::channel();
+        let (never, hang) = mpsc::channel::<()>();
+        std::mem::forget(never);
+
+        let start = Instant::now();
+        let err = overwrite_swap_with(
+            &path,
+            move |_file| {
+                let _ = started_at.send(Instant::now());
+                let _ = hang.recv();
+                Ok(())
+            },
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        let in_fsync = started.recv().unwrap().elapsed();
+
+        assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+        assert!(in_fsync < Duration::from_millis(500), "{in_fsync:?}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: \
+                 it has not returned after 300ms",
+                path.display()
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_failed_last_fsync_of_a_swap_file_is_returned_after_the_full_overwrite() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swapfile");
+        let len = (1 << 20) + (512 << 10);
+        zero_file(&path, len);
+        let ino = fs::metadata(&path).unwrap().ino();
+
+        let err = overwrite_swap_with(
+            &path,
+            move |file| {
+                assert_eq!(file.metadata().unwrap().ino(), ino);
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            },
+            SYNC_TIMEOUT,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "kill sequence error: overwrote swap file {}, \
+                 but its last fsync was not confirmed: {}",
+                path.display(),
+                io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+        let data = fs::read(&path).unwrap();
+        assert_eq!(data.len(), len);
+        assert!(has_no_zero_block(&data));
     }
 
     #[cfg(target_os = "linux")]
@@ -3459,50 +3944,6 @@ mod tests {
         assert!(err.is_err());
     }
 
-    #[test]
-    fn test_config_dir_to_remove() {
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/config.toml")),
-            Some(Path::new("/etc/plugkill"))
-        );
-        // FreeBSD path from the README.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/etc/plugkill/config.toml")),
-            Some(Path::new("/usr/local/etc/plugkill"))
-        );
-        // Parent is a top-level directory, not named plugkill: refuse, that
-        // would shred /etc.
-        assert_eq!(config_dir_to_remove(Path::new("/etc/plugkill.toml")), None);
-        assert_eq!(config_dir_to_remove(Path::new("/config.toml")), None);
-        // Config path at the filesystem root itself: parent() is None.
-        assert_eq!(config_dir_to_remove(Path::new("/")), None);
-        // Two levels deep but not plugkill's own directory: refuse. A depth
-        // check alone would have accepted these and shredded someone else's
-        // directory.
-        assert_eq!(
-            config_dir_to_remove(Path::new("/usr/local/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/home/alice/plugkill.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/var/lib/config.toml")),
-            None
-        );
-        // Relative paths and traversal: refuse.
-        assert_eq!(config_dir_to_remove(Path::new("config.toml")), None);
-        assert_eq!(
-            config_dir_to_remove(Path::new("etc/plugkill/config.toml")),
-            None
-        );
-        assert_eq!(
-            config_dir_to_remove(Path::new("/etc/plugkill/../../config.toml")),
-            None
-        );
-    }
-
     /// Wait up to 10 seconds for the relay to connect, read the notice,
     /// evaluate `check`, and answer `Logged`. The deadline bounds only a
     /// failed run: a passing test returns as soon as the notice arrives.
@@ -3554,6 +3995,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
@@ -3584,6 +4026,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
@@ -3602,6 +4045,40 @@ mod tests {
 
         assert!(cfg_path.exists());
         assert!(cfg_dir.exists());
+    }
+
+    #[test]
+    fn test_melt_self_dry_run_removes_nothing_when_config_dir_is_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let cfg = real.join("config.toml");
+        fs::write(&cfg, "").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cfg_path = link.join("config.toml");
+
+        melt_self(true, &cfg_path);
+
+        assert!(fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()));
+        assert!(real.exists());
+        assert!(cfg.exists());
+    }
+
+    #[test]
+    fn test_remove_config_dir_removes_only_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let cfg = real.join("config.toml");
+        fs::write(&cfg, "keep me").unwrap();
+        let link = dir.path().join("plugkill");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        remove_config_dir(&link);
+
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "keep me");
     }
 
     /// For a dry-run kill, which never powers off.
@@ -3837,6 +4314,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3897,6 +4375,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| checking_sleep_block(&key),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3948,6 +4427,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| fs::write(&marker, b"ran").unwrap(),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3999,6 +4479,7 @@ mod tests {
             &NoPowerOff,
             &|| asked.set(asked.get() + 1),
             None,
+            KillStart::unrecorded(),
         );
         assert_eq!(asked.get(), 0);
     }
@@ -4055,6 +4536,7 @@ mod tests {
                     )
                 },
                 Some(&deadline),
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4109,6 +4591,7 @@ mod tests {
             &NoPowerOff,
             &|| (),
             Some(&deadline),
+            KillStart::unrecorded(),
         );
         assert!(!deadline.is_armed());
         std::thread::sleep(Duration::from_millis(1500));
@@ -4255,6 +4738,7 @@ mod tests {
                     println!("the other thread panicked: {}", other.join().is_err());
                 },
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4286,7 +4770,7 @@ mod tests {
             install_panic_hook(&KillThreadPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4328,7 +4812,7 @@ mod tests {
             install_panic_hook(&RecordingPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4346,6 +4830,70 @@ mod tests {
         assert_eq!(asked, expected, "{stdout}");
         assert_ne!(DEADLINE_METHODS, METHODS);
         assert!(stdout.contains("end of round"), "{stdout}");
+    }
+
+    /// In a daemon that writes its log directly, as one whose log thread
+    /// could not be started does, a panic on the deadline thread still
+    /// reaches the power-off with standard error a full pipe that nobody
+    /// reads. A log line in the hook would wait there for good.
+    #[test]
+    fn test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off() {
+        const NAME: &str =
+            "kill::tests::test_a_panic_on_the_deadline_thread_with_a_stuck_direct_log_powers_off";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .target(env_logger::Target::Pipe(Box::new(log_queue::writer())))
+                .init();
+            install_panic_hook(&ExitingPowerOff);
+            let deadline = Deadline::start(&PanickingPowerOff).unwrap();
+            mark_kill_started();
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(20));
+            println!("the deadline did not power off");
+            std::process::exit(0);
+        }
+
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        // Fill the pipe while it does not block, then make it block again.
+        let fd = stderr.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+        let chunk = [b'f'; 4096];
+        while (&stderr).write(&chunk).is_ok() {}
+        assert!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) } >= 0);
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the panic on the deadline thread did not reach the power-off");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert_eq!(status.code(), Some(POWERED_OFF), "{status:?}: {stdout}");
+        assert!(
+            stdout.contains("fake power-off: RebootPowerOff"),
+            "{stdout}"
+        );
     }
 
     /// With standard error a pipe that nobody reads and the log queue on, the
@@ -4383,6 +4931,7 @@ mod tests {
                 &ExitingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4426,6 +4975,137 @@ mod tests {
         let log = fs::read_to_string(dir.path().join("plugkill.log")).unwrap();
         assert!(log.contains("KILL: test violation"), "{log}");
     }
+
+    /// With standard error a pipe that nobody reads and the log queue on, a
+    /// kill command that writes more than a pipe holds to standard output and
+    /// to standard error ends by itself. With standard error inherited it
+    /// would wait in its write until killed at its limit.
+    #[test]
+    fn test_a_kill_command_with_a_stuck_log_ends_by_itself() {
+        const NAME: &str = "kill::tests::test_a_kill_command_with_a_stuck_log_ends_by_itself";
+        const LIMIT: Duration = Duration::from_secs(10);
+        if is_child(NAME) {
+            assert!(log_queue::switch());
+            let lines = format!("yes {} | head -n 2000", "x".repeat(100));
+            let argv = [
+                "sh".to_string(),
+                "-c".to_string(),
+                format!("{lines}; {lines} >&2"),
+            ];
+            let start = Instant::now();
+            execute_command(&argv, false, Limit::kill_after(LIMIT)).unwrap();
+            println!("took {} ms", start.elapsed().as_millis());
+            std::process::exit(0);
+        }
+
+        let (stuck, stderr) = std::io::pipe().unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_TEST, NAME)
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > LIMIT + Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the test child did not end");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stdout = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut stdout)
+            .unwrap();
+        drop(stuck);
+        assert!(status.success(), "{status:?}: {stdout}");
+        let took: u64 = stdout
+            .split("took ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(
+            Duration::from_millis(took) < LIMIT / 4,
+            "the command took {took} ms"
+        );
+    }
+
+    /// Counts every log record of the process.
+    struct CountingLog(AtomicUsize);
+
+    impl log::Log for CountingLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, _: &log::Record) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+        fn flush(&self) {}
+    }
+
+    static COUNTING_LOG: CountingLog = CountingLog(AtomicUsize::new(0));
+
+    /// Runs a stand-in for the power-off command the way the real one is run,
+    /// and fails every other method. Reports the log records of the process
+    /// at the end of the round and "powers off".
+    struct StandInCommandPowerOff;
+
+    impl PowerOff for StandInCommandPowerOff {
+        fn attempt(&self, method: PowerOffMethod) -> Result<(), String> {
+            if method != PowerOffMethod::Command {
+                return Err("fake failure".to_string());
+            }
+            let result = run_poweroff_command("sh", &["-c", "echo out; echo err >&2; exit 3"]);
+            println!("command: {result:?}");
+            result
+        }
+
+        fn pause(&self) {
+            // Time for the reader to pass the two lines on.
+            std::thread::sleep(Duration::from_millis(500));
+            log_queue::drain();
+            println!("log records: {}", COUNTING_LOG.0.load(Ordering::Relaxed));
+            std::process::exit(POWERED_OFF);
+        }
+    }
+
+    /// The deadline thread runs the power-off command with its output going
+    /// to the log, and neither that thread nor the reader of the output logs.
+    #[test]
+    fn test_the_deadline_thread_logs_nothing_and_its_command_output_reaches_the_log() {
+        const NAME: &str = "kill::tests::test_the_deadline_thread_logs_nothing_and_its_command_output_reaches_the_log";
+        if is_child(NAME) {
+            log::set_logger(&COUNTING_LOG).unwrap();
+            log::set_max_level(log::LevelFilter::Trace);
+            assert!(log_queue::switch());
+            let deadline = Deadline::start(&StandInCommandPowerOff).unwrap();
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
+            std::thread::sleep(Duration::from_secs(10));
+            println!("the deadline did not power off");
+            std::process::exit(0);
+        }
+
+        let out = run_child(NAME, None);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(POWERED_OFF), "child: {out:?}");
+        assert!(
+            stdout.contains("command: Err(\"sh exited with exit status: 3\")"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("log records: 0\n"), "{stdout}");
+        assert!(stderr.contains("out\nerr\n"), "{stderr}");
+    }
+
     /// The watchdog hold thread, started by `hold_watchdog_for_kill` after a
     /// refused hold, panics in its send, and the hook powers off while the
     /// kill thread is still busy. This also fails if the thread gets another
@@ -4523,11 +5203,12 @@ mod tests {
             ];
             let progress = Arc::new(AtomicUsize::new(0));
             let worker_progress = Arc::clone(&progress);
-            let left = shred_on_worker(&targets, &progress, None, move || {
+            let (left, why) = shred_on_worker(&targets, &progress, None, move || {
                 worker_progress.store(1, Ordering::SeqCst);
                 fake_destruction_step();
             })
             .unwrap();
+            report_unfinished(left, why);
             let left: Vec<_> = left.iter().map(|t| t.path().to_path_buf()).collect();
             println!("left to report: {left:?}");
             return;
@@ -4551,6 +5232,13 @@ mod tests {
             stderr.contains("the shredding thread ended early"),
             "{stderr}"
         );
+        assert!(
+            stderr.contains(
+                "the shredding thread ended before it finished /b, what is left of it stays on disk"
+            ),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("reached its stop time"), "{stderr}");
     }
 
     #[test]

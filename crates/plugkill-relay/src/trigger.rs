@@ -3,7 +3,7 @@ use plugkill_core::{ipc, log_queue};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,13 @@ const STARTUP_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The longest `status` answer read.
 const MAX_STATUS_LINE: u64 = 1 << 20;
+
+/// How long the power-off command may run before it is killed, as in the
+/// daemon.
+const POWEROFF_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for a killed power-off command to exit.
+const REAP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the daemon's answer to a `kill` command means.
 #[derive(Debug, PartialEq, Eq)]
@@ -188,22 +195,73 @@ fn status(socket_path: &Path, timeout: Duration) -> Result<serde_json::Value, St
 }
 
 /// Take the machine down without the daemon: reboot(2) first, then the power
-/// off command. Each failure is logged at error.
+/// off command, killed after [`POWEROFF_COMMAND_TIMEOUT`]. Each failure is
+/// logged at error.
 pub fn force_poweroff() {
+    #[cfg(target_os = "linux")]
+    let command: (&str, &[&str]) = ("poweroff", &["-f"]);
+    #[cfg(not(target_os = "linux"))]
+    let command: (&str, &[&str]) = ("shutdown", &["-p", "now"]);
+    force_poweroff_with(reboot_power_off, command, POWEROFF_COMMAND_TIMEOUT);
+}
+
+/// [`force_poweroff`] with reboot(2), the command and its limit given. The
+/// command gets `/dev/null` as standard input, and its output goes to the log.
+fn force_poweroff_with(
+    reboot: fn() -> std::io::Error,
+    (cmd, args): (&str, &[&str]),
+    limit: Duration,
+) {
     error!("powering off directly");
     log_queue::drain();
-    let e = reboot_power_off();
+    let e = reboot();
     error!("power-off: reboot(2) failed: {e}");
 
-    #[cfg(target_os = "linux")]
-    let (cmd, args): (&str, &[&str]) = ("poweroff", &["-f"]);
-    #[cfg(not(target_os = "linux"))]
-    let (cmd, args): (&str, &[&str]) = ("shutdown", &["-p", "now"]);
     error!("executing direct power off: {cmd} {args:?}");
-    match Command::new(cmd).args(args).status() {
-        Ok(s) if s.success() => info!("power-off: {cmd} finished"),
-        Ok(s) => error!("power-off: {cmd} failed: {s}"),
-        Err(e) => error!("power-off: cannot run {cmd}: {e}"),
+    let mut command = Command::new(cmd);
+    command.args(args).stdin(Stdio::null());
+    if let Err(e) = log_queue::log_child_output(&mut command) {
+        error!("the output of {cmd} goes to /dev/null, no thread to read it: {e}");
+    }
+    let spawned = command.spawn();
+    // With it go the relay's copies of the pipe the child writes to.
+    drop(command);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            error!("power-off: cannot run {cmd}: {e}");
+            return;
+        }
+    };
+    match wait_within(&mut child, limit) {
+        Ok(Some(s)) if s.success() => info!("power-off: {cmd} finished"),
+        Ok(Some(s)) => error!("power-off: {cmd} failed: {s}"),
+        Ok(None) => {
+            let _ = child.kill();
+            if let Ok(Some(_)) = wait_within(&mut child, REAP_TIMEOUT) {
+                error!("power-off: {cmd} ran past its limit of {limit:?} and was killed");
+            } else {
+                error!(
+                    "power-off: {cmd} ran past its limit of {limit:?} and has not exited after SIGKILL"
+                );
+            }
+        }
+        Err(e) => error!("power-off: cannot wait for {cmd}: {e}"),
+    }
+}
+
+/// Wait at most `limit` for `child` to exit. `None` when it still runs.
+fn wait_within(child: &mut Child, limit: Duration) -> std::io::Result<Option<ExitStatus>> {
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let left = limit.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -522,5 +580,49 @@ mod tests {
         assert!(warn_if_daemon_dry_run(&dry.path, false));
         assert!(!warn_if_daemon_dry_run(&dry.path, true));
         assert!(!warn_if_daemon_dry_run(&live.path, false));
+    }
+
+    /// `sh` running `sleep` stands in for the power-off command, and a failed
+    /// reboot(2) for the real one.
+    #[test]
+    fn a_power_off_command_that_hangs_is_killed_at_its_limit() {
+        assert_eq!(POWEROFF_COMMAND_TIMEOUT, Duration::from_secs(5));
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let start = Instant::now();
+        force_poweroff_with(
+            || std::io::Error::other("fake reboot"),
+            ("sh", &["-c", &script]),
+            Duration::from_millis(500),
+        );
+        let took = start.elapsed();
+        assert!(took >= Duration::from_millis(500), "{took:?}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // kill(0, 0) would ask about the test's own process group.
+        assert!(pid > 0, "{pid}");
+        // Killed and reaped: no process and no zombie has the pid any more.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
+    }
+
+    #[test]
+    fn wait_within_reports_the_exit_or_a_child_still_running() {
+        let mut quick = Command::new("true").spawn().unwrap();
+        let status = wait_within(&mut quick, Duration::from_secs(10)).unwrap();
+        assert!(status.is_some_and(|s| s.success()));
+
+        let mut slow = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(
+            wait_within(&mut slow, Duration::from_millis(100))
+                .unwrap()
+                .is_none()
+        );
+        slow.kill().unwrap();
+        slow.wait().unwrap();
     }
 }
