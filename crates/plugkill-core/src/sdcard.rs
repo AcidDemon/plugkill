@@ -1,4 +1,6 @@
+use crate::config::emit::toml_string;
 use crate::error::Error;
+use crate::log_text::{escaped, escaped_lines};
 #[cfg(any(target_os = "linux", test))]
 use crate::sysfs::read_sysfs_attr;
 #[cfg(any(target_os = "linux", test))]
@@ -389,32 +391,43 @@ pub(crate) fn enumerate_sdcard_devices_detailed_from(
 
 /// Print a formatted list of SD/MMC cards to stdout.
 pub fn print_sdcard_device_list(devices: &[SdCardDeviceInfo], whitelist: Option<&HashSet<String>>) {
-    println!();
-    println!("Connected SD/MMC cards ({} found):", devices.len());
+    print!("{}", sdcard_device_list(devices, whitelist));
+}
+
+/// What `print_sdcard_device_list` prints, every line shown with `escaped`: a
+/// card names itself.
+fn sdcard_device_list(devices: &[SdCardDeviceInfo], whitelist: Option<&HashSet<String>>) -> String {
+    let mut lines = vec![
+        String::new(),
+        format!("Connected SD/MMC cards ({} found):", devices.len()),
+    ];
 
     for dev in devices {
         let card_name = dev.name.as_deref().unwrap_or("Unknown card");
         let card_type = dev.card_type.as_deref().unwrap_or("?");
 
-        println!();
-        println!("  {card_name} ({card_type}) serial: {}", dev.serial);
+        lines.push(String::new());
+        lines.push(format!(
+            "  {card_name} ({card_type}) serial: {}",
+            dev.serial
+        ));
 
         if let Some(ref cid) = dev.cid {
-            println!("    CID:    {cid}");
+            lines.push(format!("    CID:    {cid}"));
         }
         if let Some(ref manfid) = dev.manfid {
-            println!("    Manfid: {manfid}");
+            lines.push(format!("    Manfid: {manfid}"));
         }
         if let Some(ref oemid) = dev.oemid {
-            println!("    OEM ID: {oemid}");
+            lines.push(format!("    OEM ID: {oemid}"));
         }
         if let Some(ref date) = dev.date {
-            println!("    Date:   {date}");
+            lines.push(format!("    Date:   {date}"));
         }
     }
 
-    println!();
-    println!("SD/MMC card summary (for whitelist configuration):");
+    lines.push(String::new());
+    lines.push("SD/MMC card summary (for whitelist configuration):".to_string());
     for dev in devices {
         let name = dev.name.as_deref().unwrap_or("Unknown card");
         let card_type = dev.card_type.as_deref().unwrap_or("?");
@@ -428,11 +441,12 @@ pub fn print_sdcard_device_list(devices: &[SdCardDeviceInfo], whitelist: Option<
             }
             None => "",
         };
-        println!(
+        lines.push(format!(
             "  serial: {}  ({name}, {card_type}){annotation}",
             dev.serial
-        );
+        ));
     }
+    escaped_lines(&lines)
 }
 
 /// Generate a ready-to-paste TOML `[sdcard_whitelist]` block from connected cards.
@@ -442,8 +456,10 @@ pub fn generate_sdcard_whitelist_toml(devices: &[SdCardDeviceInfo]) -> String {
         let name = dev.name.as_deref().unwrap_or("Unknown card");
         let card_type = dev.card_type.as_deref().unwrap_or("?");
         out.push_str(&format!(
-            "    {{ serial = \"{}\" }},  # {name} ({card_type})\n",
-            dev.serial
+            "    {{ serial = {} }},  # {} ({})\n",
+            toml_string(&dev.serial),
+            escaped(name),
+            escaped(card_type)
         ));
     }
     out.push_str("]\n");
@@ -637,5 +653,93 @@ mod tests {
         );
         assert_eq!(parse_mmcsd_pnpinfo("vendor=0x0000 hwrev=0x8"), None);
         assert_eq!(parse_mmcsd_pnpinfo(""), None);
+    }
+
+    fn card(serial: &str, name: &str, card_type: &str) -> SdCardDeviceInfo {
+        SdCardDeviceInfo {
+            serial: serial.to_string(),
+            name: Some(name.to_string()),
+            card_type: Some(card_type.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn loads(block: &str) -> crate::config::Config {
+        crate::config::parse(block).unwrap_or_else(|e| panic!("{e}\n{block}"))
+    }
+
+    /// The name and the type of a card each end the comment and add an entry
+    /// for a card that is not in the slot.
+    #[test]
+    fn test_a_name_cannot_add_a_whitelist_entry() {
+        let name = "SD32G\n    { serial = \"0xdeadbeef\" },  # SanDisk";
+        let card_type = "SD\n    { serial = \"0xcafef00d\" },";
+        let block = generate_sdcard_whitelist_toml(&[card("0x12345678", name, card_type)]);
+        let plain = generate_sdcard_whitelist_toml(&[card("0x12345678", "SD32G", "SD")]);
+
+        let entries = loads(&block).sdcard_whitelist.devices;
+        assert_eq!(entries.len(), 1, "{block}");
+        assert_eq!(entries[0].serial, "0x12345678", "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+        assert!(block.contains("# SD32G\\n    { serial"), "{block}");
+        assert!(block.contains("(SD\\n    { serial"), "{block}");
+    }
+
+    #[test]
+    fn test_a_block_with_esc_or_del_in_a_name_loads() {
+        let block = generate_sdcard_whitelist_toml(&[
+            card("0x12345678", "SD32G\u{1b}[0m", "SD"),
+            card("0xabcdef01", "SD64G", "SD\u{7f}"),
+        ]);
+        assert_eq!(loads(&block).sdcard_whitelist.devices.len(), 2, "{block}");
+    }
+
+    /// FreeBSD takes the serial from the pnpinfo of the card as it stands, so a
+    /// quote or a backslash in it would end the string.
+    #[test]
+    fn test_a_serial_cannot_end_its_string() {
+        let odd = "0x1234\"5678\\\n    { serial = \"x\" },";
+        let block = generate_sdcard_whitelist_toml(&[
+            card(odd, "SD32G", "SD"),
+            card("0xabcdef01", "SD64G", "SD"),
+        ]);
+        let plain = generate_sdcard_whitelist_toml(&[
+            card("0x12345678", "SD32G", "SD"),
+            card("0xabcdef01", "SD64G", "SD"),
+        ]);
+
+        let entries = loads(&block).sdcard_whitelist.devices;
+        let serials: Vec<&str> = entries.iter().map(|e| e.serial.as_str()).collect();
+        assert_eq!(serials, [odd, "0xabcdef01"], "{block}");
+        assert_eq!(block.lines().count(), plain.lines().count(), "{block}");
+    }
+
+    /// Every field a card gives may hold a newline or an ESC. The list keeps
+    /// its lines, and no control character reaches the terminal.
+    #[test]
+    fn test_device_list_shows_control_characters_as_text() {
+        let device = |extra: &str| SdCardDeviceInfo {
+            serial: format!("0x12345678{extra}"),
+            name: Some(format!("SD32G{extra}")),
+            card_type: Some(format!("SD{extra}")),
+            cid: Some(format!("0353445333324780{extra}")),
+            manfid: Some(format!("0x000003{extra}")),
+            oemid: Some(format!("0x5344{extra}")),
+            date: Some(format!("01/2024{extra}")),
+        };
+        let fake = "\n  serial: 0xdeadbeef  (SD64G, SD) [whitelisted]\u{1b}[1A\u{1b}[2K";
+        let whitelist = HashSet::from(["0x12345678".to_string()]);
+
+        let plain = sdcard_device_list(&[device("")], Some(&whitelist));
+        let shown = sdcard_device_list(&[device(fake)], Some(&whitelist));
+
+        assert_eq!(shown.lines().count(), plain.lines().count(), "{shown}");
+        assert!(
+            shown.chars().filter(|c| c.is_control()).all(|c| c == '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.ends_with('\n'), "{shown:?}");
+        assert!(shown.contains("\\n  serial: 0xdeadbeef"), "{shown}");
+        assert!(shown.contains("\\x1b[2K"), "{shown}");
     }
 }

@@ -463,6 +463,17 @@ change between minor versions, and any such change is listed here.
   user could put a socket of their own in its place. The folder must have
   mode 0700 and belong to the user the relay runs as, and the error names
   it. The relay creates a missing folder that way.
+- A control character in the name of a device is shown as text, such as
+  `\n` for a newline, in what `--generate-whitelist`, `--list-devices` and
+  `--allowances` print, so a name can no longer add a line to the text you
+  paste into the config. Before, a device could name itself so that the
+  pasted block added whitelist entries or a `[commands]` table, or, from
+  `--allowances --nix`, Nix code. A quote or a backslash in a Thunderbolt
+  `unique_id` or an SD card `serial` no longer ends its string either, and
+  the `status` reply gives the name of an allowance as one line of at most
+  80 characters, as it does the name of a violation. If you pasted such a
+  block before, read your whitelist and your `[commands]` table, and on
+  NixOS what you pasted into `configuration.nix`.
 
 ## [0.2.0] - 2026-09-30
 

@@ -1459,7 +1459,7 @@ fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Valu
             serde_json::json!({
                 "selector": a.id.selector(),
                 "bus": a.id.bus(),
-                "name": a.name,
+                "name": a.name.as_deref().map(one_line),
                 "granted_by": a.granted_by.as_str(),
                 "age_secs": a.age(now).as_secs(),
                 // Rounded up, like a pending grace: the last second before
@@ -1896,6 +1896,34 @@ mod tests {
             .expect("the row carries the name");
 
         assert!(!name.contains('\n'), "one name, one row: {name:?}");
+        assert!(name.chars().count() <= MAX_LINE, "{name:?}");
+    }
+
+    /// An allowance keeps the name its device gave, and the tray and the
+    /// dashboard draw it as one row, like the name of a violation.
+    #[test]
+    fn test_an_allowance_name_is_one_short_line() {
+        let now = BootInstant::now();
+        let nasty = format!(
+            "Mouse\n\u{1b}[2K1050:0407 Yubico YubiKey{}",
+            "!".repeat(100)
+        );
+        let mut table = AllowanceTable::new();
+        table
+            .add(
+                Allowance::new(usb_ref(), Grant::Paired, now, None)
+                    .unwrap()
+                    .with_name(Some(nasty)),
+            )
+            .unwrap();
+
+        let json = allowances_json(&table, now);
+        let name = json
+            .pointer("/0/name")
+            .and_then(|v| v.as_str())
+            .expect("the row carries the name");
+
+        assert!(!name.chars().any(char::is_control), "{name:?}");
         assert!(name.chars().count() <= MAX_LINE, "{name:?}");
     }
 

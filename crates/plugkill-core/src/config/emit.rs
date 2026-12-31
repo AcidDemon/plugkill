@@ -12,6 +12,7 @@
 
 use super::Config;
 use crate::error::Error;
+use std::fmt::Write as _;
 use toml::Value;
 
 /// Emit the config as TOML that `config::parse` accepts.
@@ -131,7 +132,7 @@ fn nix_key(key: &str) -> String {
 
 /// Quote a Nix string. `$` is escaped everywhere, which is valid Nix and saves
 /// looking ahead for the `${` that starts an interpolation.
-fn nix_string(s: &str) -> String {
+pub(crate) fn nix_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -142,6 +143,31 @@ fn nix_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Quote a TOML basic string, always on one line: `toml::Value` writes a
+/// string that holds a newline over several, and a whitelist block has one
+/// entry per line. Every control character is escaped, so none reaches the
+/// terminal either.
+pub(crate) fn toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            // Writing to a String cannot fail.
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
             _ => out.push(c),
         }
     }
@@ -382,6 +408,21 @@ mod tests {
             !nix.replace("\\$", "").contains("${"),
             "interpolation left open:\n{nix}"
         );
+    }
+
+    /// Whatever the value holds, it stays on one line, and the loader reads
+    /// back the value that was put in.
+    #[test]
+    fn toml_string_is_one_line_and_reads_back() {
+        let low: String = (0..=0xa0).filter_map(char::from_u32).collect();
+        for value in ["0000:01:00.0", "a\"b\\c\nd", "${HOME}'''\"\"\"", &low] {
+            let quoted = toml_string(value);
+            assert!(!quoted.chars().any(char::is_control), "{quoted:?}");
+            let table: toml::Table = toml::from_str(&format!("v = {quoted}\n"))
+                .unwrap_or_else(|e| panic!("{quoted:?} does not parse: {e}"));
+            assert_eq!(table["v"].as_str(), Some(value), "{quoted:?}");
+        }
+        assert_eq!(toml_string("1d6b"), "\"1d6b\"");
     }
 
     #[test]
