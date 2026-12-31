@@ -2130,6 +2130,25 @@ mod tests {
         assert_eq!(st.network_down_held, None);
     }
 
+    /// A write records the boot clock's lead at that moment. Each bound reads
+    /// the boot clock on one side of the save and the monotonic clock on the
+    /// other, so the delay inside a reading cannot push the write outside.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_write_records_the_lead_of_the_boot_clock() {
+        let before = SleepClocks::now();
+        let (_, saved) = loaded_after_save(|_| {});
+        let after = SleepClocks::now();
+        let lowest = (before.awake + before.slept).saturating_sub(after.awake);
+        let highest = after.awake + after.slept - before.awake;
+        let written = saved.slept_at_write;
+        assert!(written > Duration::ZERO, "the boot clock is read last");
+        assert!(
+            (lowest..=highest).contains(&written),
+            "{written:?} not in {lowest:?}..={highest:?}"
+        );
+    }
+
     /// The mark of a network grace goes into the file with its suspend and
     /// the readings of that suspend, and comes back from it. A sleep since
     /// the write does not end it here: the poll loop does that.

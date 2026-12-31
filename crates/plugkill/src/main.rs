@@ -5005,6 +5005,21 @@ mod tests {
         assert!(!wake.take_going_to_sleep());
     }
 
+    /// A start that took over a marked network grace is no going-to-sleep
+    /// for power and lid, and its suspend keeps its number and runs on.
+    #[test]
+    fn test_a_resuming_wake_is_no_going_to_sleep_and_keeps_its_suspend() {
+        let wake = PollWake::resuming(3, Some(signalled(5, 0)));
+        assert!(!wake.take_going_to_sleep());
+        assert_eq!(
+            wake.suspends(at(6, 0)),
+            Suspends {
+                count: 3,
+                running: Some(signalled(5, 0)),
+            }
+        );
+    }
+
     /// Clock readings: `awake` seconds on the monotonic clock, and the boot
     /// clock `slept` seconds ahead of it.
     fn at(awake: u64, slept: u64) -> SleepClocks {
@@ -9251,6 +9266,29 @@ mod tests {
             due
         )));
         assert!(lid_at(&fx, due).is_some());
+    }
+
+    /// After a sleep while the daemon was down, a saved lid grace fires
+    /// though the lid reads open at the first check, since it ran out during
+    /// the sleep. Without that sleep, an open lid ends the grace.
+    #[test]
+    fn test_a_saved_lid_grace_fires_on_an_open_lid_only_after_a_sleep_while_down() {
+        let t0 = BootInstant::now();
+        for (slept, fires) in [(3600, true), (0, false)] {
+            let rig = Restarts::new();
+            rig.crash_after(|st| st.lid_close_at = Some(t0));
+            let (fx, _) = rig.start(rig.at(10, slept));
+            let fired = check_lid_violation_with(
+                || LidState::Open,
+                &fx.0,
+                &fx.1,
+                &fx.2,
+                move || after(t0, 10),
+                false,
+            );
+            assert_eq!(fired.is_some(), fires, "{slept}s of sleep");
+            assert_eq!(fx.2.lock().unwrap().lid_close_at, None, "{slept}s of sleep");
+        }
     }
 
     /// A marked grace and a sleep while the daemon was down: the suspend is
