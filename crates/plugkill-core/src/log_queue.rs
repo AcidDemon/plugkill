@@ -46,8 +46,21 @@ const MAX_LINE: usize = 8192;
 /// The end of a line the log cuts at [`MAX_LINE`] bytes, newline included.
 const CUT_MARK: &[u8] = b" [cut]\n";
 
-/// What a cut line keeps before [`CUT_MARK`].
+/// The most a cut line keeps before [`CUT_MARK`].
 const CUT_KEEP: usize = MAX_LINE - CUT_MARK.len();
+
+/// How many bytes of `line` a cut keeps before [`CUT_MARK`]: [`CUT_KEEP`], or
+/// up to three fewer, so that the kept part ends with a whole character.
+fn cut_keep(line: &[u8]) -> usize {
+    let mut keep = CUT_KEEP;
+    for _ in 0..3 {
+        match line.get(keep) {
+            Some(byte) if byte & 0xC0 == 0x80 => keep = keep.saturating_sub(1),
+            _ => break,
+        }
+    }
+    keep
+}
 
 /// A line of a child is taken only while fewer lines than this wait in the
 /// queue: half of it, so that a child that writes without end leaves the
@@ -369,7 +382,7 @@ impl LogQueue {
     }
 
     fn queue(&self, running: &Running, buf: &[u8]) {
-        let line = match buf.get(..CUT_KEEP) {
+        let line = match buf.get(..cut_keep(buf)) {
             Some(head) if buf.len() > MAX_LINE => {
                 let mut line = Vec::with_capacity(MAX_LINE);
                 line.extend_from_slice(head);
@@ -406,7 +419,8 @@ fn show_child_line(raw: &[u8], out: &mut Vec<u8>) {
     if out.len() < MAX_LINE {
         out.push(b'\n');
     } else {
-        out.truncate(CUT_KEEP);
+        let keep = cut_keep(out);
+        out.truncate(keep);
         out.extend_from_slice(CUT_MARK);
     }
 }
@@ -944,6 +958,43 @@ mod tests {
     }
 
     #[test]
+    fn test_a_long_line_is_cut_after_a_whole_character() {
+        // A character and how many of its bytes lie before the cut.
+        let across = [
+            ('\u{e9}', 1),
+            ('\u{20ac}', 1),
+            ('\u{20ac}', 2),
+            ('\u{10348}', 1),
+            ('\u{10348}', 2),
+            ('\u{10348}', 3),
+        ];
+        let (queue, reader) = pipe_queue();
+        assert!(queue.switch_with(spawn_named));
+        let writer = shared(queue);
+        for (c, k) in across {
+            let tail = c.to_string().repeat(MAX_LINE / c.len_utf8());
+            log(writer, &format!("{}{tail}\n", "a".repeat(CUT_KEEP - k)));
+        }
+        // A character that ends exactly at the cut.
+        let tail = "\u{e9}".repeat(MAX_LINE / 2);
+        log(writer, &format!("{}{tail}\n", "a".repeat(CUT_KEEP - 2)));
+        let lines = read_lines(reader, across.len() + 1);
+        assert!(queue.drain());
+
+        let last = String::from_utf8(lines[across.len()].clone()).unwrap();
+        assert_eq!(last.len(), MAX_LINE);
+        assert_eq!(last, format!("{}\u{e9} [cut]\n", "a".repeat(CUT_KEEP - 2)));
+        for (line, (c, k)) in lines.iter().zip(across) {
+            let line = String::from_utf8(line.clone()).unwrap_or_else(|e| panic!("{c:?} {k}: {e}"));
+            assert_eq!(
+                line,
+                format!("{} [cut]\n", "a".repeat(CUT_KEEP - k)),
+                "{c:?} {k}"
+            );
+        }
+    }
+
+    #[test]
     fn test_a_line_for_an_ended_log_thread_is_counted_and_not_written() {
         let (queue, reader) = pipe_queue();
         assert!(queue.switch_with(|body| {
@@ -1202,6 +1253,45 @@ mod tests {
                 queue.accepted.load(Ordering::Relaxed),
                 u64::from(switched) * 2
             );
+
+            // An ESC byte is four bytes once shown. A line of exactly
+            // MAX_LINE bytes is cut, one of a byte fewer is whole.
+            let (edge_queue, edge_reader) = pipe_queue();
+            if switched {
+                assert!(edge_queue.switch_with(spawn_named));
+            }
+            let mut input = vec![0x1b; MAX_LINE / 4];
+            input.push(b'\n');
+            input.extend(std::iter::repeat_n(0x1b, MAX_LINE / 4 - 1));
+            input.extend_from_slice(b"abc\n");
+            let lines = cat_lines(edge_queue, edge_reader, input);
+            assert_eq!(lines[0].len(), MAX_LINE, "switched {switched}");
+            assert!(lines[0].ends_with(CUT_MARK), "switched {switched}");
+            let mut whole = b"\\x1b".repeat(MAX_LINE / 4 - 1);
+            whole.extend_from_slice(b"abc\n");
+            assert_eq!(whole.len(), MAX_LINE);
+            assert_eq!(lines[1], whole, "switched {switched}");
+        }
+    }
+
+    #[test]
+    fn test_a_child_line_cut_once_shown_ends_with_a_whole_character() {
+        for switched in [false, true] {
+            let (queue, reader) = pipe_queue();
+            if switched {
+                assert!(queue.switch_with(spawn_named));
+            }
+            // Shown, the ESC bytes are 4,000 bytes, so a character starts at
+            // byte 8,184 and lies across the cut.
+            let mut input = vec![0x1b; 1000];
+            input.extend_from_slice("\u{e9}".repeat(2100).as_bytes());
+            input.push(b'\n');
+            let lines = cat_lines(queue, reader, input);
+            let line = String::from_utf8(lines[0].clone())
+                .unwrap_or_else(|e| panic!("switched {switched}: {e}"));
+            let kept = format!("{}{}", "\\x1b".repeat(1000), "\u{e9}".repeat(2092));
+            assert_eq!(line, format!("{kept} [cut]\n"), "switched {switched}");
+            assert_eq!(line.len(), 8191);
         }
     }
 
