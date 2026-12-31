@@ -5743,7 +5743,7 @@ mod tests {
             },
         )
         .expect("a try");
-        assert_eq!(line.level, log::Level::Warn);
+        assert_eq!(line.level, FIRST_FAILED_INHIBITOR_LEVEL);
         assert!(inhibitor.is_none());
 
         retry_sleep_inhibitor(
@@ -11081,6 +11081,17 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    const FAILED_INHIBITOR_TEXT: &str =
+        "failed to acquire sleep inhibitor; lid close may not be detected before suspend";
+    #[cfg(target_os = "freebsd")]
+    const FAILED_INHIBITOR_TEXT: &str = "no sleep inhibitor on FreeBSD; set hw.acpi.lid_switch_state=NONE so lid close is seen before suspend";
+
+    #[cfg(target_os = "linux")]
+    const FIRST_FAILED_INHIBITOR_LEVEL: log::Level = log::Level::Warn;
+    #[cfg(target_os = "freebsd")]
+    const FIRST_FAILED_INHIBITOR_LEVEL: log::Level = log::Level::Info;
+
     /// A disarmed pass with lid watching on, a stand-in for logind and a
     /// monotonic clock the test sets. A disarmed pass runs no checks, so no
     /// test here reaches the real logind.
@@ -11201,11 +11212,8 @@ mod tests {
         );
         assert!(inhibitor.is_none());
         let line = line.expect("a failed try logs");
-        assert_eq!(line.level, log::Level::Warn);
-        assert_eq!(
-            line.text,
-            "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
-        );
+        assert_eq!(line.level, FIRST_FAILED_INHIBITOR_LEVEL);
+        assert_eq!(line.text, FAILED_INHIBITOR_TEXT);
         assert_eq!(rig.calls(), 1);
 
         let t = rig.at(29);
@@ -11314,11 +11322,8 @@ mod tests {
             || None,
         )
         .expect("a failed try");
-        assert_eq!(first.level, log::Level::Warn);
-        assert_eq!(
-            first.text,
-            "failed to acquire sleep inhibitor; lid close may not be detected before suspend"
-        );
+        assert_eq!(first.level, FIRST_FAILED_INHIBITOR_LEVEL);
+        assert_eq!(first.text, FAILED_INHIBITOR_TEXT);
 
         let second = retry_sleep_inhibitor(
             &mut inhibitor,
@@ -11379,7 +11384,10 @@ mod tests {
             || events.borrow_mut().push("warn"),
         );
         assert!(inhibitor.is_none());
-        assert_eq!(line.expect("a failed try logs").level, log::Level::Warn);
+        assert_eq!(
+            line.expect("a failed try logs").level,
+            FIRST_FAILED_INHIBITOR_LEVEL
+        );
         assert_eq!(events.into_inner(), ["take", "warn"]);
     }
 
