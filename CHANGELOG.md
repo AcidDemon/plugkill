@@ -421,7 +421,9 @@ change between minor versions, and any such change is listed here.
   digits as the same device, such as `pci:0000:0A:00.0` for
   `0000:0a:00.0`. Before, it answered that no allowance existed for it. It
   also refuses a function of 8 to f, which no device has; before, such a
-  selector was accepted and matched nothing.
+  selector was accepted and matched nothing. A FreeBSD selector whose `pci`
+  is typed with capital letters, such as `pci:PCI0:1:0:0`, is read as
+  `pci0:1:0:0`; before, it was refused as "not a PCI selector".
 - plugkill-relay exits with an error when its UDP listener cannot bind or
   stops, and when its notify socket stops, so that the service manager can
   restart it. Before, a failed bind ended only the listener, and the relay
