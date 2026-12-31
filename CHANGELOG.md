@@ -61,6 +61,16 @@ change between minor versions, and any such change is listed here.
   compares against the saved baselines, so that change is a violation.
   Allowances, a pairing window, disarm, the mode and a running grace
   period carry over a crash too. On FreeBSD the display baseline does not.
+- A kill goes on at the next start when the daemon dies during it, by
+  SIGKILL or by a crash that is not a panic, whatever the config and the
+  command line say now. Its deadline counts from the recorded start, and
+  the machine powers off at once when that has passed, when the config
+  does not load, or at the fourth start in a row that goes on with the
+  kill. `kill -9` alone no longer stops the rest of a kill; the README
+  says how root calls one off. A kill from a relay peer that the daemon
+  has accepted also goes on at the next start, and now runs also when
+  learning mode is switched on, or a reload switches dry run on, before
+  the next poll.
 - The allowance table holds at most 256 allowances. `--allow-last` refuses
   the 257th, `--pair` opens no window while the table is full, and a
   window still open when it fills admits nothing.

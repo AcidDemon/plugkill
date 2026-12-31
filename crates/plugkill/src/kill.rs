@@ -87,6 +87,31 @@ fn mark_kill_started() {
     let _ = KILL_THREAD.set(std::thread::current().id());
 }
 
+/// Where a kill sequence takes its start from, and how it leaves the record
+/// that a later start goes on from.
+pub(crate) struct KillStart<'a> {
+    /// The start the start record holds already. The sequence counts its
+    /// deadline from it, and runs as a real kill whatever the config says.
+    pub(crate) recorded: Option<BootInstant>,
+    /// Writes "kill started" with its start and reason into the start record.
+    /// Must return at once: the kill does not wait for the write.
+    pub(crate) record: &'a dyn Fn(BootInstant, &str),
+}
+
+impl KillStart<'static> {
+    /// A kill that nothing has recorded yet, and that records nothing.
+    #[cfg(test)]
+    pub(crate) fn unrecorded() -> Self {
+        Self {
+            recorded: None,
+            record: &no_record,
+        }
+    }
+}
+
+/// The `record` of a kill whose record is written already.
+pub(crate) fn no_record(_: BootInstant, _: &str) {}
+
 /// Execute the full kill sequence. Outside dry_run this function does not
 /// return: it ends in [`power_off`], which keeps trying until the machine is
 /// off.
@@ -96,8 +121,9 @@ fn mark_kill_started() {
 /// [`SystemPowerOff`] everywhere but in tests. `block_sleep` asks for a
 /// logind block inhibitor and must return at once; outside tests it is
 /// [`block_sleep_in_background`]. `deadline` is armed with
-/// `destruction.deadline_secs` before anything else happens, and `None` only
-/// when its thread could not be started.
+/// `destruction.deadline_secs` from the start before anything else happens,
+/// and `None` only when its thread could not be started. The start is the
+/// recorded one of `start`, or else now.
 pub(crate) fn execute_kill_sequence(
     config: &Config,
     config_path: &Path,
@@ -105,21 +131,30 @@ pub(crate) fn execute_kill_sequence(
     power: &dyn PowerOff,
     block_sleep: &dyn Fn(),
     deadline: Option<&Deadline>,
+    start: KillStart<'_>,
 ) {
-    let dry_run = config.general.dry_run;
+    let dry_run = config.general.dry_run && start.recorded.is_none();
     let deadline_secs = config.destruction.deadline_secs;
     let mut armed = false;
+    let now = BootInstant::now();
+    let started = start.recorded.unwrap_or(now);
 
     if !dry_run {
         mark_kill_started();
         if deadline_secs > 0
             && let Some(deadline) = deadline
         {
-            armed = deadline.arm(Duration::from_secs(deadline_secs));
+            armed = deadline.arm(started, Duration::from_secs(deadline_secs));
         }
     }
-    let shred_for = (deadline_secs > 0).then(|| Duration::from_secs(deadline_secs) / 2);
-    let stop = shred_for.and_then(|d| BootInstant::now().checked_add(d));
+    // Half of the time left before the deadline, so the steps after the
+    // shredding get the other half. A kill that goes on from its record has
+    // less time left than a new one.
+    let shred_for = (deadline_secs > 0)
+        .then(|| started.checked_add(Duration::from_secs(deadline_secs)))
+        .flatten()
+        .map(|end| end.saturating_duration_since(now) / 2);
+    let stop = shred_for.and_then(|d| now.checked_add(d));
 
     if !dry_run {
         // Helper threads were started with every signal blocked, so once this
@@ -128,15 +163,23 @@ pub(crate) fn execute_kill_sequence(
             error!("cannot block signals for the kill sequence: {e}");
         }
 
+        (start.record)(started, reason);
         block_sleep();
     }
 
-    notify_relay(config, reason);
+    notify_relay(config, dry_run, reason);
 
     if dry_run {
         info!("KILL SEQUENCE INITIATED: {reason}");
     } else {
         error!("KILL SEQUENCE INITIATED: {reason}");
+    }
+
+    if let Some(at) = start.recorded {
+        info!(
+            "the kill goes on from its recorded start, {}s ago",
+            BootInstant::now().saturating_duration_since(at).as_secs()
+        );
     }
 
     match (dry_run, deadline_secs, armed) {
@@ -154,7 +197,7 @@ pub(crate) fn execute_kill_sequence(
     match (dry_run, stop.and(shred_for)) {
         (true, Some(d)) => info!("[DRY RUN] would stop the shredding {d:?} after the start"),
         (true, None) => info!("[DRY RUN] the shredding would have no stop time"),
-        (false, Some(d)) => info!("the shredding stops {d:?} after the start"),
+        (false, Some(d)) => info!("the shredding stops in {d:?}"),
         (false, None) => info!("the shredding has no stop time"),
     }
 
@@ -244,11 +287,11 @@ impl Deadline {
         })
     }
 
-    /// Power off `after` from now. Takes no lock. A deadline once armed stays
-    /// armed, and a second call does not move it. False when `after` is too
-    /// long for the clock.
-    fn arm(&self, after: Duration) -> bool {
-        let Some(at) = BootInstant::now().checked_add(after) else {
+    /// Power off `after` from `start`. Takes no lock. A deadline once armed
+    /// stays armed, and a second call does not move it. False when `after` is
+    /// too long for the clock.
+    fn arm(&self, start: BootInstant, after: Duration) -> bool {
+        let Some(at) = start.checked_add(after) else {
             return false;
         };
         let _ = self.due.set(at);
@@ -259,6 +302,13 @@ impl Deadline {
     #[cfg(test)]
     pub(crate) fn is_armed(&self) -> bool {
         self.due.get().is_some()
+    }
+
+    /// When the deadline powers off once armed, for a test to read while the
+    /// sequence runs.
+    #[cfg(test)]
+    pub(crate) fn due(&self) -> Arc<OnceLock<BootInstant>> {
+        Arc::clone(&self.due)
     }
 }
 
@@ -329,16 +379,11 @@ pub(crate) fn block_sleep_in_background<T: 'static>(
 /// Tell plugkill-relay that a kill is starting, so the peers hear of it before
 /// this machine powers off. Costs at most `NOTIFY_BUDGET`, and the kill goes
 /// on whatever the relay answers.
-fn notify_relay(config: &Config, reason: &str) {
+fn notify_relay(config: &Config, dry_run: bool, reason: &str) {
     let Some(socket) = &config.general.relay_socket else {
         return;
     };
-    match relay_notify::notify_kill(
-        socket,
-        reason,
-        config.general.dry_run,
-        relay_notify::NOTIFY_BUDGET,
-    ) {
+    match relay_notify::notify_kill(socket, reason, dry_run, relay_notify::NOTIFY_BUDGET) {
         Ok(answer @ relay_notify::Answer::NotSent) => {
             error!("plugkill-relay sent no KILL to any peer, going on without it: {answer}")
         }
@@ -2846,6 +2891,7 @@ mod tests {
                 &NoPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             return;
         }
@@ -3554,6 +3600,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         let (notice, log_written_yet) = relay.join().unwrap().expect("no notice reached the relay");
@@ -3584,6 +3631,7 @@ mod tests {
             &NeverPowerOff,
             &|| (),
             None,
+            KillStart::unrecorded(),
         );
 
         assert!(start.elapsed() < relay_notify::NOTIFY_BUDGET);
@@ -3837,6 +3885,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3897,6 +3946,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| checking_sleep_block(&key),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3948,6 +3998,7 @@ mod tests {
                 &CheckingPowerOff,
                 &|| fs::write(&marker, b"ran").unwrap(),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -3999,6 +4050,7 @@ mod tests {
             &NoPowerOff,
             &|| asked.set(asked.get() + 1),
             None,
+            KillStart::unrecorded(),
         );
         assert_eq!(asked.get(), 0);
     }
@@ -4055,6 +4107,7 @@ mod tests {
                     )
                 },
                 Some(&deadline),
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4109,6 +4162,7 @@ mod tests {
             &NoPowerOff,
             &|| (),
             Some(&deadline),
+            KillStart::unrecorded(),
         );
         assert!(!deadline.is_armed());
         std::thread::sleep(Duration::from_millis(1500));
@@ -4255,6 +4309,7 @@ mod tests {
                     println!("the other thread panicked: {}", other.join().is_err());
                 },
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
@@ -4286,7 +4341,7 @@ mod tests {
             install_panic_hook(&KillThreadPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4328,7 +4383,7 @@ mod tests {
             install_panic_hook(&RecordingPowerOff);
             let deadline = Deadline::start(&PanickingPowerOff).unwrap();
             mark_kill_started();
-            assert!(deadline.arm(Duration::ZERO));
+            assert!(deadline.arm(BootInstant::now(), Duration::ZERO));
             std::thread::sleep(Duration::from_secs(10));
             println!("the kill thread is still running");
             std::process::exit(0);
@@ -4383,6 +4438,7 @@ mod tests {
                 &ExitingPowerOff,
                 &|| (),
                 None,
+                KillStart::unrecorded(),
             );
             unreachable!();
         }
