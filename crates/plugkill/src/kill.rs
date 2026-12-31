@@ -433,7 +433,7 @@ fn shred_targets_until(targets: &[Target], dry_run: bool, stop: Option<BootInsta
         shred_and_report(&owned, false, &mut ShredBudget::new(stop), &worker_progress);
     };
     match shred_on_worker(targets, &progress, stop, work) {
-        Ok(left) => report_unfinished(left),
+        Ok((left, why)) => report_unfinished(left, why),
         Err(e) => {
             error!("cannot start a thread for the shredding, shredding on this thread: {e}");
             shred_and_report(targets, false, &mut ShredBudget::new(stop), &progress);
@@ -449,21 +449,21 @@ fn shred_and_report(
     progress: &AtomicUsize,
 ) {
     if let Some(from) = shred_targets(targets, dry_run, budget, progress) {
-        report_unfinished(&targets[from..]);
+        report_unfinished(&targets[from..], Unfinished::StopTime);
     }
 }
 
 /// Start `work`, which shreds `targets` and counts them in `progress`, on a
 /// new thread, and wait for it until `stop`. It inherits the signal mask of
 /// the caller. Returns the targets the worker has neither finished nor
-/// reported, for the caller to report. An error means the thread did not
-/// start and `work` did not run.
+/// reported, for the caller to report, and why they were not finished. An
+/// error means the thread did not start and `work` did not run.
 fn shred_on_worker<'t>(
     targets: &'t [Target],
     progress: &AtomicUsize,
     stop: Option<BootInstant>,
     work: impl FnOnce() + Send + 'static,
-) -> io::Result<&'t [Target]> {
+) -> io::Result<(&'t [Target], Unfinished)> {
     let (done, answered) = mpsc::channel();
     std::thread::Builder::new()
         .name("plugkill-shred".into())
@@ -471,18 +471,20 @@ fn shred_on_worker<'t>(
             work();
             let _ = done.send(());
         })?;
-    match wait_until(&answered, stop) {
-        Ok(()) => {}
+    let why = match wait_until(&answered, stop) {
+        Ok(()) => Unfinished::StopTime,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("the shredding has not ended at its stop time, going on without waiting for it")
+            warn!("the shredding has not ended at its stop time, going on without waiting for it");
+            Unfinished::StopTime
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            warn!("the shredding thread ended early, going on without it")
+            warn!("the shredding thread ended early, going on without it");
+            Unfinished::ThreadEnded
         }
-    }
+    };
     match progress.swap(REPORTED, Ordering::SeqCst) {
-        REPORTED => Ok(&[]),
-        from => Ok(&targets[from.min(targets.len())..]),
+        REPORTED => Ok((&[], why)),
+        from => Ok((&targets[from.min(targets.len())..], why)),
     }
 }
 
@@ -546,13 +548,25 @@ fn shred_targets(
     None
 }
 
+/// Why the shredding did not finish a target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unfinished {
+    StopTime,
+    ThreadEnded,
+}
+
 /// Log one line for each target the shredding did not finish.
-fn report_unfinished(targets: &[Target]) {
+fn report_unfinished(targets: &[Target], why: Unfinished) {
     for target in targets {
-        error!(
-            "the shredding reached its stop time before it finished {}, what is left of it stays on disk",
-            target.path().display()
-        );
+        let path = target.path().display();
+        match why {
+            Unfinished::StopTime => error!(
+                "the shredding reached its stop time before it finished {path}, what is left of it stays on disk"
+            ),
+            Unfinished::ThreadEnded => error!(
+                "the shredding thread ended before it finished {path}, what is left of it stays on disk"
+            ),
+        }
     }
 }
 
@@ -603,7 +617,14 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
     }
 
     if dry_run {
-        info!("[DRY RUN] would shred file: {}", path.display());
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            info!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                path.display()
+            );
+        } else {
+            info!("[DRY RUN] would shred file: {}", path.display());
+        }
         return Ok(());
     }
 
@@ -617,17 +638,8 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
         ))
     })?;
 
-    // A symlink is removed, never followed: the target is not what the config
-    // named for destruction.
     if file_type(&st) == libc::S_IFLNK {
-        warn!(
-            "refusing to shred symlink {} (would follow to target)",
-            path.display()
-        );
-        // Remove the symlink itself but don't shred the target
-        fs::remove_file(path)
-            .map_err(|e| Error::Kill(format!("cannot remove symlink {}: {e}", path.display())))?;
-        return Ok(());
+        return remove_symlink(path);
     }
 
     // Opening a FIFO blocks until a reader appears, and writing to a device
@@ -653,6 +665,17 @@ fn shred_file(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<()
 
     debug!("shredded and removed: {}", path.display());
     Ok(())
+}
+
+/// Remove the configured path `path`, a symlink, without following it: the
+/// target is not what the config named for destruction.
+fn remove_symlink(path: &Path) -> Result<(), Error> {
+    warn!(
+        "refusing to shred symlink {} (would follow to target)",
+        path.display()
+    );
+    fs::remove_file(path)
+        .map_err(|e| Error::Kill(format!("cannot remove symlink {}: {e}", path.display())))
 }
 
 /// Open `path`, relative to the directory `dir` if given, for writing without
@@ -870,8 +893,7 @@ fn overwrite_open_file(
 
 /// Recursively shred all files in a directory, then remove the directory tree.
 ///
-/// If `path` itself is a symlink to a directory, the target is resolved once
-/// and walked. Below that, symlinks are removed and never followed.
+/// Symlinks are removed and never followed, `path` itself included.
 fn shred_directory(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Result<(), Error> {
     if !path.is_absolute() {
         return Err(Error::Kill(format!(
@@ -880,24 +902,24 @@ fn shred_directory(path: &Path, dry_run: bool, budget: &mut ShredBudget) -> Resu
         )));
     }
 
+    let kind = fs::symlink_metadata(path).map(|m| m.file_type());
     if dry_run {
-        info!("[DRY RUN] would shred directory: {}", path.display());
+        if kind.is_ok_and(|t| t.is_symlink()) {
+            info!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                path.display()
+            );
+        } else {
+            info!("[DRY RUN] would shred directory: {}", path.display());
+        }
         return Ok(());
     }
 
     debug!("shredding directory: {}", path.display());
 
-    let dir = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => match fs::canonicalize(path) {
-            Ok(target) => target,
-            Err(_) => return Ok(()),
-        },
-        Ok(_) => path.to_path_buf(),
-        Err(_) => return Ok(()),
-    };
-
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => shred_tree(&dir, budget),
+    match kind {
+        Ok(t) if t.is_symlink() => remove_symlink(path),
+        Ok(t) if t.is_dir() => shred_tree(path, budget),
         _ => Ok(()),
     }
 }
@@ -911,16 +933,17 @@ struct Level {
     path: PathBuf,
 }
 
-/// Open the configured folder `path` as the first level of the walk.
+/// Open the configured folder `path` as the first level of the walk. Fails if
+/// `path` is a symlink.
 fn open_folder(path: &Path) -> Result<Level, Error> {
-    let dir =
-        Dir::open(path, OFlag::O_DIRECTORY | OFlag::O_CLOEXEC, Mode::empty()).map_err(|e| {
-            Error::Kill(format!(
-                "cannot read directory {}: {}",
-                path.display(),
-                io::Error::from(e)
-            ))
-        })?;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = Dir::open(path, flags, Mode::empty()).map_err(|e| {
+        Error::Kill(format!(
+            "cannot read directory {}: {}",
+            path.display(),
+            io::Error::from(e)
+        ))
+    })?;
     Ok(Level {
         entries: dir.into_iter(),
         name: CString::default(),
@@ -934,7 +957,17 @@ fn open_folder(path: &Path) -> Result<Level, Error> {
 /// directory and the entry name, so an entry that is replaced by a symlink
 /// while the walk runs cannot lead it out of the folder.
 fn shred_tree(path: &Path, budget: &mut ShredBudget) -> Result<(), Error> {
-    let mut levels = vec![open_folder(path)?];
+    let first = match open_folder(path) {
+        Ok(level) => level,
+        // Replaced by a symlink since the caller looked at it.
+        Err(e) => {
+            return match fs::symlink_metadata(path) {
+                Ok(m) if m.file_type().is_symlink() => remove_symlink(path),
+                _ => Err(e),
+            };
+        }
+    };
+    let mut levels = vec![first];
     walk(&mut levels, budget);
     if budget.stopped {
         return Err(stopped_error(path));
@@ -1950,6 +1983,49 @@ mod tests {
     }
 
     #[test]
+    fn test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed() {
+        const NAME: &str = "kill::tests::test_a_dry_run_of_a_listed_file_that_is_a_symlink_says_the_link_is_removed";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            for name in ["link", "real.txt", "missing"] {
+                shred_file(&dir.join(name), true, &mut ShredBudget::new(None)).unwrap();
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.txt");
+        fs::write(&real, "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "[DRY RUN] would remove symlink {} and leave its target alone",
+                link.display()
+            )),
+            "{stderr}"
+        );
+        for other in [&real, &dir.path().join("missing")] {
+            assert!(
+                stderr.contains(&format!("[DRY RUN] would shred file: {}", other.display())),
+                "{stderr}"
+            );
+        }
+        assert!(
+            !stderr.contains(&format!("would shred file: {}", link.display())),
+            "{stderr}"
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(fs::read_to_string(&real).unwrap(), "secret");
+    }
+
+    #[test]
     fn test_shred_file_real() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secret.txt");
@@ -2077,14 +2153,114 @@ mod tests {
 
         shred_directory(&configured, false, &mut ShredBudget::new(None)).unwrap();
 
-        assert!(fs::symlink_metadata(&real).is_err());
-        assert!(fs::symlink_metadata(&configured).is_ok());
-        assert!(!real.join("secret.txt").exists());
-        assert!(!real.join("sub").exists());
-        assert!(fs::symlink_metadata(real.join("link")).is_err());
+        assert!(fs::symlink_metadata(&configured).is_err());
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        assert_eq!(
+            fs::read_to_string(real.join("sub").join("secret2.txt")).unwrap(),
+            "secret2"
+        );
+        assert_eq!(fs::read_link(real.join("link")).unwrap(), outside);
+        assert_eq!(fs::read_dir(&real).unwrap().count(), 3);
         assert_eq!(
             fs::read_to_string(&outside_file).unwrap(),
             "not named in the config"
+        );
+    }
+
+    /// With a trailing "/" or "/." the kernel follows the link even under
+    /// lstat and O_NOFOLLOW. The loader drops both.
+    #[test]
+    fn test_shred_directory_removes_a_link_listed_with_a_trailing_slash() {
+        for suffix in ["/", "/."] {
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().join("real");
+            fs::create_dir(&real).unwrap();
+            fs::write(real.join("secret.txt"), "secret").unwrap();
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}]\n",
+                format!("{}{suffix}", link.display())
+            ))
+            .unwrap();
+            let [listed] = config.destruction.folders_to_remove.as_slice() else {
+                panic!("{:?}", config.destruction.folders_to_remove);
+            };
+
+            let result = shred_directory(listed, false, &mut ShredBudget::new(None));
+
+            assert_eq!(
+                fs::read_to_string(real.join("secret.txt")).ok().as_deref(),
+                Some("secret"),
+                "{suffix}"
+            );
+            assert_eq!(fs::read_dir(&real).unwrap().count(), 1, "{suffix}");
+            result.unwrap();
+            assert!(fs::symlink_metadata(&link).is_err(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn test_open_folder_does_not_follow_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert!(open_folder(&link).is_err());
+
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    /// The configured folder is a directory when `shred_directory` looks at
+    /// it and a symlink when the walk opens it.
+    #[test]
+    fn test_a_configured_folder_swapped_for_a_symlink_before_the_open_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_tree(&configured, &mut ShredBudget::new(None)).unwrap();
+
+        assert!(fs::symlink_metadata(&configured).is_err());
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_on_a_configured_symlink_removes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("secret.txt"), "secret").unwrap();
+        let configured = dir.path().join("configured");
+        std::os::unix::fs::symlink(&real, &configured).unwrap();
+
+        shred_directory(&configured, true, &mut ShredBudget::new(None)).unwrap();
+
+        assert_eq!(fs::read_link(&configured).unwrap(), real);
+        assert_eq!(
+            fs::read_to_string(real.join("secret.txt")).unwrap(),
+            "secret"
         );
     }
 
@@ -2790,7 +2966,7 @@ mod tests {
             let stop = BootInstant::now()
                 .checked_add(Duration::from_millis(100))
                 .unwrap();
-            let left = shred_on_worker(&targets, &waiting_progress, Some(stop), move || {
+            let (left, _) = shred_on_worker(&targets, &waiting_progress, Some(stop), move || {
                 worker_progress.store(1, Ordering::SeqCst);
                 let _ = blocked.recv();
             })
@@ -2823,7 +2999,7 @@ mod tests {
         let start = Instant::now();
         let stop = later(BootInstant::now(), 60);
 
-        let left = shred_on_worker(&targets, &progress, Some(stop), move || {
+        let (left, _) = shred_on_worker(&targets, &progress, Some(stop), move || {
             worker_progress.store(1, Ordering::SeqCst);
         })
         .unwrap();
@@ -2915,6 +3091,56 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("folder").join("entry.txt")).unwrap(),
             "secret2"
+        );
+    }
+
+    #[test]
+    fn test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link() {
+        const NAME: &str = "kill::tests::test_a_dry_run_logs_a_listed_symlinked_folder_as_a_link";
+        if is_child(NAME) {
+            env_logger::Builder::new()
+                .filter_level(log::LevelFilter::Info)
+                .init();
+            let dir = std::path::PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+            let link = dir.join("link").display().to_string();
+            let mut config = plugkill_core::config::parse(&format!(
+                "[destruction]\nfolders_to_remove = [{:?}, {:?}]\n",
+                link,
+                format!("{link}/")
+            ))
+            .unwrap();
+            config.general.dry_run = true;
+            config.general.log_file = dir.join("plugkill.log");
+            execute_kill_sequence(
+                &config,
+                &dir.join("config.toml"),
+                "test violation",
+                &NoPowerOff,
+                &|| (),
+                None,
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("entry.txt"), "secret").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let out = run_child(NAME, Some(dir.path()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let line = format!(
+            "[DRY RUN] would remove symlink {} and leave its target alone",
+            link.display()
+        );
+        assert_eq!(stderr.matches(&line).count(), 2, "{stderr}");
+        assert!(!stderr.contains("would shred directory"), "{stderr}");
+        assert_eq!(fs::read_link(&link).unwrap(), real);
+        assert_eq!(
+            fs::read_to_string(real.join("entry.txt")).unwrap(),
+            "secret"
         );
     }
 
@@ -4818,11 +5044,12 @@ mod tests {
             ];
             let progress = Arc::new(AtomicUsize::new(0));
             let worker_progress = Arc::clone(&progress);
-            let left = shred_on_worker(&targets, &progress, None, move || {
+            let (left, why) = shred_on_worker(&targets, &progress, None, move || {
                 worker_progress.store(1, Ordering::SeqCst);
                 fake_destruction_step();
             })
             .unwrap();
+            report_unfinished(left, why);
             let left: Vec<_> = left.iter().map(|t| t.path().to_path_buf()).collect();
             println!("left to report: {left:?}");
             return;
@@ -4846,6 +5073,13 @@ mod tests {
             stderr.contains("the shredding thread ended early"),
             "{stderr}"
         );
+        assert!(
+            stderr.contains(
+                "the shredding thread ended before it finished /b, what is left of it stays on disk"
+            ),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("reached its stop time"), "{stderr}");
     }
 
     #[test]
