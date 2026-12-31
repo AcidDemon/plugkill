@@ -689,13 +689,12 @@ fn load_from_path(path: &Path) -> Result<Config, Error> {
 }
 
 const FILE_LINK_EFFECT: &str = "only the link is removed, its target is kept";
-const FOLDER_LINK_EFFECT: &str = "only the link is removed, its target is kept";
 
-/// Entries of `files_to_remove` and `folders_to_remove` that are symlinks
-/// right now, with the config field each one came from and what the kill
-/// sequence does with it.
+/// Entries of `files_to_remove` that are symlinks right now, with the config
+/// field each one came from and what the kill sequence does with it. The
+/// daemon warns for a symlinked entry of `folders_to_remove` itself.
 fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static str)> {
-    let files = config
+    config
         .destruction
         .files_to_remove
         .iter()
@@ -706,21 +705,7 @@ fn symlinked_destruction_paths(config: &Config) -> Vec<(String, &Path, &'static 
                 p,
                 FILE_LINK_EFFECT,
             )
-        });
-    let folders = config
-        .destruction
-        .folders_to_remove
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            (
-                format!("destruction.folders_to_remove[{i}]"),
-                p,
-                FOLDER_LINK_EFFECT,
-            )
-        });
-    files
-        .chain(folders)
+        })
         .filter(|(_, p, _)| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
         .map(|(field, p, effect)| (field, p.as_path(), effect))
         .collect()
@@ -1247,18 +1232,11 @@ kill_commands = [
 
         assert_eq!(
             symlinked_destruction_paths(&config),
-            vec![
-                (
-                    "destruction.files_to_remove[1]".to_string(),
-                    file_link.as_path(),
-                    FILE_LINK_EFFECT
-                ),
-                (
-                    "destruction.folders_to_remove[0]".to_string(),
-                    dir_link.as_path(),
-                    FOLDER_LINK_EFFECT
-                ),
-            ]
+            vec![(
+                "destruction.files_to_remove[1]".to_string(),
+                file_link.as_path(),
+                FILE_LINK_EFFECT
+            )]
         );
     }
 
@@ -1311,23 +1289,11 @@ folders_to_remove = ["/srv/vault/", "/srv/vault/.", "/srv/vault//", "/srv//vault
 
         assert_eq!(
             symlinked_destruction_paths(&config),
-            vec![
-                (
-                    "destruction.files_to_remove[0]".to_string(),
-                    file_link.as_path(),
-                    FILE_LINK_EFFECT
-                ),
-                (
-                    "destruction.folders_to_remove[0]".to_string(),
-                    dir_link.as_path(),
-                    FOLDER_LINK_EFFECT
-                ),
-                (
-                    "destruction.folders_to_remove[1]".to_string(),
-                    dir_link.as_path(),
-                    FOLDER_LINK_EFFECT
-                ),
-            ]
+            vec![(
+                "destruction.files_to_remove[0]".to_string(),
+                file_link.as_path(),
+                FILE_LINK_EFFECT
+            )]
         );
     }
 

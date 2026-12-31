@@ -3106,48 +3106,269 @@ fn warn_monitor_only(cfg: &config::Config) {
     }
 }
 
-/// Warn for each entry of `folders_to_remove` that a kill may not shred as
-/// listed: a symlink, or a folder in a directory that somebody other than
-/// root can write to. Only logs, the config is used as it is.
+/// Warn for each entry of `folders_to_remove` and `files_to_remove` that a
+/// kill may not shred as listed: a symlinked folder, or an entry on a path
+/// that somebody other than root can change. Only logs, the config is used
+/// as it is.
 fn warn_folders_to_remove(cfg: &config::Config) {
-    for line in folder_warnings(&cfg.destruction.folders_to_remove) {
+    for line in folder_warnings(
+        &cfg.destruction.folders_to_remove,
+        &cfg.destruction.files_to_remove,
+        read_entry,
+    ) {
         warn!("{line}");
     }
 }
 
-fn folder_warnings(folders: &[PathBuf]) -> Vec<String> {
+/// One directory entry as `lstat` sees it.
+#[derive(Debug, Clone)]
+struct Entry {
+    uid: u32,
+    mode: u32,
+    kind: EntryKind,
+}
+
+#[derive(Debug, Clone)]
+enum EntryKind {
+    Dir,
+    Symlink(PathBuf),
+    Other,
+}
+
+fn read_entry(path: &std::path::Path) -> std::io::Result<Entry> {
     use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    let kind = if meta.file_type().is_symlink() {
+        EntryKind::Symlink(std::fs::read_link(path)?)
+    } else if meta.is_dir() {
+        EntryKind::Dir
+    } else {
+        EntryKind::Other
+    };
+    Ok(Entry {
+        uid: meta.uid(),
+        mode: meta.mode(),
+        kind,
+    })
+}
+
+/// A directory on the way to a listed path that somebody other than root
+/// can write, why, and each symlink in it that the way goes through, with
+/// its target as written in the link.
+#[derive(Debug, PartialEq)]
+struct OpenDir {
+    dir: PathBuf,
+    why: String,
+    links: Vec<(PathBuf, PathBuf)>,
+}
+
+struct Walk {
+    open: Vec<OpenDir>,
+    /// The walk ended before the last component: it does not exist, a
+    /// component on the way is no directory, or there are too many links.
+    missing: bool,
+}
+
+/// Linux's MAXSYMLINKS.
+const MAX_SYMLINKS: usize = 40;
+
+enum Step {
+    Up,
+    Name(std::ffi::OsString),
+}
+
+fn steps(path: &std::path::Path) -> impl DoubleEndedIterator<Item = Step> + '_ {
+    use std::path::Component;
+    path.components().filter_map(|c| match c {
+        Component::ParentDir => Some(Step::Up),
+        Component::Normal(name) => Some(Step::Name(name.to_os_string())),
+        Component::RootDir | Component::CurDir | Component::Prefix(_) => None,
+    })
+}
+
+/// The directories on the way to `path` that somebody other than root can
+/// write, resolved one component at a time from `/` as the kernel does. A
+/// symlink on the way is followed and the directories of its target are
+/// checked too. The last component is not followed, as a kill removes a
+/// listed link and leaves its target alone. A read that fails ends the walk.
+fn open_dirs_on_the_way(
+    path: &std::path::Path,
+    read: &impl Fn(&std::path::Path) -> std::io::Result<Entry>,
+) -> Walk {
+    let mut walk = Walk {
+        open: Vec::new(),
+        missing: false,
+    };
+    let root = PathBuf::from("/");
+    let Ok(root_entry) = read(&root) else {
+        return walk;
+    };
+    let mut dirs = vec![(root, root_entry)];
+    let mut left: std::collections::VecDeque<Step> = steps(path).collect();
+    let mut links = 0;
+    while let Some(step) = left.pop_front() {
+        let name = match step {
+            Step::Up => {
+                if dirs.len() > 1 {
+                    dirs.pop();
+                }
+                continue;
+            }
+            Step::Name(name) => name,
+        };
+        let Some((dir, dir_entry)) = dirs.last() else {
+            break;
+        };
+        let child = dir.join(&name);
+        let child_entry = read(&child);
+        let child_uid = match &child_entry {
+            Ok(entry) => Some(entry.uid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => break,
+        };
+        if let Some(why) = holder_writable_by_others(dir_entry.uid, dir_entry.mode, child_uid) {
+            let link = match &child_entry {
+                Ok(Entry {
+                    kind: EntryKind::Symlink(target),
+                    ..
+                }) => Some((child.clone(), target.clone())),
+                _ => None,
+            };
+            note_open_dir(&mut walk.open, dir, why, link);
+        }
+        let Ok(entry) = child_entry else {
+            walk.missing = true;
+            break;
+        };
+        if left.is_empty() {
+            break;
+        }
+        match entry.kind {
+            EntryKind::Dir => dirs.push((child, entry)),
+            EntryKind::Symlink(target) => {
+                links += 1;
+                if links >= MAX_SYMLINKS {
+                    walk.missing = true;
+                    break;
+                }
+                if target.is_absolute() {
+                    dirs.truncate(1);
+                }
+                for step in steps(&target).rev() {
+                    left.push_front(step);
+                }
+            }
+            EntryKind::Other => {
+                walk.missing = true;
+                break;
+            }
+        }
+    }
+    walk
+}
+
+/// Adds `dir` once, however often the walk passes it.
+fn note_open_dir(
+    open: &mut Vec<OpenDir>,
+    dir: &std::path::Path,
+    why: String,
+    link: Option<(PathBuf, PathBuf)>,
+) {
+    if !open.iter().any(|o| o.dir == dir) {
+        open.push(OpenDir {
+            dir: dir.to_path_buf(),
+            why,
+            links: Vec::new(),
+        });
+    }
+    if let Some(link) = link
+        && let Some(o) = open.iter_mut().find(|o| o.dir == dir)
+        && !o.links.contains(&link)
+    {
+        o.links.push(link);
+    }
+}
+
+fn folder_warnings(
+    folders: &[PathBuf],
+    files: &[PathBuf],
+    read: impl Fn(&std::path::Path) -> std::io::Result<Entry>,
+) -> Vec<String> {
     let mut lines = Vec::new();
     for folder in folders {
-        let Ok(meta) = std::fs::symlink_metadata(folder) else {
+        let Ok(written) = std::fs::read_link(folder) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            let target = std::fs::canonicalize(folder)
-                .or_else(|_| std::fs::read_link(folder))
-                .unwrap_or_default();
-            lines.push(format!(
+        lines.push(match std::fs::canonicalize(folder) {
+            Ok(target) => format!(
                 "folders_to_remove lists {}, a symlink to {}: a kill removes the link and leaves its target alone, list {} to have it shredded",
                 folder.display(),
                 target.display(),
                 target.display()
-            ));
-        }
-        let Some(parent) = folder.parent() else {
+            ),
+            Err(_) => format!(
+                "folders_to_remove lists {}, a symlink to {}: that target does not exist, and a kill removes only the link",
+                folder.display(),
+                written.display()
+            ),
+        });
+    }
+    let listed = folders
+        .iter()
+        .map(|p| {
+            (
+                "folders_to_remove",
+                p,
+                "swap the folder for another one before a kill",
+            )
+        })
+        .chain(files.iter().map(|p| {
+            (
+                "files_to_remove",
+                p,
+                "move the file away, so that the kill misses it",
+            )
+        }));
+    for (field, path, effect) in listed {
+        let walk = open_dirs_on_the_way(path, &read);
+        if walk.open.is_empty() {
             continue;
-        };
-        let Ok(parent_meta) = std::fs::metadata(parent) else {
-            continue;
-        };
-        if let Some(why) = writable_by_others(parent_meta.uid(), parent_meta.mode()) {
-            lines.push(format!(
-                "{}, which holds {} from folders_to_remove, can be written by somebody other than root ({why}): whoever can write there can swap the folder for another one before a kill",
-                parent.display(),
-                folder.display()
-            ));
         }
+        let open: Vec<String> = walk.open.iter().map(describe_open_dir).collect();
+        let (state, effect) = if walk.missing {
+            (", which does not exist,", "create it")
+        } else {
+            (",", effect)
+        };
+        let count = match open.len() {
+            1 => "a directory".to_string(),
+            n => format!("{n} directories"),
+        };
+        lines.push(format!(
+            "{field} lists {}{state} and somebody other than root can write {count} on the way to it: {}. Whoever can write there can {effect}",
+            path.display(),
+            open.join(", ")
+        ));
     }
     lines
+}
+
+fn describe_open_dir(open: &OpenDir) -> String {
+    let links: Vec<String> = open
+        .links
+        .iter()
+        .map(|(link, target)| format!("{}, a symlink to {}", link.display(), target.display()))
+        .collect();
+    if links.is_empty() {
+        format!("{} ({})", open.dir.display(), open.why)
+    } else {
+        format!(
+            "{} ({}; it holds {})",
+            open.dir.display(),
+            open.why,
+            links.join(", and ")
+        )
+    }
 }
 
 /// Why somebody other than root can write to a directory with owner `uid`
@@ -3165,6 +3386,16 @@ fn writable_by_others(uid: u32, mode: u32) -> Option<String> {
         why.push(format!("its mode {perms:04o} has the other write bit"));
     }
     (!why.is_empty()).then(|| why.join(", "))
+}
+
+/// Why somebody other than root can replace an entry in a directory with
+/// owner `uid` and mode `mode`, or `None` if only root can. `entry_uid` is
+/// the owner of the entry, `None` when it does not exist. In a sticky
+/// directory only root, the directory's owner and the entry's owner can
+/// rename an entry, so the write bits do not count for an entry of root.
+fn holder_writable_by_others(uid: u32, mode: u32, entry_uid: Option<u32>) -> Option<String> {
+    let sticky_guards = mode & 0o1000 != 0 && entry_uid == Some(0);
+    writable_by_others(uid, if sticky_guards { mode & !0o022 } else { mode })
 }
 
 /// One line for each change from `old` to `new` that lowers protection, for
@@ -7874,6 +8105,314 @@ mod tests {
         );
     }
 
+    /// The temp directory as the walk names it, with no symlink in its path.
+    fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, t)
+    }
+
+    fn mkdir(path: &std::path::Path, mode: u32) {
+        std::fs::create_dir(path).unwrap();
+        chmod(path, mode);
+    }
+
+    fn chmod(path: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The directories at or below `t` that the walk to `path` names, so a
+    /// test does not depend on who owns `/tmp` or the home directory.
+    fn open_below(t: &std::path::Path, path: &std::path::Path) -> Vec<OpenDir> {
+        open_dirs_on_the_way(path, &read_entry)
+            .open
+            .into_iter()
+            .filter(|o| o.dir.starts_with(t))
+            .collect()
+    }
+
+    fn fake_reads(
+        layout: Vec<(&'static str, Entry)>,
+    ) -> impl Fn(&std::path::Path) -> std::io::Result<Entry> {
+        let layout: HashMap<PathBuf, Entry> = layout
+            .into_iter()
+            .map(|(path, entry)| (PathBuf::from(path), entry))
+            .collect();
+        move |path| {
+            layout
+                .get(path)
+                .cloned()
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    fn fake_dir(uid: u32, mode: u32) -> Entry {
+        Entry {
+            uid,
+            mode: 0o40000 | mode,
+            kind: EntryKind::Dir,
+        }
+    }
+
+    #[test]
+    fn test_holder_writable_by_others_in_a_sticky_directory() {
+        for (uid, mode, entry_uid, warns) in [
+            (0, 0o41777, Some(0), false),
+            (0, 0o41777, Some(1000), true),
+            (0, 0o41777, None, true),
+            (1000, 0o41777, Some(0), true),
+            (1000, 0o41777, Some(1000), true),
+            (1000, 0o41777, None, true),
+            (0, 0o40777, Some(0), true),
+            (0, 0o41755, None, false),
+        ] {
+            assert_eq!(
+                holder_writable_by_others(uid, mode, entry_uid).is_some(),
+                warns,
+                "uid {uid}, mode {mode:o}, entry {entry_uid:?}"
+            );
+        }
+        assert_eq!(
+            holder_writable_by_others(1000, 0o41777, Some(0)).unwrap(),
+            "its owner is uid 1000"
+        );
+    }
+
+    #[test]
+    fn test_a_directory_further_up_that_others_can_write_is_named() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        mkdir(&open.join("closed"), 0o755);
+        let vault = open.join("closed/vault");
+        mkdir(&vault, 0o755);
+
+        let found = open_below(&t, &vault);
+        let named = found.iter().find(|o| o.dir == open);
+        assert!(
+            named.is_some_and(|o| o.why.ends_with("its mode 0777 has the other write bit")),
+            "{found:?}"
+        );
+
+        let lines = folder_warnings(std::slice::from_ref(&vault), &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("folders_to_remove lists {},", vault.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!("{} (", open.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with(
+                "Whoever can write there can swap the folder for another one before a kill"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_symlink_on_the_way_is_followed_and_its_directory_checked() {
+        let (_dir, t) = canonical_tempdir();
+        chmod(&t, 0o777);
+        let real = t.join("real");
+        mkdir(&real, 0o755);
+        mkdir(&real.join("vault"), 0o755);
+        let link = t.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let vault = link.join("vault");
+
+        let found = open_below(&t, &vault);
+        let at_t = found.iter().find(|o| o.dir == t);
+        assert!(
+            at_t.is_some_and(|o| o.links == vec![(link.clone(), real.clone())]),
+            "{found:?}"
+        );
+        let lines = folder_warnings(std::slice::from_ref(&vault), &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains(&format!("{} (", t.display()))
+                && lines[0].contains(&format!(
+                    "its mode 0777 has the other write bit; it holds {}, a symlink to {})",
+                    link.display(),
+                    real.display()
+                )),
+            "{lines:?}"
+        );
+
+        chmod(&real, 0o777);
+        let found = open_below(&t, &vault);
+        assert!(
+            found
+                .iter()
+                .any(|o| o.dir == real && o.why.ends_with("its mode 0777 has the other write bit")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_relative_symlink_with_dot_dot_on_the_way_is_followed() {
+        let (_dir, t) = canonical_tempdir();
+        let a = t.join("a");
+        mkdir(&a, 0o777);
+        let real = t.join("real");
+        mkdir(&real, 0o777);
+        mkdir(&real.join("vault"), 0o755);
+        std::os::unix::fs::symlink("../real", a.join("link")).unwrap();
+        let vault = a.join("link/vault");
+
+        let walk = open_dirs_on_the_way(&vault, &read_entry);
+        assert!(!walk.missing);
+        let found: Vec<_> = walk
+            .open
+            .into_iter()
+            .filter(|o| o.dir.starts_with(&t))
+            .collect();
+        assert!(
+            found
+                .iter()
+                .any(|o| o.dir == a && o.links == vec![(a.join("link"), PathBuf::from("../real"))]),
+            "{found:?}"
+        );
+        assert!(found.iter().any(|o| o.dir == real), "{found:?}");
+    }
+
+    #[test]
+    fn test_freebsds_home_link_gives_no_line_of_its_own() {
+        let reads = fake_reads(vec![
+            ("/", fake_dir(0, 0o755)),
+            (
+                "/home",
+                Entry {
+                    uid: 0,
+                    mode: 0o120755,
+                    kind: EntryKind::Symlink(PathBuf::from("usr/home")),
+                },
+            ),
+            ("/usr", fake_dir(0, 0o755)),
+            ("/usr/home", fake_dir(0, 0o755)),
+            ("/usr/home/u", fake_dir(1001, 0o755)),
+            ("/usr/home/u/vault", fake_dir(1001, 0o755)),
+        ]);
+        let vault = PathBuf::from("/home/u/vault");
+
+        let walk = open_dirs_on_the_way(&vault, &reads);
+        assert!(!walk.missing);
+        assert_eq!(
+            walk.open,
+            vec![OpenDir {
+                dir: PathBuf::from("/usr/home/u"),
+                why: "its owner is uid 1001".to_string(),
+                links: Vec::new(),
+            }]
+        );
+        assert_eq!(
+            folder_warnings(&[vault], &[], reads),
+            vec![
+                "folders_to_remove lists /home/u/vault, and somebody other than root can write a directory on the way to it: /usr/home/u (its owner is uid 1001). Whoever can write there can swap the folder for another one before a kill"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_read_that_fails_ends_the_walk() {
+        let reads = |path: &std::path::Path| {
+            if path == std::path::Path::new("/") {
+                Ok(fake_dir(1000, 0o755))
+            } else {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        };
+        let walk = open_dirs_on_the_way(std::path::Path::new("/a/vault"), &reads);
+        assert!(walk.open.is_empty());
+        assert!(!walk.missing);
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_listed_file_that_can_be_moved_away() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        let key = open.join("key");
+        std::fs::write(&key, "").unwrap();
+
+        let lines = folder_warnings(&[], std::slice::from_ref(&key), read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!("files_to_remove lists {},", key.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!("{} (", open.display())),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].ends_with(
+                "Whoever can write there can move the file away, so that the kill misses it"
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_folder_warnings_give_one_line_with_every_directory_from_the_root_down() {
+        let (_dir, t) = canonical_tempdir();
+        let a = t.join("a");
+        let b = a.join("b");
+        let c = b.join("c");
+        for dir in [&a, &b, &c] {
+            mkdir(dir, 0o777);
+        }
+        let vault = c.join("vault");
+        mkdir(&vault, 0o755);
+
+        assert_eq!(
+            open_below(&t, &vault)
+                .into_iter()
+                .map(|o| o.dir)
+                .filter(|d| d != &t)
+                .collect::<Vec<_>>(),
+            vec![a.clone(), b.clone(), c.clone()]
+        );
+        let lines = folder_warnings(&[vault], &[], read_entry);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let at = |dir: &PathBuf| lines[0].find(&format!("{} (", dir.display()));
+        let (at_a, at_b, at_c) = (at(&a), at(&b), at(&c));
+        assert!(at_a.is_some() && at_a < at_b && at_b < at_c, "{lines:?}");
+    }
+
+    #[test]
+    fn test_folder_warnings_name_a_dangling_symlink_as_written() {
+        let (_dir, t) = canonical_tempdir();
+        let link = t.join("link");
+        std::os::unix::fs::symlink("../gone", &link).unwrap();
+
+        let lines = folder_warnings(std::slice::from_ref(&link), &[], read_entry);
+        let start = format!("folders_to_remove lists {}, a symlink to", link.display());
+        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.starts_with(&start)).collect();
+        assert_eq!(
+            symlink_lines,
+            vec![&format!(
+                "folders_to_remove lists {}, a symlink to ../gone: that target does not exist, and a kill removes only the link",
+                link.display()
+            )],
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_symlink_loop_on_the_way_ends_the_walk() {
+        let (_dir, t) = canonical_tempdir();
+        std::os::unix::fs::symlink("b", t.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", t.join("b")).unwrap();
+        let vault = t.join("a/vault");
+
+        assert!(open_dirs_on_the_way(&vault, &read_entry).missing);
+        folder_warnings(&[vault], &[], read_entry);
+    }
+
     #[test]
     fn test_folder_warnings_name_a_symlinked_folder_and_its_target() {
         let dir = tempfile::tempdir().unwrap();
@@ -7884,10 +8423,13 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&vault, &link).unwrap();
 
-        let lines = folder_warnings(&[real.clone(), link.clone()]);
+        let lines = folder_warnings(&[real.clone(), link.clone()], &[], read_entry);
 
         let target = std::fs::canonicalize(&vault).unwrap();
-        let symlink_lines: Vec<_> = lines.iter().filter(|l| l.contains("a symlink")).collect();
+        let symlink_lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("leaves its target alone"))
+            .collect();
         assert_eq!(symlink_lines.len(), 1, "{lines:?}");
         assert!(
             symlink_lines[0].starts_with(&format!(
@@ -7913,7 +8455,7 @@ mod tests {
         ))
         .unwrap();
 
-        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove, &[], read_entry);
 
         let target = std::fs::canonicalize(&vault).unwrap();
         let start = format!(
@@ -7926,10 +8468,33 @@ mod tests {
     }
 
     #[test]
-    fn test_folder_warnings_skip_a_path_or_parent_that_does_not_exist() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        assert!(folder_warnings(&[missing.clone(), missing.join("vault")]).is_empty());
+    fn test_folder_warnings_name_the_directory_of_a_path_that_does_not_exist() {
+        let (_dir, t) = canonical_tempdir();
+        let open = t.join("open");
+        mkdir(&open, 0o777);
+        let missing = open.join("missing");
+        let below = missing.join("vault");
+
+        let walk = open_dirs_on_the_way(&below, &read_entry);
+        assert!(walk.missing);
+        assert_eq!(walk.open.last().map(|o| o.dir.clone()), Some(open.clone()));
+
+        let lines = folder_warnings(&[missing.clone(), below.clone()], &[], read_entry);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, listed) in lines.iter().zip([&missing, &below]) {
+            assert!(
+                line.starts_with(&format!(
+                    "folders_to_remove lists {}, which does not exist, and somebody other than root can write",
+                    listed.display()
+                )),
+                "{line}"
+            );
+            assert!(line.contains(&format!("{} (", open.display())), "{line}");
+            assert!(
+                line.ends_with("Whoever can write there can create it"),
+                "{line}"
+            );
+        }
     }
 
     /// A folder in a directory the user owns is the usual config: it is
@@ -7948,15 +8513,15 @@ mod tests {
         assert_eq!(cfg.destruction.folders_to_remove, vec![vault.clone()]);
 
         warn_folders_to_remove(&cfg);
-        let lines = folder_warnings(&cfg.destruction.folders_to_remove);
+        let lines = folder_warnings(&cfg.destruction.folders_to_remove, &[], read_entry);
         if std::fs::metadata(dir.path()).unwrap().uid() != 0 {
             assert_eq!(lines.len(), 1, "{lines:?}");
             assert!(
-                lines[0].starts_with(&format!(
-                    "{}, which holds {} from folders_to_remove, can be written by somebody other than root (its owner is uid",
-                    dir.path().display(),
-                    vault.display()
-                )),
+                lines[0].starts_with(&format!("folders_to_remove lists {},", vault.display()))
+                    && lines[0].contains(&format!(
+                        "{} (its owner is uid",
+                        std::fs::canonicalize(dir.path()).unwrap().display()
+                    )),
                 "{lines:?}"
             );
         }
