@@ -5,6 +5,9 @@ and the project follows [semantic versioning](https://semver.org/spec/v2.0.0.htm
 While the major version is 0 the control protocol and the config schema may
 change between minor versions, and any such change is listed here.
 
+<!-- A new entry goes next to the entry closest to it in subject, and not
+first or last in its section: two entries added there conflict. -->
+
 ## [Unreleased]
 
 ### Added
