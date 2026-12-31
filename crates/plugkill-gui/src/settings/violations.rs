@@ -237,6 +237,8 @@ impl ViolationsPanel {
         if let Some(selector) = row.selector.clone() {
             let whitelist = gtk::Button::with_label("Add to whitelist");
             whitelist.add_css_class("rowbtn");
+            // Keeps its height when the note beside it wraps to two lines.
+            whitelist.set_valign(gtk::Align::Center);
             whitelist.set_tooltip_text(Some(
                 "Puts the entry in the editor. The window never writes the file.",
             ));
@@ -274,6 +276,7 @@ impl ViolationsPanel {
             let why = gtk::Label::builder()
                 .label("runtime allow is only offered on the newest violation")
                 .xalign(0.0)
+                .wrap(true)
                 .build();
             why.add_css_class("state-detail");
             head.append(&why);
