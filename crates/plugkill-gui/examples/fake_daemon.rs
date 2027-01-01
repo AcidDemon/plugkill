@@ -12,7 +12,9 @@
 //! cargo run -p plugkill-gui --example fake_daemon -- "$XDG_RUNTIME_DIR/plugkill-fake.sock" pending
 //! cargo run -p plugkill-gui -- "$XDG_RUNTIME_DIR/plugkill-fake.sock"
 //!
-//! States: armed, learning, dry-run, disarmed, pending, stalled.
+//! States: armed, learning, dry-run, disarmed, pending, stalled, blind, waiting.
+//! blind is a power check that cannot see the charger, waiting a power check
+//! on battery and a closed lid, both with a policy that kills.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -69,6 +71,10 @@ struct Fake {
     learn: bool,
     dry_run: bool,
     stalled: bool,
+    /// `bus_states`, sent only for the states that need it.
+    bus_states: Option<Value>,
+    on_battery: bool,
+    lid_closed: bool,
     disarm_until: Option<Instant>,
     learn_until: Option<Instant>,
     pending_until: Option<Instant>,
@@ -93,6 +99,9 @@ impl Fake {
             learn: false,
             dry_run: false,
             stalled: false,
+            bus_states: None,
+            on_battery: false,
+            lid_closed: false,
             disarm_until: None,
             learn_until: None,
             pending_until: None,
@@ -109,9 +118,15 @@ impl Fake {
             }
             "pending" => fake.pending_until = Some(now + GRACE),
             "stalled" => fake.stalled = true,
+            "blind" => fake.bus_states = Some(bus_states("blind", "watching")),
+            "waiting" => {
+                fake.bus_states = Some(bus_states("waiting", "waiting"));
+                fake.on_battery = true;
+                fake.lid_closed = true;
+            }
             other => {
                 return Err(format!(
-                    "unknown state {other}: pick armed, learning, dry-run, disarmed, pending or stalled"
+                    "unknown state {other}: pick armed, learning, dry-run, disarmed, pending, stalled, blind or waiting"
                 ));
             }
         }
@@ -161,7 +176,7 @@ impl Fake {
                 })
             })
             .collect();
-        json!({
+        let mut status = json!({
             "armed": self.armed,
             "config_path": self.config_path,
             "version": env!("CARGO_PKG_VERSION"),
@@ -191,10 +206,14 @@ impl Fake {
             },
             "dry_run": self.dry_run,
             "pending_violation": pending,
-            "power_state": if pending.is_some() { "battery" } else { "ac" },
-            "lid_state": "open",
+            "power_state": if pending.is_some() || self.on_battery { "battery" } else { "ac" },
+            "lid_state": if self.lid_closed { "closed" } else { "open" },
             "network_links_down": null,
-        })
+        });
+        if let Some(states) = &self.bus_states {
+            status["bus_states"] = states.clone();
+        }
+        status
     }
 
     /// What the buses see, matching `status`: the same watched flags and the
@@ -353,6 +372,15 @@ impl Fake {
         }
         json!({"ok": true, "data": {"message": "ok"}})
     }
+}
+
+/// `bus_states` for the buses `status` switches on, with power and the lid
+/// as given. Network and display are off there.
+fn bus_states(power: &str, lid: &str) -> Value {
+    json!({
+        "usb": "watching", "thunderbolt": "watching", "sdcard": "watching",
+        "power": power, "network": "off", "lid": lid, "pci": "watching", "display": "off",
+    })
 }
 
 fn main() -> Result<(), String> {

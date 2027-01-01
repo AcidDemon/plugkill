@@ -6874,6 +6874,107 @@ mod tests {
         assert_eq!(warned(LidPolicy::Kill, false, LidState::Closed), none);
     }
 
+    /// `status` and the two startup warnings read the same config and
+    /// baselines. Power or the lid reads `waiting` exactly when
+    /// `warn_waiting_checks` logs its line for that bus, with a supply to
+    /// read, and power reads `blind` only when `warn_no_mains_supply` logs
+    /// its line for the same read. They differ in one case: a closed lid
+    /// baseline with a close time recorded. The warning is logged there and
+    /// the lid reads `watching`, because a close time kept through a reload
+    /// to monitor and back can still fire when the lid is opened after a
+    /// sleep and a restart.
+    #[test]
+    fn test_the_states_and_the_startup_warnings_agree() {
+        let at = |key: &str| ipc::BUSES.iter().position(|(k, _)| *k == key).unwrap();
+        let (power, lid) = (at("power_watching"), at("lid_watching"));
+        let power_policies = [
+            PowerPolicy::TriggerOnce,
+            PowerPolicy::AcRequired,
+            PowerPolicy::Monitor,
+        ];
+        let power_baselines = [
+            None,
+            Some(PowerState::Ac),
+            Some(PowerState::Battery),
+            Some(PowerState::Unknown),
+        ];
+        let lid_baselines = [
+            None,
+            Some(LidState::Open),
+            Some(LidState::Closed),
+            Some(LidState::Unknown),
+        ];
+        let mut stale_close_cases = 0;
+        for (watch_power, watch_lid) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            for power_policy in power_policies {
+                for lid_policy in [LidPolicy::Kill, LidPolicy::Monitor] {
+                    for power_bl in power_baselines {
+                        for lid_bl in lid_baselines {
+                            for supply in [false, true] {
+                                for (unplug, close) in
+                                    [(false, false), (true, false), (false, true), (true, true)]
+                                {
+                                    let mut cfg = config::Config::default();
+                                    cfg.general.watch_power = watch_power;
+                                    cfg.general.watch_lid = watch_lid;
+                                    cfg.power.policy = power_policy;
+                                    cfg.lid.policy = lid_policy;
+                                    let mut bl = empty_baselines();
+                                    bl.power = power_bl;
+                                    bl.lid = lid_bl;
+                                    let facts = socket::CheckFacts {
+                                        mains_supply: watch_power.then_some(supply),
+                                        power_unplug_recorded: unplug,
+                                        lid_close_recorded: close,
+                                    };
+                                    let states = socket::reported_bus_states(
+                                        socket::bus_states(&cfg, &bl),
+                                        &bl,
+                                        facts,
+                                    );
+                                    let waiting = warn_waiting_checks(&cfg, &bl);
+                                    let power_warned =
+                                        waiting.iter().any(|l| l.starts_with("power baseline"));
+                                    let lid_warned =
+                                        waiting.iter().any(|l| l.starts_with("lid baseline"));
+                                    let blind_warned =
+                                        !warn_no_mains_supply(&cfg, || supply).is_empty();
+                                    let case = format!(
+                                        "power {watch_power} {power_policy} {power_bl:?}, \
+                                         lid {watch_lid} {lid_policy} {lid_bl:?}, \
+                                         supply {supply}, unplug {unplug}, close {close}: {states:?}"
+                                    );
+
+                                    if supply {
+                                        assert_eq!(
+                                            states[power] == BusState::Waiting,
+                                            power_warned,
+                                            "{case}"
+                                        );
+                                    }
+                                    if states[power] == BusState::Blind {
+                                        assert!(blind_warned, "{case}");
+                                    }
+                                    assert_eq!(
+                                        states[lid] == BusState::Waiting,
+                                        lid_warned && !close,
+                                        "{case}"
+                                    );
+                                    if lid_warned && close {
+                                        assert_eq!(states[lid], BusState::Watching, "{case}");
+                                        stale_close_cases += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(stale_close_cases > 0);
+    }
+
     /// A reload that changes a policy from monitor to one that kills takes
     /// the power and lid baselines at the reload, or keeps one of battery or
     /// closed. It names the checks it leaves waiting, and the poll after it
@@ -7582,7 +7683,11 @@ mod tests {
         let failing = || Err(Error::Usb("cannot open the USB bus".to_string()));
         let working = || Ok((snapshot_of(&[(&hub, 1)]), UsbNames::new()));
         let usb_status = || {
-            socket::bus_states_json(&config.read().unwrap(), &baselines.read().unwrap())["usb"]
+            socket::bus_states_json(
+                &config.read().unwrap(),
+                &baselines.read().unwrap(),
+                socket::CheckFacts::NONE_RECORDED,
+            )["usb"]
                 .clone()
         };
         let t0 = BootInstant::now();

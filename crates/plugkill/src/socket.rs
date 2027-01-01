@@ -834,11 +834,83 @@ pub(crate) fn bus_states(cfg: &Config, bl: &Baselines) -> [BusState; ipc::BUSES.
     states
 }
 
-/// `bus_states` as the `status` response carries it.
-pub(crate) fn bus_states_json(cfg: &Config, bl: &Baselines) -> serde_json::Value {
+/// What the `status` reply reads besides the config and the baselines, to
+/// tell a power or lid check that cannot kill right now from one that can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CheckFacts {
+    /// `power::reports_mains_supply()` at this request. None when it was not
+    /// read because power was off at the time.
+    pub(crate) mains_supply: Option<bool>,
+    /// `power_unplug_at` is set.
+    pub(crate) power_unplug_recorded: bool,
+    /// `lid_close_at` is set.
+    pub(crate) lid_close_recorded: bool,
+}
+
+impl CheckFacts {
+    pub(crate) fn of(st: &DaemonState, mains_supply: Option<bool>) -> CheckFacts {
+        CheckFacts {
+            mains_supply,
+            power_unplug_recorded: st.power_unplug_at.is_some(),
+            lid_close_recorded: st.lid_close_at.is_some(),
+        }
+    }
+
+    /// An AC supply to read, and no unplug or close time recorded.
+    #[cfg(test)]
+    pub(crate) const NONE_RECORDED: CheckFacts = CheckFacts {
+        mains_supply: Some(true),
+        power_unplug_recorded: false,
+        lid_close_recorded: false,
+    };
+}
+
+fn bus_index(watching_key: &str) -> usize {
     ipc::BUSES
         .iter()
-        .zip(bus_states(cfg, bl))
+        .position(|(key, _)| *key == watching_key)
+        .expect("the key is in ipc::BUSES")
+}
+
+/// `bus_states` with the two states only the `status` reply shows. Power
+/// reads `blind` when pulling the charger cannot be seen: with no AC supply
+/// to read and no unplug time, `check_power_violation_with` never counts the
+/// machine as on battery. Power reads `waiting` on a battery baseline, and
+/// the lid on a closed baseline with no close time: each check starts only
+/// when a poll reads AC, or the lid open. Only a bus that reads `watching`
+/// can change, so the policy comes in through `states`.
+pub(crate) fn reported_bus_states(
+    mut states: [BusState; ipc::BUSES.len()],
+    bl: &Baselines,
+    facts: CheckFacts,
+) -> [BusState; ipc::BUSES.len()] {
+    let power = bus_index("power_watching");
+    if states[power] == BusState::Watching {
+        if facts.mains_supply == Some(false) && !facts.power_unplug_recorded {
+            states[power] = BusState::Blind;
+        } else if bl.power == Some(PowerState::Battery) {
+            states[power] = BusState::Waiting;
+        }
+    }
+    let lid = bus_index("lid_watching");
+    if states[lid] == BusState::Watching
+        && bl.lid == Some(LidState::Closed)
+        && !facts.lid_close_recorded
+    {
+        states[lid] = BusState::Waiting;
+    }
+    states
+}
+
+/// `reported_bus_states` as the `status` response carries it.
+pub(crate) fn bus_states_json(
+    cfg: &Config,
+    bl: &Baselines,
+    facts: CheckFacts,
+) -> serde_json::Value {
+    ipc::BUSES
+        .iter()
+        .zip(reported_bus_states(bus_states(cfg, bl), bl, facts))
         .map(|((key, _), state)| {
             (
                 ipc::bus_state_key(key).to_string(),
@@ -864,6 +936,23 @@ fn handle_status(
     config: &Arc<RwLock<Config>>,
     baselines: &Arc<RwLock<Baselines>>,
 ) -> Response {
+    handle_status_with(
+        state,
+        config,
+        baselines,
+        power::read_power_state,
+        power::reports_mains_supply,
+    )
+}
+
+/// `handle_status` with the two power reads handed in.
+fn handle_status_with(
+    state: &Arc<Mutex<DaemonState>>,
+    config: &Arc<RwLock<Config>>,
+    baselines: &Arc<RwLock<Baselines>>,
+    read_power: impl FnOnce() -> PowerState,
+    read_mains: impl FnOnce() -> bool,
+) -> Response {
     // Live readings come first, with no lock held: reading the lid can wait on
     // logind, and the poll loop must not stall behind a status request.
     let (watch_power, watch_lid, watch_network, iface_filter) = {
@@ -875,9 +964,10 @@ fn handle_status(
             cfg.network.interfaces.clone(),
         )
     };
-    let power_state = watch_power.then(|| power_state_key(power::read_power_state()));
+    let power_state = watch_power.then(|| power_state_key(read_power()));
     let lid_state = watch_lid.then(|| lid_state_key(lid::read_lid_state()));
     let network_now = watch_network.then(|| network::enumerate_interfaces(&iface_filter));
+    let mains_supply = watch_power.then(read_mains);
 
     // Global lock order is config, then baselines, then state. Every other
     // site takes them this way: the poll loop holds config and baselines while
@@ -915,6 +1005,7 @@ fn handle_status(
         .as_ref()
         .map(|w| w.until.saturating_duration_since(now).as_secs());
     let not_saved = st.not_saved();
+    let facts = CheckFacts::of(&st, mains_supply);
 
     Response::ok(serde_json::json!({
         "armed": st.armed,
@@ -934,7 +1025,7 @@ fn handle_status(
         "lid_watching": cfg.general.watch_lid,
         "pci_watching": cfg.general.watch_pci,
         "display_watching": cfg.general.watch_display,
-        "bus_states": bus_states_json(&cfg, &bl),
+        "bus_states": bus_states_json(&cfg, &bl, facts),
         "violations_logged": st.violations_logged,
         "last_poll_ms_ago": last_poll_ms_ago,
         "dry_run": cfg.general.dry_run,
@@ -2010,7 +2101,7 @@ mod tests {
         bl.lid = Some(LidState::Open);
         bl.pci = Some(pci::PciSnapshot::from_set(Default::default()));
 
-        let states = bus_states_json(&cfg, &bl);
+        let states = bus_states_json(&cfg, &bl, CheckFacts::NONE_RECORDED);
 
         assert_eq!(
             states,
@@ -2026,6 +2117,242 @@ mod tests {
             })
         );
         assert_eq!(monitor_only_buses(&cfg), ["Power supply", "PCI"]);
+    }
+
+    fn facts(mains_supply: Option<bool>, unplug: bool, close: bool) -> CheckFacts {
+        CheckFacts {
+            mains_supply,
+            power_unplug_recorded: unplug,
+            lid_close_recorded: close,
+        }
+    }
+
+    /// What power reads in a `status` reply, with every other bus off.
+    fn power_reads(
+        watch: bool,
+        policy: PowerPolicy,
+        baseline: Option<PowerState>,
+        facts: CheckFacts,
+    ) -> BusState {
+        let mut cfg = nothing_watched();
+        cfg.general.watch_power = watch;
+        cfg.power.policy = policy;
+        let mut bl = empty_baselines();
+        bl.power = baseline;
+        reported_bus_states(bus_states(&cfg, &bl), &bl, facts)[bus_index("power_watching")]
+    }
+
+    /// What the lid reads in a `status` reply, with every other bus off.
+    fn lid_reads(
+        watch: bool,
+        policy: LidPolicy,
+        baseline: Option<LidState>,
+        close: bool,
+    ) -> BusState {
+        let mut cfg = nothing_watched();
+        cfg.general.watch_lid = watch;
+        cfg.lid.policy = policy;
+        let mut bl = empty_baselines();
+        bl.lid = baseline;
+        reported_bus_states(bus_states(&cfg, &bl), &bl, facts(Some(true), false, close))
+            [bus_index("lid_watching")]
+    }
+
+    /// `blind` is only for a check that kills and cannot see the charger
+    /// come out. A recorded unplug time means a reading of unknown counts as
+    /// on battery, so that check can still kill and reads `watching`.
+    #[test]
+    fn test_power_reads_blind_or_waiting_by_policy_baseline_and_supply() {
+        use BusState::{Blind, MonitorOnly, NoBaseline, Off, Waiting, Watching};
+        use PowerState::{Ac, Battery};
+        let no_supply = facts(Some(false), false, false);
+        let supply = facts(Some(true), false, false);
+        assert_eq!(
+            power_reads(false, PowerPolicy::AcRequired, Some(Ac), no_supply),
+            Off
+        );
+        assert_eq!(
+            power_reads(true, PowerPolicy::Monitor, Some(Ac), no_supply),
+            MonitorOnly,
+            "monitor with no supply only logs"
+        );
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let cases = [
+                (None, no_supply, NoBaseline, "no baseline"),
+                (Some(Ac), supply, Watching, "a supply and a baseline of AC"),
+                (Some(Ac), no_supply, Blind, "no supply"),
+                (
+                    Some(Battery),
+                    no_supply,
+                    Blind,
+                    "no supply and a baseline of battery",
+                ),
+                (
+                    Some(Ac),
+                    facts(Some(false), true, false),
+                    Watching,
+                    "no supply and a recorded unplug time",
+                ),
+                (
+                    Some(Battery),
+                    supply,
+                    Waiting,
+                    "a supply and a baseline of battery",
+                ),
+                (
+                    Some(Ac),
+                    facts(None, false, false),
+                    Watching,
+                    "the supply was not read for this reply",
+                ),
+            ];
+            for (baseline, facts, expected, why) in cases {
+                assert_eq!(
+                    power_reads(true, policy, baseline, facts),
+                    expected,
+                    "{policy}: {why}"
+                );
+            }
+        }
+    }
+
+    /// The lid waits only on a closed baseline with no close time. With a
+    /// close time the check can still fire when the lid opens, so it reads
+    /// `watching`.
+    #[test]
+    fn test_lid_reads_waiting_by_policy_baseline_and_close_time() {
+        use BusState::{MonitorOnly, NoBaseline, Off, Waiting, Watching};
+        use LidState::{Closed, Open};
+        let cases = [
+            (
+                true,
+                LidPolicy::Kill,
+                Some(Closed),
+                false,
+                Waiting,
+                "kill and closed",
+            ),
+            (
+                true,
+                LidPolicy::Kill,
+                Some(Open),
+                false,
+                Watching,
+                "kill and open",
+            ),
+            (
+                true,
+                LidPolicy::Monitor,
+                Some(Closed),
+                false,
+                MonitorOnly,
+                "monitor and closed",
+            ),
+            (false, LidPolicy::Kill, Some(Closed), false, Off, "off"),
+            (
+                true,
+                LidPolicy::Kill,
+                None,
+                false,
+                NoBaseline,
+                "no baseline",
+            ),
+            (
+                true,
+                LidPolicy::Kill,
+                Some(Closed),
+                true,
+                Watching,
+                "kill and closed with a recorded close time",
+            ),
+        ];
+        for (watch, policy, baseline, close, expected, why) in cases {
+            assert_eq!(lid_reads(watch, policy, baseline, close), expected, "{why}");
+        }
+    }
+
+    #[test]
+    fn test_no_bus_but_power_and_lid_reads_blind_or_waiting() {
+        let mut bl = empty_baselines();
+        bl.power = Some(PowerState::Battery);
+        bl.lid = Some(LidState::Closed);
+        let others: Vec<usize> = (0..ipc::BUSES.len())
+            .filter(|&i| i != bus_index("power_watching") && i != bus_index("lid_watching"))
+            .collect();
+        for supply in [None, Some(false), Some(true)] {
+            for unplug in [false, true] {
+                for close in [false, true] {
+                    for from in BusState::ALL {
+                        let states = reported_bus_states(
+                            [from; ipc::BUSES.len()],
+                            &bl,
+                            facts(supply, unplug, close),
+                        );
+                        for &i in &others {
+                            assert_eq!(states[i], from, "{}", ipc::BUSES[i].1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The status reply reads the supply at each request, and only while
+    /// power is switched on.
+    #[test]
+    fn test_status_reads_the_supply_at_each_request() {
+        let st = state();
+        let mut c = nothing_watched();
+        c.general.watch_power = true;
+        c.power.policy = PowerPolicy::TriggerOnce;
+        let cfg = Arc::new(RwLock::new(c));
+        let mut b = empty_baselines();
+        b.power = Some(PowerState::Ac);
+        let bl = Arc::new(RwLock::new(b));
+        let power = |mains: bool| {
+            let data = handle_status_with(&st, &cfg, &bl, || PowerState::Ac, || mains)
+                .data
+                .unwrap();
+            data["bus_states"]["power"].clone()
+        };
+
+        assert_eq!(power(false), "blind");
+        assert_eq!(power(true), "watching");
+        st.lock().unwrap().power_unplug_at = Some(BootInstant::now());
+        assert_eq!(power(false), "watching");
+        st.lock().unwrap().power_unplug_at = None;
+        bl.write().unwrap().power = Some(PowerState::Battery);
+        assert_eq!(power(true), "waiting");
+        assert_eq!(power(false), "blind");
+
+        cfg.write().unwrap().general.watch_power = false;
+        let data = handle_status_with(
+            &st,
+            &cfg,
+            &bl,
+            || panic!("power read with power off"),
+            || panic!("supply read with power off"),
+        )
+        .data
+        .unwrap();
+        assert_eq!(data["bus_states"]["power"], "off");
+    }
+
+    #[test]
+    fn test_check_facts_come_from_the_daemon_state() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        assert_eq!(
+            CheckFacts::of(&st, Some(false)),
+            facts(Some(false), false, false)
+        );
+        st.power_unplug_at = Some(BootInstant::now());
+        assert_eq!(CheckFacts::of(&st, None), facts(None, true, false));
+        st.power_unplug_at = None;
+        st.lid_close_at = Some(BootInstant::now());
+        assert_eq!(
+            CheckFacts::of(&st, Some(true)),
+            facts(Some(true), false, true)
+        );
     }
 
     /// The eight bus keys a `devices` response carries. The order here is the

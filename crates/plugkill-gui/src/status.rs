@@ -514,6 +514,22 @@ mod tests {
         assert_eq!(s.bus_state("display_watching"), None);
     }
 
+    /// `blind` and `waiting` are not watched. A word this client does not
+    /// know falls back to the flag, as a daemon without `bus_states` does.
+    #[test]
+    fn test_blind_and_waiting_are_not_watched_and_an_unknown_word_reads_the_flag() {
+        let s = status(serde_json::json!({
+            "usb_watching": true, "power_watching": true, "lid_watching": true,
+            "pci_watching": true,
+            "bus_states": {"usb": "watching", "power": "blind", "lid": "waiting", "pci": "asleep"}
+        }));
+        let watched: Vec<&str> = s.buses().iter().filter(|b| b.2).map(|b| b.1).collect();
+        assert_eq!(watched, ["USB", "PCI"]);
+        assert_eq!(s.bus_state("power_watching"), Some(BusState::Blind));
+        assert_eq!(s.bus_state("lid_watching"), Some(BusState::Waiting));
+        assert_eq!(s.bus_state("pci_watching"), None);
+    }
+
     /// An older daemon sends no `bus_states`: the flags decide, as before,
     /// and a bus they switch on never reads as degraded.
     #[test]

@@ -24,7 +24,8 @@ pub enum Body {
 }
 
 /// A tile's lamp: green while the bus is watched, amber while it is switched
-/// on but `monitor_only` or `no_baseline`, unlit while it is off.
+/// on but `monitor_only`, `no_baseline`, `blind` or `waiting`, unlit while it
+/// is off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lamp {
     On,
@@ -121,7 +122,12 @@ pub fn build(state: &TrayState, status: Option<&Status>) -> Model {
                 },
                 value: tile_value(s, key, on),
                 lamp: match s.bus_state(key) {
-                    Some(BusState::MonitorOnly | BusState::NoBaseline) => Lamp::Warn,
+                    Some(
+                        BusState::MonitorOnly
+                        | BusState::NoBaseline
+                        | BusState::Blind
+                        | BusState::Waiting,
+                    ) => Lamp::Warn,
                     _ if on => Lamp::On,
                     _ => Lamp::Off,
                 },
@@ -184,6 +190,10 @@ pub fn tile_value(s: &Status, key: &str, watched: bool) -> String {
     match s.bus_state(key) {
         Some(BusState::MonitorOnly) => return "monitor only".into(),
         Some(BusState::NoBaseline) => return "no baseline".into(),
+        Some(BusState::Blind) => return "blind".into(),
+        Some(BusState::Waiting) if key == "power_watching" => return "waits for AC".into(),
+        Some(BusState::Waiting) if key == "lid_watching" => return "waits for open lid".into(),
+        Some(BusState::Waiting) => return "waiting".into(),
         _ => {}
     }
     if !watched {
@@ -551,6 +561,64 @@ mod tests {
                 ("Network", "off", Lamp::Off),
                 ("Lid", "off", Lamp::Off),
                 ("PCI", "no baseline", Lamp::Warn),
+                ("Display", "off", Lamp::Off),
+            ]
+        );
+    }
+
+    fn tiles(m: &Model) -> Vec<(&str, &str, Lamp)> {
+        m.tiles
+            .iter()
+            .map(|t| (t.name, t.value.as_str(), t.lamp))
+            .collect()
+    }
+
+    /// A power check that cannot see the charger degrades the header, and
+    /// its tile is amber. It does not count as watched.
+    #[test]
+    fn test_a_blind_power_check_degrades_and_shows_amber() {
+        let s = watching_all(serde_json::json!({
+            "power_watching": true, "power_state": "ac",
+            "bus_states": {
+                "usb": "watching", "thunderbolt": "off", "sdcard": "off", "power": "blind",
+                "network": "off", "lid": "off", "pci": "watching", "display": "off"
+            }
+        }));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(m.title, "Degraded");
+        assert_eq!(m.detail, "pulling the charger is not seen");
+        assert_eq!(m.watching, "Watching 2 of 8");
+        assert_eq!(tiles(&m)[3], ("Power", "blind", Lamp::Warn));
+    }
+
+    /// A power and a lid check that wait keep the header armed. Both tiles
+    /// are amber and say what starts them, and neither counts as watched.
+    #[test]
+    fn test_checks_that_wait_stay_armed_and_show_amber() {
+        let s = watching_all(serde_json::json!({
+            "power_watching": true, "power_state": "battery",
+            "lid_watching": true, "lid_state": "closed",
+            "bus_states": {
+                "usb": "watching", "thunderbolt": "off", "sdcard": "off", "power": "waiting",
+                "network": "off", "lid": "waiting", "pci": "watching", "display": "off"
+            }
+        }));
+        let m = build(&TrayState::from_status(Some(&s)), Some(&s));
+        assert_eq!(
+            (m.title.as_str(), m.pill),
+            ("Armed", ("enforce", "pill-armed"))
+        );
+        assert_eq!(m.watching, "Watching 2 of 8");
+        assert_eq!(
+            tiles(&m),
+            [
+                ("USB", "7", Lamp::On),
+                ("Thunderbolt", "off", Lamp::Off),
+                ("SD card", "off", Lamp::Off),
+                ("Power", "waits for AC", Lamp::Warn),
+                ("Network", "off", Lamp::Off),
+                ("Lid", "waits for open lid", Lamp::Warn),
+                ("PCI", "23", Lamp::On),
                 ("Display", "off", Lamp::Off),
             ]
         );

@@ -60,7 +60,8 @@ first or last in its section: two entries added there conflict. -->
   the kill when the config directory is a symlink, and a dry run says that
   only the link would be removed. What a kill removes has not changed.
 - The `status` reply has three more fields: `bus_states`, which gives each
-  bus as `watching`, `monitor_only`, `no_baseline` or `off`;
+  bus as `watching`, `monitor_only`, `no_baseline`, `blind`, `waiting` or
+  `off`;
   `kill_started`, true once a kill has started; and `sleep_ms` from the
   config. The answer to `learn` gives the length of learning mode in
   seconds as `learn_until_secs`.
@@ -254,12 +255,18 @@ first or last in its section: two entries added there conflict. -->
 - The tray, the dashboard and `plugkill --status` count a bus as watched
   only when it is compared against a baseline. A bus that is switched on
   but has policy `monitor` or no baseline is left out of "Watching N of
-  8", of the tooltip's list of buses and of the `Watching:` line.
+  8", of the tooltip's list of buses and of the `Watching:` line. So is
+  a power check that cannot see the charger come out, which reads `blind`
+  and makes the state Degraded, and a power or lid check that waits for
+  AC or an open lid, which reads `waiting` and leaves the state Armed.
+  Both show an amber tile. A docked laptop with the lid closed and lid
+  policy `kill` now reads `waiting` for the lid, with an amber tile.
   `plugkill --status` starts with a line `Protection:` and has a block
-  `Buses:` with the state of each bus. In learning mode the tray tooltip
-  reads "violations are logged, nothing is killed", as in dry run, instead
-  of the number of violations, which stays in the menu and in the
-  dashboard footer.
+  `Buses:` with the state of each bus, and a line `Waiting:` that names
+  each check that waits and what starts it. In learning mode the tray
+  tooltip reads "violations are logged, nothing is killed", as in dry
+  run, instead of the number of violations, which stays in the menu and
+  in the dashboard footer.
 - At start the daemon logs how many entries each whitelist has, and when
   it captures a baseline, at start, on re-arm and on reload, how many
   devices each bus has. The entries and the devices themselves are logged

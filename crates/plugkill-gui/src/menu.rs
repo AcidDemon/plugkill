@@ -578,6 +578,73 @@ mod tests {
     }
 
     #[test]
+    fn test_blind_and_waiting_buses_are_not_counted_as_watched() {
+        for (power, lid, header, rows) in [
+            (
+                "blind",
+                "watching",
+                "Degraded, pulling the charger is not seen",
+                [("Power supply: blind", false), ("Lid: open", true)],
+            ),
+            (
+                "waiting",
+                "waiting",
+                "Armed, enforce mode",
+                [
+                    ("Power supply: waits for AC", false),
+                    ("Lid: waits for open lid", false),
+                ],
+            ),
+        ] {
+            let s = status(serde_json::json!({
+                "last_poll_ms_ago": 180, "usb_watching": true, "usb_devices": 4,
+                "power_watching": true, "power_state": "ac",
+                "lid_watching": true, "lid_state": "open",
+                "bus_states": {"usb": "watching", "power": power, "lid": lid}
+            }));
+            let state = TrayState::from_status(Some(&s));
+            let entries = build(&state, Some(&s), None);
+            assert!(
+                matches!(&entries[0], Entry::Header { text, .. } if text == header),
+                "{:?}",
+                entries[0]
+            );
+            let (label, children) = entries
+                .iter()
+                .find_map(|e| match e {
+                    Entry::Submenu {
+                        label, children, ..
+                    } if label.starts_with("Watching") => Some((label, children)),
+                    _ => None,
+                })
+                .expect("watching submenu");
+            let watched = 1 + rows.iter().filter(|(_, on)| *on).count();
+            assert_eq!(*label, format!("Watching {watched} of 8"));
+            for ((text, on), icon) in rows.into_iter().zip([
+                if power == "watching" {
+                    "power-on"
+                } else {
+                    "power-off"
+                },
+                if lid == "watching" {
+                    "lid-on"
+                } else {
+                    "lid-off"
+                },
+            ]) {
+                assert!(
+                    children.contains(&Entry::Check {
+                        label: text.into(),
+                        checked: on,
+                        icon
+                    }),
+                    "{children:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_bus_icons_follow_the_bus_list() {
         assert_eq!(BUS_ICONS.len(), plugkill_core::ipc::BUSES.len());
         for (&(key, _), (yes, no)) in plugkill_core::ipc::BUSES.iter().zip(BUS_ICONS) {
