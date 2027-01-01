@@ -6,7 +6,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use tempfile::TempDir;
 
-/// Helper: create a temp config file with given TOML content and return (dir, path).
 fn write_config(content: &str) -> (TempDir, std::path::PathBuf) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("config.toml");
@@ -331,7 +330,7 @@ fn fake_daemon(
     (dir, path, daemon)
 }
 
-/// W10: a reload the daemon refuses fails at the shell too, with its reason.
+/// A reload the daemon refuses fails at the shell too, with its reason.
 #[test]
 fn test_client_reload_exits_non_zero_on_an_error_reply() {
     let (_dir, socket, daemon) = fake_daemon(

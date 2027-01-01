@@ -313,7 +313,6 @@ fn main() {
         return;
     }
 
-    // Handle client commands (connect to running daemon via socket)
     let raw_json = cli.json;
     if let Some(timeout) = cli.disarm {
         let req = serde_json::json!({"command": "disarm", "timeout_secs": timeout});
@@ -475,7 +474,6 @@ fn main() {
         }
     };
 
-    // CLI overrides
     if cli.dry_run {
         cfg.general.dry_run = true;
     }
@@ -587,7 +585,7 @@ fn main() {
         info!("starting in LEARN mode: violations will be logged but not acted upon");
     }
     // The path the daemon actually loaded, so `status` reports it rather than
-    // a client guessing the default (C1, H1). Resolved: a relative --config
+    // a client guessing the default. Resolved: a relative --config
     // means nothing to a client with its own cwd. Falls back to the argument
     // when the file is not there yet.
     let config_path = std::fs::canonicalize(&cli.config).unwrap_or_else(|_| cli.config.clone());
@@ -752,7 +750,6 @@ fn main() {
         None
     };
 
-    // Acquire sleep inhibitor if lid monitoring is enabled
     let mut inhibitor_retry = InhibitorRetry::default();
     let mut sleep_inhibitor = if cfg.general.watch_lid {
         let (inhibitor, line) = start_lid_watch(
@@ -883,7 +880,6 @@ fn main() {
             );
         };
 
-    // Main polling loop
     while !stopping.load(Ordering::Relaxed) {
         let sleep_duration = poll_once(
             BootInstant::now(),
@@ -987,7 +983,7 @@ fn poll_once<T>(
         }
         // One warning per allowance as its deadline comes up, so the
         // journal says why the device is about to turn into a violation
-        // before it does. Spec C2.
+        // before it does.
         for (selector, left) in st.allowances.due_to_warn(now, EXPIRY_WARN_AHEAD) {
             warn!(
                 "allowance {selector} expires in {}s, the device will become a violation",
@@ -996,7 +992,7 @@ fn poll_once<T>(
         }
         // An expired allowance is dropped here rather than silently: the
         // device it covered is still plugged in and becomes a violation on
-        // this very poll. Spec C2.
+        // this very poll.
         for gone in st.allowances.sweep(now) {
             info!(
                 "allowance expired: {}{}, no longer accepted",
@@ -1034,7 +1030,6 @@ fn poll_once<T>(
     // it happens.
     let (suspends, mut suspend_ended) = wake.take_suspends(SleepClocks::now());
 
-    // Handle config reload
     {
         let mut st = daemon_state.lock().unwrap();
         if st.reload_pending {
@@ -1180,7 +1175,7 @@ fn poll_once<T>(
     };
 
     // A device appearing while a pairing window is open is admitted rather
-    // than killed for, and the window closes behind it. Spec B1, B2.
+    // than killed for, and the window closes behind it.
     let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
 
     if violation.is_none() {
@@ -1657,7 +1652,7 @@ fn sd_notify(socket: Option<&OsStr>, message: &[u8], wait: Duration) -> std::io:
     Ok(())
 }
 
-/// How far ahead of an allowance expiry the daemon warns. Spec C2.
+/// How far ahead of an allowance expiry the daemon warns.
 const EXPIRY_WARN_AHEAD: Duration = Duration::from_secs(60);
 
 /// What a poll iteration does with the state it drained under the lock.
@@ -2113,7 +2108,7 @@ fn inhibit_delay_warning(limit_usec: u64, deadline_secs: u64) -> Option<String> 
 /// the window admitted it, in which case it became an allowance and the daemon
 /// logs what it took in. Only an appearance with a device identity is
 /// admissible: an event, an enumeration failure and a device being removed all
-/// stay violations. Spec B1, B2, E6.
+/// stay violations.
 fn admit_or_keep(
     state: &Arc<Mutex<DaemonState>>,
     violation: Violation,
@@ -2143,7 +2138,7 @@ fn admit_or_keep(
 /// Check all active buses for violations, with the USB enumeration passed in
 /// so a test can change what the bus holds. Returns the first violation found,
 /// with the identity of the device behind it so `allow_last` and the pairing
-/// window have something to act on. Spec F1.
+/// window have something to act on.
 fn detect_violations_with(
     enumerate_usb: impl FnOnce() -> Result<DeviceSnapshot, Error>,
     config_arc: &Arc<RwLock<config::Config>>,
@@ -2155,7 +2150,6 @@ fn detect_violations_with(
     let bl = baselines.read().unwrap();
     let allowed = allowed_ids(daemon_state, now);
 
-    // USB check
     if cfg.general.watch_usb
         && let Some(ref baseline) = bl.usb
     {
@@ -2298,8 +2292,7 @@ fn allowed_ids(daemon_state: &Arc<Mutex<DaemonState>>, now: BootInstant) -> Hash
 /// filters at enumeration rather than against a whitelist snapshot, so that is
 /// where its allowances go: the same point the config exception is already
 /// applied. Config entries that are full selectors match exactly; shorter
-/// entries keep their substring match. Allowances must match one selector
-/// exactly. Spec A4.
+/// entries keep their substring match. Allowances must match one selector exactly.
 fn pci_ignore(
     cfg: &config::Config,
     allowed: &HashSet<DeviceRef>,
@@ -2315,7 +2308,7 @@ fn pci_ignore(
 /// Blank every connector holding an allowed monitor. Applied to both sides of
 /// a comparison it makes that monitor invisible: it matches on whatever port
 /// it is plugged into, and a different monitor on the same port still reads as
-/// a change. Identity, never connector name. Spec A2a, A4.
+/// a change. Identity, never connector name.
 fn hide_allowed_displays(
     snapshot: &display::DisplaySnapshot,
     allowed: &HashSet<DeviceRef>,
@@ -2342,7 +2335,7 @@ fn hide_allowed_displays(
 /// still existed, and revoking would do nothing. Skipping it means the device
 /// is accepted because of the allowance and for no other reason, so revoking
 /// makes it read as newly appeared on the next poll. PCI is absent here
-/// because it is filtered at enumeration by `pci_ignore`. Spec C3, F3.
+/// because it is filtered at enumeration by `pci_ignore`.
 ///
 /// Only the buses in `captured` are stripped. A standing baseline taken
 /// before the allowance existed already accounts for the device: on USB,
@@ -2426,7 +2419,7 @@ fn buses_to_capture(g: &config::GeneralConfig, bl: &Baselines, only_missing: boo
 }
 
 /// Check for PCI add/remove violations, carrying the selector of the device
-/// behind one so `pair` and `allow_last` have something to act on (F1). A
+/// behind one so `pair` and `allow_last` have something to act on. A
 /// removal keeps no identity: there is nothing plugged in to allow. Enumeration
 /// failure is logged rather than treated as a kill, since the FreeBSD backend
 /// shells out to pciconf.
@@ -2476,7 +2469,7 @@ fn check_pci_violation(
 /// disappearing, connecting or disconnecting, or a different monitor on the
 /// same connector. Carries the monitor's EDID identity when the change names
 /// one, so `pair` and `allow_last` can allow that monitor and not the port it
-/// happens to sit in (F1, A2a).
+/// happens to sit in.
 fn check_display_violation(
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
@@ -2515,8 +2508,7 @@ fn check_display_violation(
 /// The monitor a display change names, when it names one. A replacement
 /// carries the new panel's identity; a connector appearing or connecting is
 /// looked up in the snapshot that reported it. A disconnect, a connector
-/// vanishing and a platform that reports only a counter have no monitor to
-/// allow. Spec A2a, B6.
+/// vanishing and a platform that reports only a counter have no monitor to allow.
 fn display_identity(
     change: &display::DisplayChange,
     current: &display::DisplaySnapshot,
@@ -2607,7 +2599,7 @@ fn check_power_violation_with(
     if cfg.power.policy == PowerPolicy::Monitor {
         st.power_grace = None;
         if current != baseline_power {
-            info!("power state changed: {baseline_power} → {current} (monitor mode, no action)");
+            info!("power state changed: {baseline_power} -> {current} (monitor mode, no action)");
             // The baseline moves with the reading, or the same transition is
             // logged again on every poll for as long as the cable stays out.
             drop(st);
@@ -3163,7 +3155,6 @@ type UsbNames = HashMap<(String, String), String>;
 fn capture_usb_baseline() -> Result<(DeviceSnapshot, UsbNames), Error> {
     let snapshot = usb::enumerate_devices()?;
 
-    // Build name lookup from detailed enumeration (best-effort)
     let names = usb::enumerate_devices_detailed()
         .map(|devices| {
             devices
@@ -3433,7 +3424,6 @@ fn capture_baselines_with(
         let state = read_power();
         info!("power baseline: {state}");
         bl.power = Some(state);
-        // Reset power trigger state on baseline capture
         let mut st = daemon_state.lock().unwrap();
         st.power_unplug_at = None;
         st.power_trigger_once_fired = false;
@@ -4039,7 +4029,7 @@ fn protection_lowered(old: &config::Config, new: &config::Config) -> Vec<String>
 /// Build a DeviceSnapshot from the USB whitelist config entries plus any
 /// active USB allowance. An allowance counts for one instance, the same as a
 /// whitelist entry with count 1, so it is consulted at exactly the point the
-/// config exception already is. Spec A4, F2.
+/// config exception already is.
 fn build_usb_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) -> DeviceSnapshot {
     let mut map = HashMap::new();
     for entry in &cfg.whitelist.devices {
@@ -4057,8 +4047,7 @@ fn build_usb_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) -> De
     DeviceSnapshot::from_map(map)
 }
 
-/// The thunderbolt whitelist config entries plus any active Thunderbolt
-/// allowance. Spec A4, F2.
+/// The thunderbolt whitelist config entries plus any active Thunderbolt allowance.
 fn build_thunderbolt_whitelist(
     cfg: &config::Config,
     allowed: &HashSet<DeviceRef>,
@@ -4079,7 +4068,6 @@ fn build_thunderbolt_whitelist(
 }
 
 /// The SD card whitelist config entries plus any active SD card allowance.
-/// Spec A4, F2.
 fn build_sdcard_whitelist(cfg: &config::Config, allowed: &HashSet<DeviceRef>) -> SdCardSnapshot {
     SdCardSnapshot::from_set(
         cfg.sdcard_whitelist
@@ -4290,7 +4278,7 @@ mod tests {
         cfg
     }
 
-    /// G1, the property that separates an allowance from a disarm. A captured
+    /// The property that separates an allowance from a disarm. A captured
     /// baseline must not contain an allowed device: if it did, the device
     /// would stay accepted after the allowance was revoked and revoking would
     /// do nothing.
@@ -4320,7 +4308,7 @@ mod tests {
     /// it with, so a baseline holding two of the same id keeps the other one.
     /// Dropping the whole entry left the live count one above what the
     /// baseline and the whitelist allow between them: a kill with no hardware
-    /// change at all. Spec C3, A4.
+    /// change at all.
     #[test]
     fn test_an_allowance_takes_one_instance_out_of_the_baseline_not_the_entry() {
         let cfg = config::Config::default();
@@ -4381,7 +4369,7 @@ mod tests {
         );
     }
 
-    /// G1 and C5 through the function the daemon actually calls. Asserting on
+    /// The baseline skip, through the function the daemon actually calls. Asserting on
     /// `skip_allowed` alone cannot catch the call going missing from
     /// `capture_baselines`, which would turn every allowance back into a
     /// permanent baseline promotion.
@@ -4418,7 +4406,7 @@ mod tests {
         );
     }
 
-    /// A4 for Thunderbolt: the allowance reaches both the baseline skip and
+    /// Thunderbolt: the allowance reaches both the baseline skip and
     /// the whitelist, and revoking turns the dock back into a violation.
     #[test]
     fn test_a_thunderbolt_allowance_covers_the_dock_until_it_is_revoked() {
@@ -4432,7 +4420,7 @@ mod tests {
         let baseline = bl.thunderbolt.expect("the baseline is still there");
         let current = ThunderboltSnapshot::from_set([dock.clone()].into());
 
-        assert!(baseline.devices().is_empty(), "C3: not in the baseline");
+        assert!(baseline.devices().is_empty(), "not in the baseline");
         assert_eq!(
             current.detect_changes(&baseline, &build_thunderbolt_whitelist(&cfg, &grant)),
             None,
@@ -4448,8 +4436,7 @@ mod tests {
         );
     }
 
-    /// The same for SD card, the third bus that matches against a whitelist
-    /// snapshot. Spec A4.
+    /// The same for SD card, the third bus that matches against a whitelist snapshot.
     #[test]
     fn test_an_sdcard_allowance_covers_the_card_until_it_is_revoked() {
         let cfg = config::Config::default();
@@ -4462,7 +4449,7 @@ mod tests {
         let baseline = bl.sdcard.expect("the baseline is still there");
         let current = SdCardSnapshot::from_set([card.clone()].into());
 
-        assert!(baseline.devices().is_empty(), "C3: not in the baseline");
+        assert!(baseline.devices().is_empty(), "not in the baseline");
         assert_eq!(
             current.detect_changes(&baseline, &build_sdcard_whitelist(&cfg, &grant)),
             None,
@@ -4475,7 +4462,7 @@ mod tests {
         );
     }
 
-    /// G3 at the layer that decides it. Only an appearance carrying a device
+    /// What a window admits, at the layer that decides it. Only an appearance carrying a device
     /// identity may be swallowed by a window: without that guard a device
     /// yanked out during one becomes an allowance and the kill switch does
     /// not fire on the yank.
@@ -4516,7 +4503,7 @@ mod tests {
         );
     }
 
-    /// W9: a window whose expiry the clock cannot hold panicked the poll
+    /// A window whose expiry the clock cannot hold panicked the poll
     /// thread when the next device appeared. The device stays a violation.
     #[test]
     fn test_a_window_that_cannot_build_its_expiry_keeps_the_violation() {
@@ -4588,7 +4575,7 @@ mod tests {
         assert_eq!(learn(&["--learn", "--json"]), Some(None));
     }
 
-    /// W9: a socket handler that panicked with the state lock held poisoned
+    /// A socket handler that panicked with the state lock held poisoned
     /// it, and the poll loop died on its next lock. The calls the poll loop
     /// makes still get the state.
     #[test]
@@ -4616,7 +4603,7 @@ mod tests {
         );
     }
 
-    /// G11 on the path a grant runs: the change has to carry the monitor it
+    /// On the path a grant runs: the change has to carry the monitor it
     /// names, or `pair` and `allow_last` are inert for the display bus.
     #[test]
     fn test_a_display_change_carries_the_monitor_it_names() {
@@ -4647,10 +4634,10 @@ mod tests {
         }
     }
 
-    /// The other half of G11: that identity becomes a display allowance, on
+    /// The other half: that identity becomes a display allowance, on
     /// the monitor and not the port. Linux only, because `admit_or_keep`
     /// passes the build-time `DISPLAY_IDENTITY` and a build without connector
-    /// data refuses a display by design (A2b).
+    /// data refuses a display by design.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_a_pairing_window_allows_the_monitor_a_swap_brought_in() {
@@ -4686,7 +4673,7 @@ mod tests {
         assert!(st.pairing.is_none(), "the window closed behind it");
     }
 
-    /// G2. The allowance is the only reason the device is accepted, so
+    /// The allowance is the only reason the device is accepted, so
     /// dropping it makes the device read as newly appeared.
     #[test]
     fn test_revoking_an_allowance_makes_the_device_a_violation() {
@@ -4712,7 +4699,7 @@ mod tests {
         );
     }
 
-    /// G8. An expiry drops the allowance, and the device is still plugged in.
+    /// An expiry drops the allowance, and the device is still plugged in.
     #[test]
     fn test_an_expired_allowance_is_dropped_and_the_device_becomes_a_violation() {
         let cfg = config::Config::default();
@@ -4745,7 +4732,7 @@ mod tests {
         );
     }
 
-    /// G11. The monitor is the identity, never the port: the swap an attacker
+    /// The monitor is the identity, never the port: the swap an attacker
     /// would make is plugging a different panel into the allowed socket.
     #[test]
     fn test_a_display_allowance_follows_the_monitor_not_the_port() {
@@ -4753,7 +4740,7 @@ mod tests {
         let theirs = monitor("DEL", 0x4321, 42);
         let grant = allowed([DeviceRef::Display(mine.clone())]);
 
-        // What C3 leaves behind once the monitor is allowed: a baseline with
+        // What is left once the monitor is allowed: a baseline with
         // nothing on either port.
         let baseline = hide_allowed_displays(
             &display::DisplaySnapshot::from_connectors(vec![
@@ -4791,7 +4778,7 @@ mod tests {
     }
 
     /// A PCI allowance is applied where the config exception already is, at
-    /// enumeration, but matched exactly rather than as a substring. Spec A4.
+    /// enumeration, but matched exactly rather than as a substring.
     #[test]
     fn test_a_pci_allowance_joins_the_enumeration_exact_list() {
         let mut cfg = config::Config::default();
@@ -5592,7 +5579,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(262, 3600))));
     }
 
-    /// C5: the clocks show the sleep before `PrepareForSleep(false)` comes.
+    /// The clocks show the sleep before `PrepareForSleep(false)` comes.
     /// The grace starts again once, and neither a second check nor the late
     /// `false` starts it again.
     #[test]
@@ -5616,7 +5603,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(72, 3600))));
     }
 
-    /// C5: a suspend that is announced and never happens ends 300 s after
+    /// A suspend that is announced and never happens ends 300 s after
     /// its first signal. A second signal does not move that end.
     #[test]
     fn test_a_suspend_that_never_happens_ends_300_seconds_after_its_first_signal() {
@@ -5636,7 +5623,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(370, 0))));
     }
 
-    /// C5: `true`, the link goes down, `false` and `true` with no check
+    /// `true`, the link goes down, `false` and `true` with no check
     /// between them. The held grace of the first suspend fires.
     #[test]
     fn test_a_held_grace_fires_at_a_second_suspend_no_check_saw_begin() {
@@ -5649,7 +5636,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(22, 0))));
     }
 
-    /// C5: the check that starts a held grace again does not fire it, also
+    /// The check that starts a held grace again does not fire it, also
     /// on a pass where power and lid get the going-to-sleep flag. Here the
     /// signal came after the pass took the flag and before it read the
     /// count.
@@ -5681,7 +5668,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(31, 3600))));
     }
 
-    /// C5: a grace that is counting down when the suspend signal comes ends
+    /// A grace that is counting down when the suspend signal comes ends
     /// there and fires, as before.
     #[test]
     fn test_a_grace_counting_before_the_signal_fires_at_the_signal() {
@@ -5693,7 +5680,7 @@ mod tests {
         assert!(is_network_violation(rig.check("down", at(2, 0))));
     }
 
-    /// C5: with `grace_secs = 0` a link that goes down while suspending
+    /// With `grace_secs = 0` a link that goes down while suspending
     /// fires at once.
     #[test]
     fn test_without_a_grace_a_link_down_while_suspending_fires_at_once() {
@@ -6751,7 +6738,7 @@ mod tests {
         );
     }
 
-    /// W10: one line for each kind of change that lowers protection, and
+    /// One line for each kind of change that lowers protection, and
     /// none for a reload that changes nothing or only raises it.
     #[test]
     fn test_protection_lowered_names_each_change_that_weakens_the_config() {
@@ -9503,7 +9490,7 @@ mod tests {
         ));
     }
 
-    /// C1: a `learn` between the answer and the poll does not call off a
+    /// A `learn` between the answer and the poll does not call off a
     /// kill the relay was told is on its way.
     #[test]
     fn test_an_accepted_kill_runs_when_learn_comes_before_the_poll() {
@@ -9521,7 +9508,7 @@ mod tests {
         assert!(kill.description.contains("peer lost power"));
     }
 
-    /// C3: a reload that switches dry run on between the answer and the poll
+    /// A reload that switches dry run on between the answer and the poll
     /// leaves the kill real, so no record stays behind while the daemon
     /// patrols.
     #[test]
@@ -9611,7 +9598,7 @@ mod tests {
         );
     }
 
-    /// C4: a poll whose reset of the count is held between its read and its
+    /// A poll whose reset of the count is held between its read and its
     /// write while `handle_kill` comes in. The kill waits for the state lock,
     /// and the record survives the reset.
     #[test]
