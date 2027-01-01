@@ -237,15 +237,34 @@ pub enum BusState {
     NoBaseline,
     /// Switched off in the config.
     Off,
+    /// Power only: watched with a policy that kills, on a machine with no AC
+    /// supply plugkill can read, so pulling the charger is never seen.
+    Blind,
+    /// Power or lid: watched with a policy that kills, with a baseline of
+    /// battery or a closed lid. Nothing can be pulled or closed yet, and the
+    /// check starts by itself when a poll reads AC, or the lid open.
+    Waiting,
 }
 
 impl BusState {
+    /// Every state. `of` reads only these.
+    pub const ALL: [BusState; 6] = [
+        BusState::Watching,
+        BusState::MonitorOnly,
+        BusState::NoBaseline,
+        BusState::Off,
+        BusState::Blind,
+        BusState::Waiting,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             BusState::Watching => "watching",
             BusState::MonitorOnly => "monitor_only",
             BusState::NoBaseline => "no_baseline",
             BusState::Off => "off",
+            BusState::Blind => "blind",
+            BusState::Waiting => "waiting",
         }
     }
 
@@ -254,14 +273,9 @@ impl BusState {
     /// that predates it, or when the value is one this client does not know.
     pub fn of(bus_states: Option<&serde_json::Value>, watching_key: &str) -> Option<BusState> {
         let value = bus_states?.get(bus_state_key(watching_key))?.as_str()?;
-        [
-            BusState::Watching,
-            BusState::MonitorOnly,
-            BusState::NoBaseline,
-            BusState::Off,
-        ]
-        .into_iter()
-        .find(|state| state.as_str() == value)
+        BusState::ALL
+            .into_iter()
+            .find(|state| state.as_str() == value)
     }
 }
 
@@ -411,8 +425,10 @@ impl Protection {
         let buses: Vec<_> = BUSES
             .iter()
             .filter_map(|&(key, label)| match BusState::of(s.bus_states, key)? {
-                state @ (BusState::MonitorOnly | BusState::NoBaseline) => Some((label, state)),
-                BusState::Watching | BusState::Off => None,
+                state @ (BusState::MonitorOnly | BusState::NoBaseline | BusState::Blind) => {
+                    Some((label, state))
+                }
+                BusState::Watching | BusState::Off | BusState::Waiting => None,
             })
             .collect();
         if !buses.is_empty() {
@@ -495,9 +511,13 @@ fn degraded_detail(buses: &[(&str, BusState)]) -> String {
     if !logged.is_empty() {
         parts.push(format!("changes on {} are only logged", and_list(&logged)));
     }
-    let blind = named(BusState::NoBaseline);
-    if !blind.is_empty() {
-        parts.push(format!("no baseline for {}", and_list(&blind)));
+    let no_baseline = named(BusState::NoBaseline);
+    if !no_baseline.is_empty() {
+        parts.push(format!("no baseline for {}", and_list(&no_baseline)));
+    }
+    // Only the power bus reads blind.
+    if !named(BusState::Blind).is_empty() {
+        parts.push("pulling the charger is not seen".to_string());
     }
     parts.join(", ")
 }
@@ -598,6 +618,18 @@ fn format_status(data: &serde_json::Value) -> String {
         .collect();
     if !watching.is_empty() {
         out.push(format!("Watching:   {}", watching.join(", ")));
+    }
+    let waiting: Vec<String> = BUSES
+        .iter()
+        .filter(|(key, _)| BusState::of(data.get("bus_states"), key) == Some(BusState::Waiting))
+        .map(|&(key, label)| match key {
+            "power_watching" => format!("{label} until AC is connected"),
+            "lid_watching" => format!("{label} until the lid is opened"),
+            _ => label.to_string(),
+        })
+        .collect();
+    if !waiting.is_empty() {
+        out.push(format!("Waiting:    {}", waiting.join(", ")));
     }
     // Printed as the daemon spells them, so a state this client does not know
     // still shows. A daemon older than `bus_states` gets no Buses block.
@@ -1957,6 +1989,143 @@ services.plugkill.settings.pci.ignore = [
         );
         assert_eq!(BusState::of(Some(&states), "lid_watching"), None);
         assert_eq!(BusState::of(None, "usb_watching"), None);
+    }
+
+    #[test]
+    fn test_bus_state_of_reads_all_six_words() {
+        let cases = [
+            ("watching", Some(BusState::Watching)),
+            ("monitor_only", Some(BusState::MonitorOnly)),
+            ("no_baseline", Some(BusState::NoBaseline)),
+            ("off", Some(BusState::Off)),
+            ("blind", Some(BusState::Blind)),
+            ("waiting", Some(BusState::Waiting)),
+            ("asleep", None),
+        ];
+        for (word, expected) in cases {
+            let states = serde_json::json!({ "power": word });
+            assert_eq!(
+                BusState::of(Some(&states), "power_watching"),
+                expected,
+                "{word}"
+            );
+        }
+        for state in BusState::ALL {
+            let states = serde_json::json!({ "lid": state.as_str() });
+            assert_eq!(BusState::of(Some(&states), "lid_watching"), Some(state));
+        }
+    }
+
+    /// A power check that cannot see the charger is degraded, alone and
+    /// beside a bus that only logs. A check that waits is not.
+    #[test]
+    fn test_protection_degraded_by_blind_and_not_by_waiting() {
+        let cases = [
+            (
+                serde_json::json!({"usb": "watching", "power": "blind"}),
+                Protection::Degraded {
+                    buses: vec![("Power supply", BusState::Blind)],
+                },
+            ),
+            (
+                serde_json::json!({"usb": "watching", "power": "blind", "pci": "monitor_only"}),
+                Protection::Degraded {
+                    buses: vec![
+                        ("Power supply", BusState::Blind),
+                        ("PCI", BusState::MonitorOnly),
+                    ],
+                },
+            ),
+            (
+                serde_json::json!({"usb": "watching", "power": "waiting", "lid": "waiting"}),
+                Protection::Armed,
+            ),
+            (
+                serde_json::json!({"usb": "watching", "lid": "waiting"}),
+                Protection::Armed,
+            ),
+        ];
+        for (states, expected) in cases {
+            assert_eq!(
+                protection(serde_json::json!({ "bus_states": states })),
+                expected,
+                "{states}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_detail_for_blind_reads_alone_and_joined() {
+        let detail = |buses: Vec<(&'static str, BusState)>| {
+            Protection::Degraded { buses }.title_and_detail().1
+        };
+        assert_eq!(
+            detail(vec![("Power supply", BusState::Blind)]),
+            "pulling the charger is not seen"
+        );
+        assert_eq!(
+            detail(vec![
+                ("USB", BusState::NoBaseline),
+                ("Power supply", BusState::Blind),
+                ("PCI", BusState::MonitorOnly),
+            ]),
+            "changes on PCI are only logged, no baseline for USB, pulling the charger is not seen"
+        );
+    }
+
+    /// A word this client does not know, from a newer daemon, falls back to
+    /// the config flag: the bus counts as watched, as before `bus_states`.
+    #[test]
+    fn test_an_unknown_bus_state_falls_back_to_the_config_flag() {
+        let data = reply(serde_json::json!({
+            "power_watching": true,
+            "bus_states": {"usb": "watching", "power": "asleep"}
+        }));
+        assert_eq!(Protection::from_status(Some(&data)), Protection::Armed);
+        let out = format_status(&data);
+        assert!(out.contains("Watching:   USB, Power supply\n"), "{out}");
+        assert!(!out.contains("Waiting:"), "{out}");
+    }
+
+    #[test]
+    fn test_format_status_for_blind_and_waiting() {
+        let blind = reply(serde_json::json!({
+            "power_watching": true, "lid_watching": true,
+            "bus_states": {"usb": "watching", "power": "blind", "lid": "watching"}
+        }));
+        let out = format_status(&blind);
+        assert!(
+            out.starts_with("Protection: Degraded, pulling the charger is not seen\n"),
+            "{out}"
+        );
+        assert!(out.contains("Watching:   USB, Lid\n"), "{out}");
+        assert!(!out.contains("Waiting:"), "{out}");
+        assert!(out.contains("            Power supply  blind\n"), "{out}");
+
+        let waiting = reply(serde_json::json!({
+            "power_watching": true, "lid_watching": true,
+            "bus_states": {"usb": "watching", "power": "waiting", "lid": "waiting"}
+        }));
+        let out = format_status(&waiting);
+        assert!(
+            out.starts_with("Protection: Armed, enforce mode\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "Watching:   USB\n\
+                 Waiting:    Power supply until AC is connected, Lid until the lid is opened\n"
+            ),
+            "{out}"
+        );
+
+        let neither = reply(serde_json::json!({
+            "power_watching": true, "lid_watching": true,
+            "bus_states": {"usb": "watching", "power": "watching", "lid": "monitor_only"}
+        }));
+        let out = format_status(&neither);
+        assert!(!out.contains("Waiting:"), "{out}");
+        assert!(out.contains("Watching:   USB, Power supply\n"), "{out}");
     }
 
     #[test]
