@@ -875,10 +875,11 @@ fn bus_index(watching_key: &str) -> usize {
 /// `bus_states` with the two states only the `status` reply shows. Power
 /// reads `blind` when pulling the charger cannot be seen: with no AC supply
 /// to read and no unplug time, `check_power_violation_with` never counts the
-/// machine as on battery. Power reads `waiting` on a battery baseline, and
-/// the lid on a closed baseline with no close time: each check starts only
-/// when a poll reads AC, or the lid open. Only a bus that reads `watching`
-/// can change, so the policy comes in through `states`.
+/// machine as on battery. Power reads `waiting` on a battery or unknown
+/// baseline, and the lid on an unknown baseline or on a closed one with no
+/// close time: each check starts only when a poll reads AC, or the lid open.
+/// Only a bus that reads `watching` can change, so the policy comes in
+/// through `states`.
 pub(crate) fn reported_bus_states(
     mut states: [BusState; ipc::BUSES.len()],
     bl: &Baselines,
@@ -888,14 +889,17 @@ pub(crate) fn reported_bus_states(
     if states[power] == BusState::Watching {
         if facts.mains_supply == Some(false) && !facts.power_unplug_recorded {
             states[power] = BusState::Blind;
-        } else if bl.power == Some(PowerState::Battery) {
+        } else if matches!(bl.power, Some(PowerState::Battery | PowerState::Unknown)) {
             states[power] = BusState::Waiting;
         }
     }
     let lid = bus_index("lid_watching");
     if states[lid] == BusState::Watching
-        && bl.lid == Some(LidState::Closed)
-        && !facts.lid_close_recorded
+        && match bl.lid {
+            Some(LidState::Closed) => !facts.lid_close_recorded,
+            Some(LidState::Unknown) => true,
+            Some(LidState::Open) | None => false,
+        }
     {
         states[lid] = BusState::Waiting;
     }
@@ -2216,8 +2220,8 @@ mod tests {
         }
     }
 
-    /// The lid waits only on a closed baseline with no close time. With a
-    /// close time the check can still fire when the lid opens, so it reads
+    /// A closed lid baseline waits only with no close time. With a close
+    /// time the check can still fire when the lid opens, so it reads
     /// `watching`.
     #[test]
     fn test_lid_reads_waiting_by_policy_baseline_and_close_time() {
@@ -2268,6 +2272,62 @@ mod tests {
         ];
         for (watch, policy, baseline, close, expected, why) in cases {
             assert_eq!(lid_reads(watch, policy, baseline, close), expected, "{why}");
+        }
+    }
+
+    /// A power or lid baseline plugkill could not read waits as one of
+    /// battery or closed does. Power with no supply to read stays `blind`.
+    /// A recorded unplug or close time changes nothing there: the checks
+    /// fire nothing from it while the baseline is unknown.
+    #[test]
+    fn test_an_unknown_power_or_lid_baseline_reads_waiting() {
+        use BusState::{Blind, MonitorOnly, Waiting};
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let cases = [
+                (facts(Some(true), false, false), Waiting, "a supply"),
+                (facts(None, false, false), Waiting, "the supply not read"),
+                (facts(Some(false), false, false), Blind, "no supply"),
+                (
+                    facts(Some(true), true, false),
+                    Waiting,
+                    "a supply and a recorded unplug time",
+                ),
+                (
+                    facts(Some(false), true, false),
+                    Waiting,
+                    "no supply and a recorded unplug time",
+                ),
+            ];
+            for (facts, expected, why) in cases {
+                assert_eq!(
+                    power_reads(true, policy, Some(PowerState::Unknown), facts),
+                    expected,
+                    "{policy}: {why}"
+                );
+            }
+        }
+        for supply in [Some(false), Some(true)] {
+            assert_eq!(
+                power_reads(
+                    true,
+                    PowerPolicy::Monitor,
+                    Some(PowerState::Unknown),
+                    facts(supply, false, false)
+                ),
+                MonitorOnly
+            );
+        }
+        for close in [false, true] {
+            assert_eq!(
+                lid_reads(true, LidPolicy::Kill, Some(LidState::Unknown), close),
+                Waiting,
+                "close time {close}"
+            );
+            assert_eq!(
+                lid_reads(true, LidPolicy::Monitor, Some(LidState::Unknown), close),
+                MonitorOnly,
+                "close time {close}"
+            );
         }
     }
 

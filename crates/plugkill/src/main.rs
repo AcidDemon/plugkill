@@ -2567,6 +2567,11 @@ fn check_power_violation_with(
 
     let current = read_power();
 
+    // Taken on battery, or when plugkill could not read the power state:
+    // there is no cable to watch until a poll reads AC. Under monitor the
+    // baseline follows every reading instead.
+    let waiting = baseline_power != PowerState::Ac;
+
     // Only a positive AC reading ends a countdown. A reading of Unknown while
     // one runs counts as still on battery, or a failing read could hold off
     // the kill for as long as it keeps failing.
@@ -2582,7 +2587,7 @@ fn check_power_violation_with(
     // miss a poll that reaches the check.
     let lock_state = if cfg.power.require_locked
         && cfg.power.policy != PowerPolicy::Monitor
-        && baseline_power != PowerState::Battery
+        && baseline_power == PowerState::Ac
         && {
             let st = daemon_state.lock().unwrap();
             on_battery(&st)
@@ -2615,11 +2620,15 @@ fn check_power_violation_with(
             st.power_unplug_at = None;
         }
         st.power_grace = None;
-        if current == PowerState::Ac && baseline_power == PowerState::Battery {
+        if current == PowerState::Ac && waiting {
             // Not under the state lock: capture_baselines takes the two the
             // other way round.
             drop(st);
-            info!("AC connected: the power baseline is now AC, and pulling it is a violation");
+            if baseline_power == PowerState::Battery {
+                info!("AC connected: the power baseline is now AC, and pulling it is a violation");
+            } else {
+                info!("power read as AC: the power baseline is now AC, and the power check starts");
+            }
             baselines.write().unwrap().power = Some(PowerState::Ac);
         }
         return None;
@@ -2629,9 +2638,10 @@ fn check_power_violation_with(
         return None;
     }
 
-    // On battery when the baseline was taken, and no poll has read AC since,
-    // so nothing was unplugged to notice.
-    if baseline_power == PowerState::Battery {
+    // No poll has read AC since the baseline was taken, so nothing was
+    // unplugged to notice. An unplug time restored with an unknown baseline
+    // stays until AC is read, and counts for nothing.
+    if waiting {
         return None;
     }
 
@@ -2905,6 +2915,12 @@ fn check_lid_violation_with(
 
     let current = read_lid();
 
+    // Taken closed, or under policy kill when plugkill could not read the
+    // lid: nothing can close until a poll reads the lid open. Under monitor
+    // an unknown baseline moves only on a close, in the monitor branch below.
+    let waiting = baseline_lid == LidState::Closed
+        || (baseline_lid == LidState::Unknown && cfg.lid.policy == LidPolicy::Kill);
+
     // Only the lid reading open ends a countdown. A reading of Unknown while
     // one runs counts as still closed, or a stalling logind could hold off
     // the kill for as long as the lid stays shut. Only this thread sets
@@ -2920,8 +2936,10 @@ fn check_lid_violation_with(
         let slept_start = st.ended_by_sleep.lid.take();
         // The machine slept before any check saw the suspend, so the grace
         // could only run out during the sleep. A lid that reads open after
-        // the resume does not cancel it.
+        // the resume does not cancel it. A close time restored with an unknown
+        // baseline counts for nothing.
         let fire = cfg.lid.policy != LidPolicy::Monitor
+            && baseline_lid != LidState::Unknown
             && (ends_for_sleep(going_to_sleep, &st.lid_grace)
                 || slept_start.is_some() && slept_start == st.lid_close_at);
         if st.lid_close_at.is_some() && !fire {
@@ -2929,23 +2947,28 @@ fn check_lid_violation_with(
         }
         st.lid_close_at = None;
         st.lid_grace = None;
-        if current == LidState::Open && baseline_lid == LidState::Closed {
+        if current == LidState::Open && waiting {
             // Not under the state lock: capture_baselines takes the two the
             // other way round.
             drop(st);
             if cfg.lid.policy == LidPolicy::Monitor {
                 info!("lid opened (monitor mode, no action)");
-            } else {
+            } else if baseline_lid == LidState::Closed {
                 info!("lid opened: the lid baseline is now open, and closing it is a violation");
+            } else {
+                info!(
+                    "lid read as open: the lid baseline is now open, and closing it is a violation"
+                );
             }
             baselines.write().unwrap().lid = Some(LidState::Open);
         }
         return fire.then(|| "LID VIOLATION: laptop lid closed".to_string());
     }
 
-    // Closed when the baseline was taken, and not read open since, so
-    // nothing closed.
-    if baseline_lid == LidState::Closed {
+    // Not read open since the baseline was taken, so nothing closed. A close
+    // time restored with an unknown baseline stays until the lid reads open,
+    // and counts for nothing.
+    if waiting {
         return None;
     }
 
@@ -3632,29 +3655,38 @@ fn reload_baselines_with(
 }
 
 /// Warn for each watched bus whose policy kills but whose baseline leaves its
-/// check nothing to watch: power taken on battery, the lid taken closed. The
-/// check starts at the first poll that reads AC, or the lid open, which
-/// `check_power_violation_with` and `check_lid_violation_with` take as the
-/// new baseline. Returns the lines it logged.
+/// check nothing to watch: power taken on battery or unknown, the lid taken
+/// closed or unknown. The check starts at the first poll that reads AC, or
+/// the lid open, which `check_power_violation_with` and
+/// `check_lid_violation_with` take as the new baseline. Returns the lines it
+/// logged.
 fn warn_waiting_checks(cfg: &config::Config, bl: &Baselines) -> Vec<String> {
     let mut waiting = Vec::new();
-    if cfg.general.watch_power
-        && cfg.power.policy != PowerPolicy::Monitor
-        && bl.power == Some(PowerState::Battery)
-    {
-        waiting.push(format!(
-            "power baseline is battery with policy {}: the power check starts when AC is connected",
-            cfg.power.policy
-        ));
+    if cfg.general.watch_power && cfg.power.policy != PowerPolicy::Monitor {
+        match bl.power {
+            Some(PowerState::Battery) => waiting.push(format!(
+                "power baseline is battery with policy {}: the power check starts when AC is connected",
+                cfg.power.policy
+            )),
+            Some(PowerState::Unknown) => waiting.push(format!(
+                "power baseline is unknown with policy {}: plugkill could not read the power state when it took the baseline, and the power check starts at the first poll that reads AC",
+                cfg.power.policy
+            )),
+            Some(PowerState::Ac) | None => {}
+        }
     }
-    if cfg.general.watch_lid
-        && cfg.lid.policy == LidPolicy::Kill
-        && bl.lid == Some(LidState::Closed)
-    {
-        waiting.push(format!(
-            "lid baseline is closed with policy {}: the lid check starts when the lid is opened",
-            cfg.lid.policy
-        ));
+    if cfg.general.watch_lid && cfg.lid.policy == LidPolicy::Kill {
+        match bl.lid {
+            Some(LidState::Closed) => waiting.push(format!(
+                "lid baseline is closed with policy {}: the lid check starts when the lid is opened",
+                cfg.lid.policy
+            )),
+            Some(LidState::Unknown) => waiting.push(format!(
+                "lid baseline is unknown with policy {}: plugkill could not read the lid when it took the baseline, and the lid check starts at the first poll that reads the lid open",
+                cfg.lid.policy
+            )),
+            Some(LidState::Open) | None => {}
+        }
     }
     for line in &waiting {
         warn!("{line}");
@@ -6513,6 +6545,350 @@ mod tests {
         }
     }
 
+    /// A power baseline plugkill could not read, as on a machine whose
+    /// charger the kernel lists only later, waits as one taken on battery: no
+    /// reading before AC is a violation, starts a countdown or records an
+    /// unplug time.
+    #[test]
+    fn test_an_unknown_power_baseline_waits() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for grace_secs in [0, 60] {
+                let (config, baselines, state) =
+                    grace_fixture(power_config(policy, grace_secs), |bl| {
+                        bl.power = Some(PowerState::Unknown)
+                    });
+                let case = format!("{policy}, grace {grace_secs}s");
+                for reading in [
+                    PowerState::Unknown,
+                    PowerState::Battery,
+                    PowerState::Unknown,
+                    PowerState::Battery,
+                ] {
+                    let fired = check_power_violation_with(
+                        move || reading,
+                        || None,
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        false,
+                    );
+                    assert_eq!(fired, None, "{case}: {reading}");
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.power_unplug_at, None, "{case}: {reading}");
+                    assert!(st.power_grace.is_none(), "{case}: {reading}");
+                    drop(st);
+                    assert_eq!(
+                        baselines.read().unwrap().power,
+                        Some(PowerState::Unknown),
+                        "{case}: {reading}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first poll that reads AC makes AC the baseline, also after polls
+    /// that read battery, and the next unplug is a violation.
+    #[test]
+    fn test_an_unknown_power_baseline_moves_to_ac_and_the_next_unplug_fires() {
+        use PowerState::{Ac, Battery};
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for readings in [&[Ac, Battery][..], &[Battery, Ac, Battery][..]] {
+                let (config, baselines, state) = grace_fixture(power_config(policy, 0), |bl| {
+                    bl.power = Some(PowerState::Unknown)
+                });
+                let case = format!("{policy}, {readings:?}");
+                for (i, &reading) in readings.iter().enumerate() {
+                    let fired = check_power_violation_with(
+                        move || reading,
+                        || None,
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        false,
+                    );
+                    if i + 1 < readings.len() {
+                        assert_eq!(fired, None, "{case}, step {i}");
+                    } else {
+                        assert!(
+                            fired.is_some_and(|d| d.starts_with("POWER VIOLATION")),
+                            "{case}: the unplug after AC was read fires"
+                        );
+                    }
+                    if reading == Ac {
+                        assert_eq!(baselines.read().unwrap().power, Some(Ac), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// On a Linux machine with no mains supply, a charging battery reads AC
+    /// and a discharging one unknown. The check starts at the AC reading,
+    /// but pulling the charger is not seen, so nothing fires however long it
+    /// stays out.
+    #[test]
+    fn test_an_unknown_power_baseline_moved_to_ac_without_a_mains_supply_never_fires() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for grace_secs in [0, 60] {
+                let (config, baselines, state) =
+                    grace_fixture(power_config(policy, grace_secs), |bl| {
+                        bl.power = Some(PowerState::Unknown)
+                    });
+                let case = format!("{policy}, grace {grace_secs}s");
+                let check = |reading: PowerState, at: BootInstant| {
+                    check_power_violation_with(
+                        move || reading,
+                        || None,
+                        &config,
+                        &baselines,
+                        &state,
+                        move || at,
+                        false,
+                    )
+                };
+                let t0 = BootInstant::now();
+
+                assert_eq!(check(PowerState::Ac, t0), None, "{case}");
+                assert_eq!(baselines.read().unwrap().power, Some(PowerState::Ac));
+                for secs in [1, 100, 10_000] {
+                    assert_eq!(check(PowerState::Unknown, after(t0, secs)), None, "{case}");
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.power_unplug_at, None, "{case}, +{secs}s");
+                    assert!(st.power_grace.is_none(), "{case}, +{secs}s");
+                }
+            }
+        }
+    }
+
+    /// After the move, the grace period runs as with a baseline taken on AC:
+    /// the unplug starts it, AC coming back clears it, it fires when it runs
+    /// out, and it fires when the system goes to sleep while it runs.
+    #[test]
+    fn test_a_power_grace_after_an_unknown_baseline_moved_to_ac() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 60), |bl| {
+                bl.power = Some(PowerState::Unknown)
+            });
+            let check = |reading: PowerState, at: BootInstant, going_to_sleep: bool| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    move || at,
+                    going_to_sleep,
+                )
+            };
+            let t0 = BootInstant::now();
+
+            assert_eq!(check(PowerState::Battery, t0, false), None, "{policy}");
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+            assert_eq!(check(PowerState::Ac, t0, false), None, "{policy}");
+
+            let t1 = after(t0, 10);
+            assert_eq!(check(PowerState::Battery, t1, false), None, "{policy}");
+            let st = state.lock().unwrap();
+            assert!(st.power_grace.is_some(), "{policy}: the unplug starts it");
+            assert_eq!(st.power_unplug_at, Some(t1), "{policy}");
+            drop(st);
+
+            assert_eq!(
+                check(PowerState::Ac, after(t1, 30), false),
+                None,
+                "{policy}"
+            );
+            let st = state.lock().unwrap();
+            assert!(st.power_grace.is_none(), "{policy}: AC back clears it");
+            assert!(st.power_unplug_at.is_none(), "{policy}");
+            drop(st);
+
+            let t2 = after(t1, 40);
+            assert_eq!(check(PowerState::Battery, t2, false), None, "{policy}");
+            let fired = check(PowerState::Battery, after(t2, 61), false);
+            assert!(
+                fired.is_some_and(|d| d.starts_with("POWER VIOLATION")),
+                "{policy}: the grace runs out"
+            );
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+        }
+    }
+
+    /// After the move, a suspend ends the grace the next unplug starts, as
+    /// with a baseline taken on AC.
+    #[test]
+    fn test_a_power_grace_after_an_unknown_baseline_moved_fires_when_the_system_goes_to_sleep() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 60), |bl| {
+                bl.power = Some(PowerState::Unknown)
+            });
+            let check = |reading: PowerState, now: BootInstant, going_to_sleep: bool| {
+                check_power_violation_with(
+                    move || reading,
+                    || None,
+                    &config,
+                    &baselines,
+                    &state,
+                    move || now,
+                    going_to_sleep,
+                )
+            };
+            let t0 = BootInstant::now();
+
+            assert_eq!(check(PowerState::Ac, t0, false), None, "{policy}");
+            assert_eq!(
+                check(PowerState::Battery, after(t0, 10), false),
+                None,
+                "{policy}"
+            );
+            assert!(state.lock().unwrap().power_grace.is_some(), "{policy}");
+            let fired = check(PowerState::Battery, after(t0, 11), true);
+            assert!(
+                fired.is_some_and(|d| d.starts_with("POWER VIOLATION")),
+                "{policy}"
+            );
+            assert!(state.lock().unwrap().power_grace.is_none(), "{policy}");
+        }
+    }
+
+    /// While the baseline is unknown the lock state is not asked for. After
+    /// the move, `require_locked` decides as with a baseline taken on AC.
+    #[test]
+    fn test_require_locked_after_an_unknown_baseline_moved_to_ac() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for (locked, fires) in [(Some(true), true), (Some(false), false), (None, true)] {
+                let mut cfg = power_config(policy, 0);
+                cfg.power.require_locked = true;
+                let (config, baselines, state) =
+                    grace_fixture(cfg, |bl| bl.power = Some(PowerState::Unknown));
+                let case = format!("{policy}, locked={locked:?}");
+
+                for reading in [PowerState::Battery, PowerState::Unknown] {
+                    let fired = check_power_violation_with(
+                        move || reading,
+                        || panic!("{case}: asked for the lock state on an unknown baseline"),
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        false,
+                    );
+                    assert_eq!(fired, None, "{case}: {reading}");
+                }
+                let check = |reading: PowerState| {
+                    check_power_violation_with(
+                        move || reading,
+                        || locked,
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        false,
+                    )
+                };
+                assert_eq!(check(PowerState::Ac), None, "{case}");
+
+                let fired = check(PowerState::Battery);
+                assert_eq!(fired.is_some(), fires, "{case}: {fired:?}");
+                if locked == Some(false) {
+                    assert!(
+                        state.lock().unwrap().power_unplug_at.is_some(),
+                        "{case}: the unplug time is kept, in case the session locks later"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An unplug time restored with an unknown baseline fires nothing,
+    /// however old it is and also after a sleep while the daemon was down.
+    /// The next reading of AC clears it, and the grace of the next unplug
+    /// counts from that unplug.
+    #[test]
+    fn test_an_unplug_time_recorded_on_an_unknown_power_baseline_fires_nothing() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for grace_secs in [0, 60] {
+                let (config, baselines, state) =
+                    grace_fixture(power_config(policy, grace_secs), |bl| {
+                        bl.power = Some(PowerState::Unknown)
+                    });
+                let t0 = BootInstant::now();
+                {
+                    let mut st = state.lock().unwrap();
+                    st.power_unplug_at = Some(t0);
+                    st.ended_by_sleep.power = Some(t0);
+                }
+                let check = |reading: PowerState, at: BootInstant| {
+                    check_power_violation_with(
+                        move || reading,
+                        || None,
+                        &config,
+                        &baselines,
+                        &state,
+                        move || at,
+                        false,
+                    )
+                };
+                let case = format!("{policy}, grace {grace_secs}s");
+                let late = after(t0, 3600);
+
+                assert_eq!(check(PowerState::Battery, late), None, "{case}");
+                assert_eq!(check(PowerState::Unknown, late), None, "{case}");
+                assert!(state.lock().unwrap().power_grace.is_none(), "{case}");
+
+                assert_eq!(check(PowerState::Ac, late), None, "{case}");
+                assert_eq!(state.lock().unwrap().power_unplug_at, None, "{case}");
+                assert_eq!(
+                    baselines.read().unwrap().power,
+                    Some(PowerState::Ac),
+                    "{case}"
+                );
+                let unplug = after(late, 10);
+                let fired = check(PowerState::Battery, unplug);
+                if grace_secs == 0 {
+                    assert!(fired.is_some(), "{case}");
+                } else {
+                    assert_eq!(fired, None, "{case}: a new grace starts");
+                    assert_eq!(
+                        state.lock().unwrap().power_unplug_at,
+                        Some(unplug),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Under monitor an unknown power baseline follows every reading, as
+    /// every other power baseline does there, and nothing is a violation.
+    #[test]
+    fn test_a_monitored_unknown_power_baseline_follows_every_reading() {
+        let (config, baselines, state) =
+            grace_fixture(power_config(PowerPolicy::Monitor, 0), |bl| {
+                bl.power = Some(PowerState::Unknown)
+            });
+        use PowerState::{Ac, Battery, Unknown};
+        for reading in [Unknown, Battery, Unknown, Ac, Unknown, Battery] {
+            let fired = check_power_violation_with(
+                move || reading,
+                || panic!("monitor asks for no lock state"),
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            );
+            assert_eq!(fired, None, "{reading}");
+            assert_eq!(baselines.read().unwrap().power, Some(reading), "{reading}");
+            let st = state.lock().unwrap();
+            assert_eq!(st.power_unplug_at, None, "{reading}");
+            assert!(st.power_grace.is_none(), "{reading}");
+        }
+    }
+
     /// A lid baseline taken closed, as on a docked laptop, has nothing to
     /// watch. The first poll that reads the lid open makes open the
     /// baseline, so the next close is a violation.
@@ -6641,6 +7017,236 @@ mod tests {
                 "{policy}"
             );
             assert_eq!(check(LidState::Closed), None, "{policy}");
+        }
+    }
+
+    /// A lid baseline plugkill could not read, as when logind did not answer
+    /// in time, waits under policy kill as one taken closed: no reading
+    /// before the lid reads open is a violation, starts a countdown or
+    /// records a close time, also on the check after the suspend signal.
+    #[test]
+    fn test_an_unknown_lid_baseline_waits() {
+        for grace_secs in [0, 60] {
+            for going_to_sleep in [false, true] {
+                let (config, baselines, state) = grace_fixture(lid_kill_config(grace_secs), |bl| {
+                    bl.lid = Some(LidState::Unknown)
+                });
+                let case = format!("grace {grace_secs}s, going to sleep {going_to_sleep}");
+                for reading in [
+                    LidState::Unknown,
+                    LidState::Closed,
+                    LidState::Unknown,
+                    LidState::Closed,
+                ] {
+                    let fired = check_lid_violation_with(
+                        move || reading,
+                        &config,
+                        &baselines,
+                        &state,
+                        BootInstant::now,
+                        going_to_sleep,
+                    );
+                    assert_eq!(fired, None, "{case}: {reading}");
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.lid_close_at, None, "{case}: {reading}");
+                    assert!(st.lid_grace.is_none(), "{case}: {reading}");
+                    drop(st);
+                    assert_eq!(
+                        baselines.read().unwrap().lid,
+                        Some(LidState::Unknown),
+                        "{case}: {reading}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first poll that reads the lid open makes open the baseline, and
+    /// the next close is a violation. With a grace period, the close starts
+    /// it, reopening clears it, and it fires when it runs out.
+    #[test]
+    fn test_an_unknown_lid_baseline_moves_to_open_and_the_next_close_fires() {
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(0), |bl| bl.lid = Some(LidState::Unknown));
+        let check = |reading: LidState| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            )
+        };
+        assert_eq!(check(LidState::Closed), None);
+        assert_eq!(check(LidState::Open), None, "the lid read open");
+        assert_eq!(baselines.read().unwrap().lid, Some(LidState::Open));
+        assert!(check(LidState::Closed).is_some_and(|d| d.starts_with("LID VIOLATION")));
+
+        let (config, baselines, state) =
+            grace_fixture(lid_kill_config(60), |bl| bl.lid = Some(LidState::Unknown));
+        let check = |reading: LidState, at: BootInstant| {
+            check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                move || at,
+                false,
+            )
+        };
+        let t0 = BootInstant::now();
+
+        assert_eq!(check(LidState::Closed, t0), None);
+        assert!(state.lock().unwrap().lid_grace.is_none());
+        assert_eq!(check(LidState::Open, t0), None);
+        assert_eq!(baselines.read().unwrap().lid, Some(LidState::Open));
+
+        let t1 = after(t0, 10);
+        assert_eq!(check(LidState::Closed, t1), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_some(), "the close starts it");
+        assert_eq!(st.lid_close_at, Some(t1));
+        drop(st);
+
+        assert_eq!(check(LidState::Open, after(t1, 30)), None);
+        let st = state.lock().unwrap();
+        assert!(st.lid_grace.is_none(), "reopening clears it");
+        assert!(st.lid_close_at.is_none());
+        drop(st);
+
+        let t2 = after(t1, 40);
+        assert_eq!(check(LidState::Closed, t2), None);
+        let fired = check(LidState::Closed, after(t2, 61));
+        assert!(fired.is_some_and(|d| d.starts_with("LID VIOLATION")));
+        assert!(state.lock().unwrap().lid_grace.is_none());
+    }
+
+    /// A close time restored with an unknown lid baseline fires nothing,
+    /// however old it is. That holds for a lid read open after a sleep while
+    /// the daemon was down too, which fires for a close time recorded against
+    /// an open baseline.
+    #[test]
+    fn test_a_close_time_recorded_on_an_unknown_lid_baseline_fires_nothing() {
+        for grace_secs in [0, 60] {
+            let (config, baselines, state) = grace_fixture(lid_kill_config(grace_secs), |bl| {
+                bl.lid = Some(LidState::Unknown)
+            });
+            let t0 = BootInstant::now();
+            {
+                let mut st = state.lock().unwrap();
+                st.lid_close_at = Some(t0);
+                st.ended_by_sleep.lid = Some(t0);
+            }
+            let check = |reading: LidState, at: BootInstant| {
+                check_lid_violation_with(
+                    move || reading,
+                    &config,
+                    &baselines,
+                    &state,
+                    move || at,
+                    false,
+                )
+            };
+            let late = after(t0, 3600);
+
+            assert_eq!(check(LidState::Closed, late), None, "grace {grace_secs}s");
+            assert_eq!(check(LidState::Unknown, late), None, "grace {grace_secs}s");
+            assert!(state.lock().unwrap().lid_grace.is_none());
+
+            assert_eq!(check(LidState::Open, late), None, "grace {grace_secs}s");
+            assert_eq!(state.lock().unwrap().lid_close_at, None);
+            assert_eq!(baselines.read().unwrap().lid, Some(LidState::Open));
+            let fired = check(LidState::Closed, after(late, 10));
+            assert_eq!(fired.is_some(), grace_secs == 0, "grace {grace_secs}s");
+        }
+    }
+
+    /// Under monitor an unknown lid baseline does what it did before the
+    /// check learned to wait on it: a reading of open or unknown leaves it,
+    /// a close moves it to closed, and from there it follows the lid.
+    #[test]
+    fn test_a_monitored_unknown_lid_baseline_moves_only_on_a_close() {
+        let mut cfg = lid_kill_config(0);
+        cfg.lid.policy = LidPolicy::Monitor;
+        let (config, baselines, state) = grace_fixture(cfg, |bl| bl.lid = Some(LidState::Unknown));
+        use LidState::{Closed, Open, Unknown};
+        for (reading, baseline) in [
+            (Unknown, Unknown),
+            (Open, Unknown),
+            (Unknown, Unknown),
+            (Closed, Closed),
+            (Open, Open),
+            (Closed, Closed),
+        ] {
+            let fired = check_lid_violation_with(
+                move || reading,
+                &config,
+                &baselines,
+                &state,
+                BootInstant::now,
+                false,
+            );
+            assert_eq!(fired, None, "{reading}");
+            assert_eq!(baselines.read().unwrap().lid, Some(baseline), "{reading}");
+            let st = state.lock().unwrap();
+            assert_eq!(st.lid_close_at, None, "{reading}");
+            assert!(st.lid_grace.is_none(), "{reading}");
+        }
+    }
+
+    /// A baseline of AC, or of an open lid, does not wait: with no grace
+    /// period the first reading of battery, or of the lid closed, fires, and
+    /// the baseline stays. Unknown with nothing recorded fires nothing.
+    #[test]
+    fn test_an_ac_or_open_baseline_fires_at_once_without_a_grace_period() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            let (config, baselines, state) = grace_fixture(power_config(policy, 0), |bl| {
+                bl.power = Some(PowerState::Ac)
+            });
+            let check = |reading: PowerState| {
+                check_power_violation_with(
+                    move || reading,
+                    || panic!("{policy}: no lock state without require_locked"),
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    false,
+                )
+            };
+            assert_eq!(check(PowerState::Unknown), None, "{policy}");
+            assert_eq!(
+                check(PowerState::Battery),
+                Some(format!(
+                    "POWER VIOLATION: AC power removed (policy: {policy})"
+                ))
+            );
+            assert_eq!(baselines.read().unwrap().power, Some(PowerState::Ac));
+            assert_eq!(check(PowerState::Ac), None, "{policy}");
+            assert!(check(PowerState::Battery).is_some(), "{policy}");
+        }
+
+        for going_to_sleep in [false, true] {
+            let (config, baselines, state) =
+                grace_fixture(lid_kill_config(0), |bl| bl.lid = Some(LidState::Open));
+            let check = |reading: LidState| {
+                check_lid_violation_with(
+                    move || reading,
+                    &config,
+                    &baselines,
+                    &state,
+                    BootInstant::now,
+                    going_to_sleep,
+                )
+            };
+            assert_eq!(check(LidState::Unknown), None, "{going_to_sleep}");
+            assert_eq!(
+                check(LidState::Closed).as_deref(),
+                Some("LID VIOLATION: laptop lid closed"),
+                "{going_to_sleep}"
+            );
+            assert_eq!(baselines.read().unwrap().lid, Some(LidState::Open));
         }
     }
 
@@ -6841,11 +7447,21 @@ mod tests {
                 )]
             );
             assert_eq!(warned(policy, true, PowerState::Ac), none, "{policy}");
-            assert_eq!(warned(policy, true, PowerState::Unknown), none, "{policy}");
+            assert_eq!(
+                warned(policy, true, PowerState::Unknown),
+                [format!(
+                    "power baseline is unknown with policy {policy}: plugkill could not read the power state when it took the baseline, and the power check starts at the first poll that reads AC"
+                )]
+            );
             assert_eq!(warned(policy, false, PowerState::Battery), none, "{policy}");
+            assert_eq!(warned(policy, false, PowerState::Unknown), none, "{policy}");
         }
         assert_eq!(
             warned(PowerPolicy::Monitor, true, PowerState::Battery),
+            none
+        );
+        assert_eq!(
+            warned(PowerPolicy::Monitor, true, PowerState::Unknown),
             none
         );
     }
@@ -6870,8 +7486,15 @@ mod tests {
         );
         assert_eq!(warned(LidPolicy::Monitor, true, LidState::Closed), none);
         assert_eq!(warned(LidPolicy::Kill, true, LidState::Open), none);
-        assert_eq!(warned(LidPolicy::Kill, true, LidState::Unknown), none);
+        assert_eq!(
+            warned(LidPolicy::Kill, true, LidState::Unknown),
+            [
+                "lid baseline is unknown with policy kill: plugkill could not read the lid when it took the baseline, and the lid check starts at the first poll that reads the lid open"
+            ]
+        );
+        assert_eq!(warned(LidPolicy::Monitor, true, LidState::Unknown), none);
         assert_eq!(warned(LidPolicy::Kill, false, LidState::Closed), none);
+        assert_eq!(warned(LidPolicy::Kill, false, LidState::Unknown), none);
     }
 
     /// `status` and the two startup warnings read the same config and
@@ -6956,12 +7579,13 @@ mod tests {
                                     if states[power] == BusState::Blind {
                                         assert!(blind_warned, "{case}");
                                     }
+                                    let stale_close = close && lid_bl == Some(LidState::Closed);
                                     assert_eq!(
                                         states[lid] == BusState::Waiting,
-                                        lid_warned && !close,
+                                        lid_warned && !stale_close,
                                         "{case}"
                                     );
-                                    if lid_warned && close {
+                                    if lid_warned && stale_close {
                                         assert_eq!(states[lid], BusState::Watching, "{case}");
                                         stale_close_cases += 1;
                                     }

@@ -36,10 +36,12 @@ first or last in its section: two entries added there conflict. -->
 - Linux: plugkill warns at start and on reload when `swap_device` is held
   by another block device, such as a mapping in `/dev/mapper`.
 - A warning when the power check or the lid check waits: a power baseline
-  of battery with policy `trigger-once` or `ac-required`, or a lid
-  baseline of closed with policy `kill`. It comes at start, after new
-  baselines, and on each reload while the check waits. A line at info
-  says when AC is connected or the lid is opened and the check starts.
+  of battery or unknown with policy `trigger-once` or `ac-required`, or a
+  lid baseline of closed or unknown with policy `kill`. It comes at start,
+  after new baselines, and on each reload while the check waits. For a
+  baseline of unknown it says that plugkill could not read the state when
+  it took the baseline. A line at info says when AC or an open lid is read
+  and the check starts.
 - plugkill warns at startup and on reload when power is watched with
   `trigger-once` or `ac-required` on a machine where it cannot see the
   charger come out: a Linux machine with no mains supply, or a FreeBSD
@@ -260,7 +262,9 @@ first or last in its section: two entries added there conflict. -->
   and makes the state Degraded, and a power or lid check that waits for
   AC or an open lid, which reads `waiting` and leaves the state Armed.
   Both show an amber tile. A docked laptop with the lid closed and lid
-  policy `kill` now reads `waiting` for the lid, with an amber tile.
+  policy `kill` now reads `waiting` for the lid, with an amber tile. So
+  does a power or lid baseline of unknown, except that power reads
+  `blind` on a machine with no supply to read.
   `plugkill --status` starts with a line `Protection:` and has a block
   `Buses:` with the state of each bus, and a line `Waiting:` that names
   each check that waits and what starts it. In learning mode the tray
@@ -394,6 +398,21 @@ first or last in its section: two entries added there conflict. -->
   with AC connected or the lid open. To pull the cable or close the lid
   without a kill, disarm first, as with a baseline taken on AC or with the
   lid open.
+- With `[power] policy = "trigger-once"` or `"ac-required"`, a power
+  baseline of unknown waits for the first poll that reads AC, as a
+  baseline of battery does. With `[lid] policy = "kill"`, a lid baseline
+  of unknown waits for the first poll that reads the lid open, as a
+  baseline of closed does. A baseline is unknown on a Linux machine with
+  no mains supply whose battery reads neither charging nor full, on
+  FreeBSD without `hw.acpi.acline`, after a read that failed, and on Linux
+  for the lid when logind did not answer in time. Before, the first poll that read battery,
+  or the lid closed, was a violation, so a laptop that started on battery
+  before the kernel listed its charger, or docked with the lid closed
+  before logind answered, was killed although nobody pulled a cable or
+  closed a lid. When plugkill cannot read the power state or the lid at
+  the moment it takes the baseline, a charger pulled or a lid closed
+  before a poll has read AC or the lid open is not a violation. On a
+  machine with a mains supply that window is one poll.
 - Learning mode switched on over the control socket ends after an hour at
   most, the cap disarm has. That includes the Learn switch of plugkill-gui.
   `learn` takes an optional `timeout_secs` and `plugkill --learn` an
