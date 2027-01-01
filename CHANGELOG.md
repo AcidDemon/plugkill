@@ -403,9 +403,9 @@ first or last in its section: two entries added there conflict. -->
   baseline of battery does. With `[lid] policy = "kill"`, a lid baseline
   of unknown waits for the first poll that reads the lid open, as a
   baseline of closed does. A baseline is unknown on a Linux machine with
-  no mains supply whose battery is not charging, on FreeBSD without
-  `hw.acpi.acline`, after a read that failed, and on Linux for the lid when
-  logind did not answer in time. Before, the first poll that read battery,
+  no mains supply whose battery reads neither charging nor full, on
+  FreeBSD without `hw.acpi.acline`, after a read that failed, and on Linux
+  for the lid when logind did not answer in time. Before, the first poll that read battery,
   or the lid closed, was a violation, so a laptop that started on battery
   before the kernel listed its charger, or docked with the lid closed
   before logind answered, was killed although nobody pulled a cable or

@@ -2627,9 +2627,7 @@ fn check_power_violation_with(
             if baseline_power == PowerState::Battery {
                 info!("AC connected: the power baseline is now AC, and pulling it is a violation");
             } else {
-                info!(
-                    "power read as AC: the power baseline is now AC, and pulling it is a violation"
-                );
+                info!("power read as AC: the power baseline is now AC, and the power check starts");
             }
             baselines.write().unwrap().power = Some(PowerState::Ac);
         }
@@ -2641,8 +2639,8 @@ fn check_power_violation_with(
     }
 
     // No poll has read AC since the baseline was taken, so nothing was
-    // unplugged to notice. An unplug time an older build recorded against an
-    // unknown baseline stays until AC is read, and counts for nothing.
+    // unplugged to notice. An unplug time restored with an unknown baseline
+    // stays until AC is read, and counts for nothing.
     if waiting {
         return None;
     }
@@ -2938,8 +2936,8 @@ fn check_lid_violation_with(
         let slept_start = st.ended_by_sleep.lid.take();
         // The machine slept before any check saw the suspend, so the grace
         // could only run out during the sleep. A lid that reads open after
-        // the resume does not cancel it. A close time an older build recorded
-        // against an unknown baseline counts for nothing.
+        // the resume does not cancel it. A close time restored with an unknown
+        // baseline counts for nothing.
         let fire = cfg.lid.policy != LidPolicy::Monitor
             && baseline_lid != LidState::Unknown
             && (ends_for_sleep(going_to_sleep, &st.lid_grace)
@@ -2968,8 +2966,8 @@ fn check_lid_violation_with(
     }
 
     // Not read open since the baseline was taken, so nothing closed. A close
-    // time an older build recorded against an unknown baseline stays until
-    // the lid reads open, and counts for nothing.
+    // time restored with an unknown baseline stays until the lid reads open,
+    // and counts for nothing.
     if waiting {
         return None;
     }
@@ -6627,6 +6625,44 @@ mod tests {
         }
     }
 
+    /// On a Linux machine with no mains supply, a charging battery reads AC
+    /// and a discharging one unknown. The check starts at the AC reading,
+    /// but pulling the charger is not seen, so nothing fires however long it
+    /// stays out.
+    #[test]
+    fn test_an_unknown_power_baseline_moved_to_ac_without_a_mains_supply_never_fires() {
+        for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
+            for grace_secs in [0, 60] {
+                let (config, baselines, state) =
+                    grace_fixture(power_config(policy, grace_secs), |bl| {
+                        bl.power = Some(PowerState::Unknown)
+                    });
+                let case = format!("{policy}, grace {grace_secs}s");
+                let check = |reading: PowerState, at: BootInstant| {
+                    check_power_violation_with(
+                        move || reading,
+                        || None,
+                        &config,
+                        &baselines,
+                        &state,
+                        move || at,
+                        false,
+                    )
+                };
+                let t0 = BootInstant::now();
+
+                assert_eq!(check(PowerState::Ac, t0), None, "{case}");
+                assert_eq!(baselines.read().unwrap().power, Some(PowerState::Ac));
+                for secs in [1, 100, 10_000] {
+                    assert_eq!(check(PowerState::Unknown, after(t0, secs)), None, "{case}");
+                    let st = state.lock().unwrap();
+                    assert_eq!(st.power_unplug_at, None, "{case}, +{secs}s");
+                    assert!(st.power_grace.is_none(), "{case}, +{secs}s");
+                }
+            }
+        }
+    }
+
     /// After the move, the grace period runs as with a baseline taken on AC:
     /// the unplug starts it, AC coming back clears it, it fires when it runs
     /// out, and it fires when the system goes to sleep while it runs.
@@ -6767,10 +6803,10 @@ mod tests {
         }
     }
 
-    /// An unplug time that an older build recorded against an unknown
-    /// baseline, restored with it, fires nothing, however old it is and also
-    /// after a sleep while the daemon was down. The next reading of AC clears
-    /// it, and the grace of the next unplug counts from that unplug.
+    /// An unplug time restored with an unknown baseline fires nothing,
+    /// however old it is and also after a sleep while the daemon was down.
+    /// The next reading of AC clears it, and the grace of the next unplug
+    /// counts from that unplug.
     #[test]
     fn test_an_unplug_time_recorded_on_an_unknown_power_baseline_fires_nothing() {
         for policy in [PowerPolicy::TriggerOnce, PowerPolicy::AcRequired] {
@@ -7086,10 +7122,10 @@ mod tests {
         assert!(state.lock().unwrap().lid_grace.is_none());
     }
 
-    /// A close time that an older build recorded against an unknown lid
-    /// baseline, restored with it, fires nothing, however old it is. That
-    /// holds for a lid read open after a sleep while the daemon was down
-    /// too, which fires for a close time recorded against an open baseline.
+    /// A close time restored with an unknown lid baseline fires nothing,
+    /// however old it is. That holds for a lid read open after a sleep while
+    /// the daemon was down too, which fires for a close time recorded against
+    /// an open baseline.
     #[test]
     fn test_a_close_time_recorded_on_an_unknown_lid_baseline_fires_nothing() {
         for grace_secs in [0, 60] {
