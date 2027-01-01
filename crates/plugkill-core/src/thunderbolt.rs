@@ -105,38 +105,54 @@ impl ThunderboltSnapshot {
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
-    /// Presence/absence by unique_id; no count logic.
-    /// Additions come before removals. Of several additions or several removals
-    /// it returns the first by ID, so each poll reports the same one as the
-    /// poll before it while the same devices are connected.
+    /// It is the first entry of `changes`, so each poll reports the same one as
+    /// the poll before it while the same devices are connected.
     pub fn detect_changes(
         &self,
         baseline: &ThunderboltSnapshot,
         whitelist: &ThunderboltSnapshot,
     ) -> Option<ThunderboltChange> {
-        let added = self
+        self.changes(baseline, whitelist).into_iter().next()
+    }
+
+    /// Every unauthorized change against a baseline + whitelist, or an empty
+    /// list when there is none.
+    ///
+    /// Presence/absence by unique_id; no count logic. Every addition comes
+    /// first, then every removal, each group by ID. By ID means the order of
+    /// `Ord` on `ThunderboltDeviceId`: the unique_id compared as a string. The
+    /// first entry is the same from poll to poll while the same devices are
+    /// connected.
+    pub fn changes(
+        &self,
+        baseline: &ThunderboltSnapshot,
+        whitelist: &ThunderboltSnapshot,
+    ) -> Vec<ThunderboltChange> {
+        let mut added: Vec<&ThunderboltDeviceId> = self
             .devices
             .iter()
             .filter(|device| {
                 !baseline.devices.contains(*device) && !whitelist.devices.contains(*device)
             })
-            .min();
+            .collect();
+        added.sort();
 
-        if let Some(device) = added {
-            return Some(ThunderboltChange::Added(device.clone()));
-        }
-
-        let removed = baseline
+        let mut removed: Vec<&ThunderboltDeviceId> = baseline
             .devices
             .iter()
             .filter(|device| !self.devices.contains(*device))
-            .min();
+            .collect();
+        removed.sort();
 
-        if let Some(device) = removed {
-            return Some(ThunderboltChange::Removed(device.clone()));
-        }
-
-        None
+        added
+            .into_iter()
+            .map(|device| ThunderboltChange::Added(device.clone()))
+            .chain(
+                removed
+                    .into_iter()
+                    .map(|device| ThunderboltChange::Removed(device.clone())),
+            )
+            .collect()
     }
 }
 
@@ -709,5 +725,37 @@ mod tests {
         assert!(shown.ends_with('\n'), "{shown:?}");
         assert!(shown.contains("\\n  unique_id: uuid-bbb"), "{shown}");
         assert!(shown.contains("\\x1b[2K"), "{shown}");
+    }
+
+    #[test]
+    fn test_changes_lists_every_addition_then_every_removal_by_id() {
+        let baseline = tb_snapshot(&["uuid-kept", "uuid-d-gone", "uuid-0-gone"]);
+        let whitelist = tb_snapshot(&["uuid-allowed"]);
+        let current = tb_snapshot(&["uuid-kept", "uuid-c-new", "uuid-allowed", "uuid-a-new"]);
+
+        let changes = current.changes(&baseline, &whitelist);
+
+        assert_eq!(
+            changes,
+            vec![
+                ThunderboltChange::Added(tb_id("uuid-a-new")),
+                ThunderboltChange::Added(tb_id("uuid-c-new")),
+                ThunderboltChange::Removed(tb_id("uuid-0-gone")),
+                ThunderboltChange::Removed(tb_id("uuid-d-gone")),
+            ]
+        );
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            changes.first().cloned()
+        );
+    }
+
+    #[test]
+    fn test_changes_is_empty_when_nothing_changed() {
+        let baseline = tb_snapshot(&["uuid-kept"]);
+        let current = tb_snapshot(&["uuid-kept", "uuid-allowed"]);
+        let whitelist = tb_snapshot(&["uuid-allowed"]);
+        assert!(current.changes(&baseline, &whitelist).is_empty());
+        assert_eq!(current.detect_changes(&baseline, &whitelist), None);
     }
 }

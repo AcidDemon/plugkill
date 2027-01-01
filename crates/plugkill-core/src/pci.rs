@@ -45,32 +45,42 @@ impl PciSnapshot {
         self.devices.is_empty()
     }
 
-    /// First add/remove versus a baseline. Ignored selectors are already absent
-    /// from both sides (filtered at enumeration), so they never show up here.
-    /// Additions come before removals. Of several additions or several removals
-    /// it returns the first by selector, so each poll reports the same one as
-    /// the poll before it while the same devices are connected. Selectors
-    /// compare as strings, so `pci0:10:0:0` comes before `pci0:2:0:0`.
+    /// First add/remove versus a baseline: the first entry of `changes`, so
+    /// each poll reports the same one as the poll before it while the same
+    /// devices are connected.
     pub fn detect_changes(&self, baseline: &PciSnapshot) -> Option<PciChange> {
-        let added = self
+        self.changes(baseline).into_iter().next()
+    }
+
+    /// Every add/remove versus a baseline, or an empty list when there is none.
+    /// Ignored selectors are already absent from both sides (filtered at
+    /// enumeration), so they never show up here.
+    ///
+    /// Every addition comes first, then every removal, each group by ID. By ID
+    /// means the order of `Ord` on the selector, a `String`: selectors compare
+    /// as strings, so on FreeBSD `pci0:10:0:0` comes before `pci0:2:0:0`, which
+    /// is not numeric order. The first entry is the same from poll to poll
+    /// while the same devices are connected.
+    pub fn changes(&self, baseline: &PciSnapshot) -> Vec<PciChange> {
+        let mut added: Vec<&String> = self
             .devices
             .iter()
             .filter(|d| !baseline.devices.contains(*d))
-            .min();
-        if let Some(d) = added {
-            return Some(PciChange::Added(d.clone()));
-        }
+            .collect();
+        added.sort();
 
-        let removed = baseline
+        let mut removed: Vec<&String> = baseline
             .devices
             .iter()
             .filter(|d| !self.devices.contains(*d))
-            .min();
-        if let Some(d) = removed {
-            return Some(PciChange::Removed(d.clone()));
-        }
+            .collect();
+        removed.sort();
 
-        None
+        added
+            .into_iter()
+            .map(|d| PciChange::Added(d.clone()))
+            .chain(removed.into_iter().map(|d| PciChange::Removed(d.clone())))
+            .collect()
     }
 }
 
@@ -537,5 +547,33 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         let (status, stdout) = output_within(cmd, std::time::Duration::from_secs(5)).unwrap();
         assert!(status.success());
         assert_eq!(stdout, b"nvme0@pci0:1:0:0:\n");
+    }
+
+    /// FreeBSD selectors, so the order by string shows: `pci0:10:0:0` comes
+    /// before `pci0:2:0:0`.
+    #[test]
+    fn test_changes_lists_every_addition_then_every_removal_by_selector() {
+        let baseline = snap(&["pci0:0:2:0", "pci0:3:0:0", "pci0:1:0:0"]);
+        let current = snap(&["pci0:0:2:0", "pci0:2:0:0", "pci0:10:0:0"]);
+
+        let changes = current.changes(&baseline);
+
+        assert_eq!(
+            changes,
+            vec![
+                PciChange::Added("pci0:10:0:0".to_string()),
+                PciChange::Added("pci0:2:0:0".to_string()),
+                PciChange::Removed("pci0:1:0:0".to_string()),
+                PciChange::Removed("pci0:3:0:0".to_string()),
+            ]
+        );
+        assert_eq!(current.detect_changes(&baseline), changes.first().cloned());
+    }
+
+    #[test]
+    fn test_changes_is_empty_when_nothing_changed() {
+        let baseline = snap(&["0000:00:02.0", "0000:01:00.0"]);
+        assert!(baseline.changes(&baseline).is_empty());
+        assert_eq!(baseline.detect_changes(&baseline), None);
     }
 }

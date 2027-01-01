@@ -139,10 +139,23 @@ impl DeviceSnapshot {
 
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
+    /// It is the first entry of `changes`, so each poll reports the same one as
+    /// the poll before it while the same devices are connected.
+    pub fn detect_changes(
+        &self,
+        baseline: &DeviceSnapshot,
+        whitelist: &DeviceSnapshot,
+    ) -> Option<DeviceChange> {
+        self.changes(baseline, whitelist).into_iter().next()
+    }
+
+    /// Every unauthorized change against a baseline + whitelist, or an empty
+    /// list when there is none.
     ///
-    /// Additions and over-count devices come before removals and under-count
-    /// devices. Of several in the same group it returns the first by ID, so
-    /// each poll reports the same one as the poll before it while the same
+    /// Additions and over-count devices come first, then removals and
+    /// under-count devices, each group by ID. By ID means the order of `Ord`
+    /// on `UsbDeviceId`: the vendor ID and then the product ID, compared as
+    /// strings. The first entry is the same from poll to poll while the same
     /// devices are connected.
     ///
     /// Detection rules:
@@ -150,64 +163,49 @@ impl DeviceSnapshot {
     /// 2. Any device in current with count > (baseline_count + whitelist_count) => CountIncreased
     /// 3. Any device in baseline not in current => Removed violation
     /// 4. Any device in baseline with count decreased in current => CountDecreased
-    pub fn detect_changes(
+    pub fn changes(
         &self,
         baseline: &DeviceSnapshot,
         whitelist: &DeviceSnapshot,
-    ) -> Option<DeviceChange> {
-        let added_or_over = self
+    ) -> Vec<DeviceChange> {
+        let mut added_or_over: Vec<DeviceChange> = self
             .devices
             .iter()
-            .filter(|&(device, &current_count)| {
+            .filter_map(|(device, &current_count)| {
                 let baseline_count = baseline.count_of(device);
                 let whitelist_count = whitelist.count_of(device);
+                if baseline_count == 0 && whitelist_count == 0 {
+                    return Some(DeviceChange::Added(device.clone()));
+                }
                 let allowed_count = baseline_count.saturating_add(whitelist_count);
-
-                (baseline_count == 0 && whitelist_count == 0) || current_count > allowed_count
+                (current_count > allowed_count).then(|| DeviceChange::CountIncreased {
+                    device: device.clone(),
+                    expected: allowed_count,
+                    actual: current_count,
+                })
             })
-            .min_by_key(|(device, _)| *device);
+            .collect();
+        added_or_over.sort_by(|a, b| a.device_id().cmp(b.device_id()));
 
-        if let Some((device, &current_count)) = added_or_over {
-            let baseline_count = baseline.count_of(device);
-            let whitelist_count = whitelist.count_of(device);
-
-            if baseline_count == 0 && whitelist_count == 0 {
-                return Some(DeviceChange::Added(device.clone()));
-            }
-
-            let allowed_count = baseline_count.saturating_add(whitelist_count);
-            return Some(DeviceChange::CountIncreased {
-                device: device.clone(),
-                expected: allowed_count,
-                actual: current_count,
-            });
-        }
-
-        let removed_or_under = baseline
-            .devices()
+        let mut removed_or_under: Vec<DeviceChange> = baseline
+            .devices
             .iter()
-            .filter(|&(device, &baseline_count)| {
+            .filter_map(|(device, &baseline_count)| {
                 let current_count = self.count_of(device);
-
-                current_count == 0 || current_count < baseline_count
+                if current_count == 0 {
+                    return Some(DeviceChange::Removed(device.clone()));
+                }
+                (current_count < baseline_count).then(|| DeviceChange::CountDecreased {
+                    device: device.clone(),
+                    expected: baseline_count,
+                    actual: current_count,
+                })
             })
-            .min_by_key(|(device, _)| *device);
+            .collect();
+        removed_or_under.sort_by(|a, b| a.device_id().cmp(b.device_id()));
 
-        if let Some((device, &baseline_count)) = removed_or_under {
-            let current_count = self.count_of(device);
-
-            if current_count == 0 {
-                return Some(DeviceChange::Removed(device.clone()));
-            }
-
-            return Some(DeviceChange::CountDecreased {
-                device: device.clone(),
-                expected: baseline_count,
-                actual: current_count,
-            });
-        }
-
-        None
+        added_or_over.extend(removed_or_under);
+        added_or_over
     }
 }
 
@@ -1040,5 +1038,55 @@ mod tests {
         assert!(shown.ends_with('\n'), "{shown:?}");
         assert!(shown.contains("\\n  1050:0407"), "{shown}");
         assert!(shown.contains("\\x1b[2K"), "{shown}");
+    }
+
+    #[test]
+    fn test_changes_lists_additions_and_over_counts_then_removals_and_under_counts_by_id() {
+        let baseline = snapshot(&[
+            ("1111", "0001", 1),
+            ("3333", "0001", 2),
+            ("4444", "0001", 1),
+            ("5555", "0001", 1),
+        ]);
+        let whitelist = snapshot(&[("1111", "0001", 1)]);
+        let current = snapshot(&[
+            ("1111", "0001", 3),
+            ("2222", "0001", 1),
+            ("3333", "0001", 1),
+            ("5555", "0001", 1),
+        ]);
+
+        let changes = current.changes(&baseline, &whitelist);
+
+        assert_eq!(
+            changes,
+            vec![
+                DeviceChange::CountIncreased {
+                    device: id("1111", "0001"),
+                    expected: 2,
+                    actual: 3,
+                },
+                DeviceChange::Added(id("2222", "0001")),
+                DeviceChange::CountDecreased {
+                    device: id("3333", "0001"),
+                    expected: 2,
+                    actual: 1,
+                },
+                DeviceChange::Removed(id("4444", "0001")),
+            ]
+        );
+        assert_eq!(
+            current.detect_changes(&baseline, &whitelist),
+            changes.first().cloned()
+        );
+    }
+
+    #[test]
+    fn test_changes_is_empty_when_nothing_changed() {
+        let baseline = snapshot(&[("1111", "0001", 2)]);
+        let whitelist = snapshot(&[("2222", "0001", 1)]);
+        let current = snapshot(&[("1111", "0001", 2), ("2222", "0001", 1)]);
+        assert!(current.changes(&baseline, &whitelist).is_empty());
+        assert_eq!(current.detect_changes(&baseline, &whitelist), None);
     }
 }
