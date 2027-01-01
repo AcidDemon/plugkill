@@ -12,14 +12,12 @@ pub const EDID_BASE_LEN: usize = 128;
 /// Every EDID base block starts with this fixed pattern.
 const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
 
-/// Tag of the monitor name descriptor.
 const TAG_MONITOR_NAME: u8 = 0xFC;
 
 /// Longest monitor name kept. The descriptor holds 13 bytes, so this only
 /// guards against a future change widening it.
 const MAX_NAME: usize = 32;
 
-/// A monitor's identity as reported by its EDID.
 #[derive(Debug, Clone, Eq)]
 pub struct EdidId {
     /// Three letter PNP manufacturer code, for example "SAM".
@@ -34,7 +32,7 @@ pub struct EdidId {
 
 /// Identity is manufacturer, product and serial. The name is a free text
 /// descriptor that some monitors pad or truncate differently between reads, so
-/// comparing it would produce violations that are not device changes. Spec B4.
+/// comparing it would produce violations that are not device changes.
 impl PartialEq for EdidId {
     fn eq(&self, other: &Self) -> bool {
         self.mfg == other.mfg && self.product == other.product && self.serial == other.serial
@@ -158,7 +156,7 @@ mod tests {
     }
 
     /// A monitor reporting serial 0 is reporting nothing, so identity falls back
-    /// to manufacturer and product. Spec C7.
+    /// to manufacturer and product.
     #[test]
     fn test_zero_serial_becomes_none() {
         let id = parse(&hex(PANEL)).expect("valid EDID should parse");
@@ -191,7 +189,6 @@ mod tests {
         assert!(parse(&[0u8; EDID_BASE_LEN]).is_none());
     }
 
-    /// Every truncation must return None rather than panic. Spec F4.
     #[test]
     fn test_every_truncation_is_rejected_without_panicking() {
         let full = hex(SAMSUNG);
@@ -204,7 +201,7 @@ mod tests {
     }
 
     /// A valid header followed by arbitrary bytes must not panic, whatever it
-    /// parses to. Spec F5.
+    /// parses to.
     #[test]
     fn test_garbage_body_does_not_panic() {
         let mut b = vec![0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
@@ -225,7 +222,7 @@ mod tests {
         assert!(parse(&b).is_none());
     }
 
-    /// No monitor name descriptor gives an empty name, not a failure. Spec F7.
+    /// No monitor name descriptor gives an empty name, not a failure.
     #[test]
     fn test_missing_name_descriptor_gives_empty_name() {
         let mut b = hex(SAMSUNG);

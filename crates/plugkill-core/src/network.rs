@@ -5,7 +5,6 @@ use std::fmt;
 use std::fs;
 use std::path::Path;
 
-/// Link state of a network interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkState {
     Up,
@@ -23,13 +22,11 @@ impl fmt::Display for LinkState {
     }
 }
 
-/// Snapshot of all monitored network interfaces and their link states.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkSnapshot {
     interfaces: HashMap<String, LinkState>,
 }
 
-/// A detected link state change on a network interface.
 #[derive(Debug, Clone)]
 pub struct NetworkChange {
     pub interface: String,
@@ -41,7 +38,7 @@ impl fmt::Display for NetworkChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "interface {} link changed: {} → {}",
+            "interface {} link changed: {} -> {}",
             self.interface, self.from, self.to
         )
     }
@@ -52,12 +49,11 @@ impl NetworkSnapshot {
         Self { interfaces }
     }
 
-    /// The monitored interfaces and their link states.
     pub fn interfaces(&self) -> &HashMap<String, LinkState> {
         &self.interfaces
     }
 
-    /// Detect the first Up → Down transition compared to a baseline.
+    /// Detect the first change from Up to Down compared to a baseline.
     pub fn detect_link_down(&self, baseline: &NetworkSnapshot) -> Option<NetworkChange> {
         for (iface, &baseline_state) in &baseline.interfaces {
             if baseline_state != LinkState::Up {
@@ -274,7 +270,6 @@ pub fn enumerate_interfaces_from(sysfs_root: &Path, filter: &[String]) -> Networ
             continue;
         }
 
-        // If config specifies interfaces, only monitor those
         if !filter.is_empty() && !filter.contains(&iface_name) {
             continue;
         }
@@ -308,7 +303,6 @@ mod tests {
         writeln!(f, "{operstate}").unwrap();
 
         if physical {
-            // Create a "device" symlink to simulate a physical NIC
             symlink(".", iface.join("device")).unwrap();
         }
     }
@@ -397,7 +391,7 @@ mod tests {
             interfaces: HashMap::from([("eth0".to_string(), LinkState::Down)]),
         };
 
-        // Down → Down is not a violation (only Up → Down triggers)
+        // Staying Down is not a violation (only a change from Up to Down triggers)
         assert!(current.detect_link_down(&baseline).is_none());
     }
 
@@ -485,7 +479,7 @@ mod tests {
         assert_eq!(ifmedia_link_state(AVALID | ACTIVE), LinkState::Up);
         assert_eq!(ifmedia_link_state(AVALID), LinkState::Down);
         assert_eq!(ifmedia_link_state(0), LinkState::Unknown);
-        // ACTIVE without AVALID is not trustworthy → Unknown.
+        // ACTIVE without AVALID is not trustworthy, so the state is Unknown.
         assert_eq!(ifmedia_link_state(ACTIVE), LinkState::Unknown);
     }
 }

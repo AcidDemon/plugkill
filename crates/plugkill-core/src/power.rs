@@ -8,14 +8,10 @@ use std::fs;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
-/// The power state of the system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerState {
-    /// AC power is connected.
     Ac,
-    /// Running on battery only.
     Battery,
-    /// Could not determine power state.
     Unknown,
 }
 
@@ -29,7 +25,6 @@ impl fmt::Display for PowerState {
     }
 }
 
-/// Read the current power state.
 pub fn read_power_state() -> PowerState {
     #[cfg(target_os = "linux")]
     {
@@ -328,7 +323,7 @@ mod tests {
 
     #[test]
     fn test_power_state_no_mains_charging() {
-        // Only battery entry reporting "Charging" → AC detected via battery status
+        // Only a battery reporting "Charging": AC is detected via the battery status
         let dir = tempfile::tempdir().unwrap();
         create_power_supply(
             dir.path(),
@@ -340,7 +335,7 @@ mod tests {
 
     #[test]
     fn test_power_state_no_mains_discharging() {
-        // Only battery entry reporting "Discharging" → no mains found → Unknown
+        // Only a battery reporting "Discharging": no mains found, so the state is Unknown
         let dir = tempfile::tempdir().unwrap();
         create_power_supply(
             dir.path(),

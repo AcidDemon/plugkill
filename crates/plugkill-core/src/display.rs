@@ -231,7 +231,6 @@ pub struct DisplaySnapshot {
     pub opaque_generation: Option<u64>,
 }
 
-/// What moved between two snapshots.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayChange {
     /// A connector the baseline did not have.
@@ -349,7 +348,6 @@ mod tests {
         assert_eq!(connector_name("card0-"), None);
     }
 
-    /// Spec F10.
     #[test]
     fn test_ignored_connectors_are_absent_from_a_snapshot() {
         let built = build_snapshot(
@@ -412,7 +410,6 @@ mod tests {
         assert_eq!(a.detect_changes(&b), None, "order must not matter");
     }
 
-    /// Spec B1.
     #[test]
     fn test_new_connector_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn("DP-1", false, None)]);
@@ -426,7 +423,6 @@ mod tests {
         );
     }
 
-    /// Spec B1.
     #[test]
     fn test_missing_connector_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![
@@ -440,7 +436,6 @@ mod tests {
         );
     }
 
-    /// Spec B2.
     #[test]
     fn test_plugging_a_monitor_in_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn("DP-6", false, None)]);
@@ -455,7 +450,6 @@ mod tests {
         );
     }
 
-    /// Spec B2.
     #[test]
     fn test_unplugging_a_monitor_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn(
@@ -471,7 +465,6 @@ mod tests {
     }
 
     /// A different monitor on the same connector, still connected, is a change.
-    /// Spec B3.
     #[test]
     fn test_a_different_monitor_on_the_same_port_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn(
@@ -493,7 +486,7 @@ mod tests {
         }
     }
 
-    /// Spec B4: the free text name is descriptive and is not part of identity.
+    /// The free text name is descriptive and is not part of identity.
     #[test]
     fn test_name_alone_does_not_make_a_change() {
         let mut a = id("SAM", 0x772d, Some(1));
@@ -505,7 +498,7 @@ mod tests {
         assert_eq!(now.detect_changes(&base), None);
     }
 
-    /// Spec B5: unreadable EDID on both sides falls back to name and state.
+    /// Unreadable EDID on both sides falls back to name and state.
     #[test]
     fn test_unreadable_edid_on_both_sides_is_no_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn("DP-6", true, None)]);
@@ -513,7 +506,6 @@ mod tests {
         assert_eq!(now.detect_changes(&base), None);
     }
 
-    /// Spec B6.
     #[test]
     fn test_gaining_a_readable_identity_is_a_change() {
         let base = DisplaySnapshot::from_connectors(vec![conn("DP-6", true, None)]);
@@ -528,7 +520,7 @@ mod tests {
         ));
     }
 
-    /// Spec B7: the message has to name what moved.
+    /// The message has to name what moved.
     #[test]
     fn test_change_messages_name_the_connector() {
         assert_eq!(

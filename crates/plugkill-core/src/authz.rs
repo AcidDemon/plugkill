@@ -18,7 +18,7 @@ pub const ACTION_ALLOW: &str = "net.acidnetworks.plugkill.allow";
 /// Said where polkit is not the authority, which is every platform but Linux.
 const REASON_NO_POLKIT: &str = "polkit is not available on this platform";
 
-/// The answer. Anything but `Allowed` is a refusal carrying a reason (B6).
+/// The answer. Anything but `Allowed` is a refusal carrying a reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Authorization {
     Allowed,
@@ -36,7 +36,7 @@ impl Authorization {
 }
 
 /// Who asked. Every field comes from the kernel by way of the control socket,
-/// never from anything the client said about itself (A2).
+/// never from anything the client said about itself.
 #[derive(Clone, Copy, Debug)]
 pub struct Caller<'fd> {
     pub uid: u32,
@@ -62,7 +62,7 @@ impl Authority for PolkitAuthority {
             linux::check(action, caller)
         }
         // The check is compiled Linux-only, so every gated command is refused
-        // off Linux (D4). On FreeBSD the peer-credentials sockopt carries no
+        // off Linux. On FreeBSD the peer-credentials sockopt carries no
         // pid either, so there would be no subject to ask about.
         #[cfg(not(target_os = "linux"))]
         {
@@ -105,14 +105,14 @@ mod linux {
     use zbus::blocking::connection::Builder;
     use zbus::zvariant::{Fd, Value};
 
-    /// The call blocks while the person types their password, so about 120 s
-    /// (B4). Short of the client's own wait on purpose: zbus starts this clock
+    /// The call blocks while the person types their password, so about 120 s.
+    /// Short of the client's own wait on purpose: zbus starts this clock
     /// after the bus handshake, so an equal value would expire after the client
     /// had already given up and the user would see a transport error instead of
     /// the refusal. zbus only takes this per connection, so we build our own.
     const METHOD_TIMEOUT: Duration = Duration::from_secs(110);
 
-    /// AllowUserInteraction, so the session's agent prompts (B3).
+    /// AllowUserInteraction, so the session's agent prompts.
     const ALLOW_USER_INTERACTION: u32 = 1;
 
     /// The only subject kind the daemon can send.
@@ -134,7 +134,7 @@ mod linux {
 
     pub(super) fn check(action: &str, caller: Caller<'_>) -> Authorization {
         // Only ever a pidfd, never (pid, start-time): the pair has a pid-reuse
-        // race with a CVE history (A3), and a handle has no window at all.
+        // race with a CVE history, and a handle has no window at all.
         let Some(pidfd) = caller.pidfd else {
             return Authorization::Refused(REASON_NO_PIDFD.to_string());
         };
@@ -191,7 +191,7 @@ mod linux {
         }
     }
 
-    /// Every bus failure is a refusal (B6). `stage` says which call failed;
+    /// Every bus failure is a refusal. `stage` says which call failed;
     /// a timeout or a reply we cannot read names itself instead.
     fn refusal(stage: &str, err: &zbus::Error) -> Authorization {
         let reason = match err {

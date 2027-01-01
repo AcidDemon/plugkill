@@ -14,7 +14,6 @@ use std::io::ErrorKind;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
-/// A unique identifier for an SD/MMC card (by serial number).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SdCardDeviceId {
     pub serial: String,
@@ -38,13 +37,11 @@ pub struct SdCardDeviceInfo {
     pub date: Option<String>,
 }
 
-/// Snapshot of all currently connected SD/MMC cards, keyed by serial.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdCardSnapshot {
     devices: HashSet<SdCardDeviceId>,
 }
 
-/// What kind of SD card change was detected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SdCardChange {
     Added(SdCardDeviceId),
@@ -52,7 +49,6 @@ pub enum SdCardChange {
 }
 
 impl SdCardChange {
-    /// Extract the device ID from any change variant.
     pub fn device_id(&self) -> &SdCardDeviceId {
         match self {
             SdCardChange::Added(id) | SdCardChange::Removed(id) => id,
@@ -102,8 +98,9 @@ impl SdCardSnapshot {
 
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
-    /// With several additions or several removals it returns the first by ID,
-    /// so a poll reports the same one as the poll before it.
+    /// Additions come before removals. Of several additions or several removals
+    /// it returns the first by ID, so each poll reports the same one as the
+    /// poll before it while the same devices are connected.
     pub fn detect_changes(
         &self,
         baseline: &SdCardSnapshot,
@@ -142,7 +139,6 @@ fn is_mmc_card(name: &str) -> bool {
     name.starts_with("mmc") && name.contains(':')
 }
 
-/// Enumerate all currently connected SD/MMC cards.
 pub fn enumerate_sdcard_devices() -> Result<SdCardSnapshot, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -218,7 +214,6 @@ pub(crate) fn enumerate_sdcard_devices_from(sysfs_root: &Path) -> Result<SdCardS
             continue;
         }
 
-        // Must have a serial attribute
         let serial = match read_sysfs_attr(&dev_path.join("serial"))? {
             Some(s) if !s.is_empty() => s,
             _ => continue,
@@ -230,7 +225,6 @@ pub(crate) fn enumerate_sdcard_devices_from(sysfs_root: &Path) -> Result<SdCardS
     Ok(SdCardSnapshot { devices })
 }
 
-/// Enumerate all connected SD/MMC cards with extended info for display.
 pub fn enumerate_sdcard_devices_detailed() -> Result<Vec<SdCardDeviceInfo>, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -249,7 +243,7 @@ pub fn enumerate_sdcard_devices_detailed() -> Result<Vec<SdCardDeviceInfo>, Erro
 // FreeBSD has no /sys/bus/mmc. Cards are enumerated from /dev/mmcsdN nodes and
 // keyed by the CID serial number pulled from dev.mmcsd.N.%pnpinfo.
 //
-// ponytail: the exact pnpinfo field name is unverified without an SD card on a
+// The exact pnpinfo field name is unverified without an SD card on a
 // FreeBSD box. If parse_mmcsd_pnpinfo returns None the card falls back to a
 // device-node key and warns once, so whitelist-by-serial stays stable only once
 // the real field is confirmed. Fix the token match in parse_mmcsd_pnpinfo then.
@@ -370,7 +364,6 @@ pub(crate) fn enumerate_sdcard_devices_detailed_from(
 
         let dev_path = entry.path();
 
-        // Must have a type attribute
         let card_type = read_sysfs_attr(&dev_path.join("type"))?;
         if card_type.is_none() {
             continue;
@@ -401,7 +394,6 @@ pub(crate) fn enumerate_sdcard_devices_detailed_from(
     Ok(devices)
 }
 
-/// Print a formatted list of SD/MMC cards to stdout.
 pub fn print_sdcard_device_list(devices: &[SdCardDeviceInfo], whitelist: Option<&HashSet<String>>) {
     print!("{}", sdcard_device_list(devices, whitelist));
 }
@@ -577,7 +569,6 @@ mod tests {
     fn test_enumerate_from_mock_sysfs() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Create a real MMC card entry (mmc0:0001)
         let dev1 = dir.path().join("mmc0:0001");
         fs::create_dir(&dev1).unwrap();
         let mut f = fs::File::create(dev1.join("type")).unwrap();
@@ -585,7 +576,6 @@ mod tests {
         let mut f = fs::File::create(dev1.join("serial")).unwrap();
         writeln!(f, "0x12345678").unwrap();
 
-        // Create another card
         let dev2 = dir.path().join("mmc1:0001");
         fs::create_dir(&dev2).unwrap();
         let mut f = fs::File::create(dev2.join("type")).unwrap();

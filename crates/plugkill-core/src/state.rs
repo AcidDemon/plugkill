@@ -8,7 +8,6 @@ use crate::thunderbolt::ThunderboltSnapshot;
 use crate::usb::DeviceSnapshot;
 use std::collections::HashMap;
 
-/// Operating mode of the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonMode {
     /// Normal mode: violations trigger the kill sequence.
@@ -29,15 +28,14 @@ impl std::fmt::Display for DaemonMode {
 /// Device name lookup maps for human-readable violation messages.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DeviceNames {
-    /// USB vendor:product → product name
+    /// Product name for each USB vendor:product
     pub usb: HashMap<(String, String), String>,
-    /// Thunderbolt unique_id → device name
+    /// Device name for each Thunderbolt unique_id
     pub thunderbolt: HashMap<String, String>,
-    /// SD card serial → card name
+    /// Card name for each SD card serial
     pub sdcard: HashMap<String, String>,
 }
 
-/// Baseline snapshots for all monitored buses.
 pub struct Baselines {
     pub usb: Option<DeviceSnapshot>,
     pub thunderbolt: Option<ThunderboltSnapshot>,

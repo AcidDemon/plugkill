@@ -165,7 +165,6 @@ mod tests {
         assert!(before <= now.0 && now.0 <= after);
     }
 
-    /// Without a suspend between them, two readings show no sleep.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_sleep_clocks_show_no_sleep_while_awake() {

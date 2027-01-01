@@ -45,7 +45,6 @@ fn read_timeout(request: &serde_json::Value) -> Duration {
     }
 }
 
-/// JSON request from a client.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "command")]
 pub enum Request {
@@ -54,7 +53,7 @@ pub enum Request {
     /// What each bus currently sees, one short line per device.
     #[serde(rename = "devices")]
     Devices,
-    /// The violations the daemon remembers, newest first. Spec E2, H3.
+    /// The violations the daemon remembers, newest first.
     #[serde(rename = "violations")]
     Violations,
     #[serde(rename = "disarm")]
@@ -100,7 +99,6 @@ pub enum Request {
     Kill { reason: String },
 }
 
-/// JSON response to a client.
 #[derive(Debug, Serialize)]
 pub struct Response {
     pub ok: bool,
@@ -675,7 +673,7 @@ fn allowance_list(data: &serde_json::Value) -> &[serde_json::Value] {
         .map_or(&[], |v| v.as_slice())
 }
 
-/// What `--allowances` prints. Spec D5.
+/// What `--allowances` prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllowanceOutput {
     /// A human table.
@@ -703,7 +701,7 @@ pub fn parse_duration_secs(input: &str) -> Result<u64, String> {
 }
 
 /// Ask the daemon for its status and print the allowances out of it. Listing
-/// needs no command of its own (D2).
+/// needs no command of its own.
 pub fn print_allowances(socket_path: &Path, output: AllowanceOutput) -> Result<(), String> {
     let resp = send_request(socket_path, &serde_json::json!({"command": "status"}))?;
     if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -807,8 +805,8 @@ fn by_bus(list: &[serde_json::Value]) -> ByBus {
 }
 
 /// Config that makes the allowances permanent, through the same emitters
-/// `--generate-whitelist` uses, so the same device produces the same line
-/// (D5). A bus with nothing allowed emits nothing: an empty section pasted
+/// `--generate-whitelist` uses, so the same device produces the same line.
+/// A bus with nothing allowed emits nothing: an empty section pasted
 /// into a config would erase the whitelist that is already there.
 fn allowance_toml(bus: &ByBus) -> String {
     let mut out = String::new();
@@ -951,17 +949,14 @@ fn human_response(line: &str) -> String {
         return "OK\n".to_string();
     };
 
-    // Status response (has "armed" field)
     if data.get("armed").and_then(|v| v.as_bool()).is_some() {
         return format!("{}\n", format_status(data));
     }
 
-    // Action responses (have "message" field)
     if let Some(msg) = data.get("message").and_then(|v| v.as_str()) {
         return format!("{}\n", escaped(msg));
     }
 
-    // Fallback: pretty-print as JSON
     serde_json::to_string_pretty(data)
         .map(|pretty| pretty + "\n")
         .unwrap_or_default()
@@ -1303,8 +1298,8 @@ mod tests {
         }
     }
 
-    /// The four shapes the spec writes out (D1). `for_secs` is optional, so
-    /// the `pair` line from the spec parses as printed.
+    /// One JSON line for each allowance request. `for_secs` is optional, so
+    /// the `pair` line parses without it.
     #[test]
     fn test_allowance_requests_deserialize() {
         let pair: Request = serde_json::from_str(r#"{"command":"pair","window_secs":60}"#).unwrap();
@@ -1409,7 +1404,7 @@ mod tests {
         assert_eq!(lines.len(), 3, "{out}");
     }
 
-    /// D5: the TOML is the `--generate-whitelist` emitter's own text, so a
+    /// The TOML is the `--generate-whitelist` emitter's own text, so a
     /// device that was allowed and a device that was connected produce the
     /// same line. A bus with nothing allowed emits no section at all.
     #[test]

@@ -72,7 +72,7 @@ impl KillRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartRecord {
-    /// `None` where the platform has no boot id (FreeBSD).
+    /// `None` where the kernel has no boot id (FreeBSD before 13.0).
     pub boot_id: Option<BootId>,
     pub starts: u64,
     pub kill: Option<KillRecord>,
