@@ -36,7 +36,6 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant};
 
-/// Lines the queue holds.
 const QUEUE_LINES: usize = 1024;
 
 /// The longest line the queue takes, newline included. With [`QUEUE_LINES`]
@@ -79,9 +78,10 @@ const THREAD_NAME: &str = "plugkill-log";
 const CHILD_THREAD_NAME: &str = "plugkill-child-log";
 
 /// The stack of a reader of a child's output, far below the 2 MiB of the
-/// standard library. The daemon locks its memory, a new thread's stack
-/// included, and a reader lives as long as any copy of the pipe's write end:
-/// after a kill command that leaves a process behind, until the power-off.
+/// standard library. When the daemon has locked its memory, the stack of a new
+/// thread is locked too, and a reader lives as long as any copy of the pipe's
+/// write end: after a kill command that leaves a process behind, until the
+/// power-off.
 const CHILD_STACK_SIZE: usize = 64 * 1024;
 
 static STDERR: LogQueue = LogQueue::new(libc::STDERR_FILENO);

@@ -5,7 +5,6 @@
 //! the point it consults the config and there is no second acceptance path.
 //! The daemon saves the table in its state file, so a crash keeps it, and
 //! removes that file at a deliberate stop, which starts with an empty table.
-//! Spec A1, A2, A5.
 //!
 //! Nothing here reads the clock. Matching and sweeping take `now` from the
 //! caller, which keeps expiry testable without sleeping.
@@ -23,7 +22,7 @@ use crate::usb::UsbDeviceId;
 
 /// The identity of one allowed device, per bus, exactly as that bus matches.
 /// Power, network and lid are absent on purpose: they are events with nothing
-/// to identify. Spec A2, A3.
+/// to identify.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DeviceRef {
     Usb(UsbDeviceId),
@@ -31,7 +30,7 @@ pub enum DeviceRef {
     SdCard(SdCardDeviceId),
     /// PCI selector, `0000:01:00.0` on Linux and `pci0:1:0:0` on FreeBSD.
     Pci(String),
-    /// The monitor, never the connector it is plugged into. Spec A2a.
+    /// The monitor, never the connector it is plugged into.
     Display(EdidId),
 }
 
@@ -78,8 +77,7 @@ impl FromStr for DeviceRef {
     type Err = String;
 
     /// Parse a selector. The pci and display identities contain colons of their
-    /// own, so the bus prefix is split off first and the rest is handed to that
-    /// bus. Spec D3.
+    /// own, so the bus prefix is split off first and the rest is handed to that bus.
     fn from_str(s: &str) -> Result<Self, String> {
         let Some((bus, rest)) = s.split_once(':') else {
             return Err(format!("selector '{s}' is not <bus>:<identity>"));
@@ -122,7 +120,7 @@ impl FromStr for DeviceRef {
 }
 
 /// `SAM:772d:811021873`, or `SAM:772d` when the monitor reports serial 0.
-/// The name is not part of identity, so a parsed id carries none. Spec A2a.
+/// The name is not part of identity, so a parsed id carries none.
 fn parse_display(rest: &str) -> Result<EdidId, String> {
     let mut parts = rest.split(':');
     let mfg = parts.next().unwrap_or_default();
@@ -151,7 +149,7 @@ fn parse_display(rest: &str) -> Result<EdidId, String> {
     })
 }
 
-/// How an allowance came to exist. Spec A1.
+/// How an allowance came to exist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grant {
     /// Admitted through a pairing window.
@@ -161,7 +159,7 @@ pub enum Grant {
 }
 
 impl Grant {
-    /// The wire form used in status responses. Spec D2.
+    /// The wire form used in status responses.
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Paired => "paired",
@@ -178,7 +176,7 @@ impl fmt::Display for Grant {
 
 /// One allowed device. No expiry by default: a timer running out on a kill
 /// switch would power the machine off with the device still plugged in, and the
-/// in memory table already bounds an allowance to one uptime. Spec C1, C2.
+/// in memory table already bounds an allowance to one uptime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allowance {
     pub id: DeviceRef,
@@ -187,7 +185,7 @@ pub struct Allowance {
     pub granted_at: BootInstant,
     /// Friendly name when the daemon knew one when it granted this.
     pub name: Option<String>,
-    /// Set once the approaching-expiry warning has been logged. Spec C2.
+    /// Set once the approaching-expiry warning has been logged.
     pub warned: bool,
 }
 
@@ -250,8 +248,7 @@ impl fmt::Display for TableFull {
 
 impl std::error::Error for TableFull {}
 
-/// The daemon's allowance table.
-// ponytail: a Vec, scanned linearly. A table holds a handful of entries; if it
+// A Vec, scanned linearly. A table holds a handful of entries; if it
 // ever holds thousands, key it by DeviceRef in a HashMap.
 #[derive(Debug, Default)]
 pub struct AllowanceTable {
@@ -282,13 +279,12 @@ impl AllowanceTable {
         self.entries.len() >= MAX_ALLOWANCES
     }
 
-    /// Drop the allowance for one device. Spec C6.
     pub fn remove(&mut self, id: &DeviceRef) -> Option<Allowance> {
         let at = self.entries.iter().position(|a| &a.id == id)?;
         Some(self.entries.remove(at))
     }
 
-    /// Drop every allowance, returning how many went. Spec C6.
+    /// Drop every allowance, returning how many went.
     pub fn clear(&mut self) -> usize {
         std::mem::take(&mut self.entries).len()
     }
@@ -321,7 +317,7 @@ impl AllowanceTable {
     }
 
     /// Entries whose expiry is within `ahead` and that have not been warned
-    /// about yet, flagged as warned so each one warns once. Spec C2.
+    /// about yet, flagged as warned so each one warns once.
     pub fn due_to_warn(&mut self, now: BootInstant, ahead: Duration) -> Vec<(String, Duration)> {
         let mut due = Vec::new();
         for a in &mut self.entries {
@@ -541,7 +537,7 @@ mod tests {
         assert_eq!(r("usb:1D6B:00A2").selector(), "usb:1d6b:00a2");
     }
 
-    /// Spec A3: these are events, not devices.
+    /// These are events, not devices.
     #[test]
     fn test_event_buses_are_refused_and_point_at_disarm() {
         for bus in ["power", "network", "lid"] {
@@ -615,7 +611,7 @@ mod tests {
         );
     }
 
-    /// W9: the daemon builds allowances with its state lock held, so an
+    /// The daemon builds allowances with its state lock held, so an
     /// expiry the clock cannot hold must be an error and not a panic.
     #[test]
     fn test_an_expiry_the_clock_cannot_hold_is_an_error() {
@@ -629,7 +625,7 @@ mod tests {
         assert!(error.contains("out of range"), "{error}");
     }
 
-    /// C2: the deadline is warned about once, not on every poll.
+    /// The deadline is warned about once, not on every poll.
     #[test]
     fn test_an_approaching_expiry_warns_once() {
         let t0 = BootInstant::now();
@@ -710,7 +706,6 @@ mod tests {
         assert_eq!(table.len(), 256);
     }
 
-    /// Spec G11: identity, not port.
     #[test]
     fn test_display_matches_the_monitor_not_the_connector() {
         let t0 = BootInstant::now();

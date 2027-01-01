@@ -1,22 +1,14 @@
 use std::fmt;
 use std::io;
 
-/// Central error type for plugkill operations.
 #[derive(Debug)]
 pub enum Error {
-    /// Configuration file could not be read or parsed.
     Config(String),
-    /// USB device enumeration failed.
     Usb(String),
-    /// Thunderbolt device enumeration failed.
     Thunderbolt(String),
-    /// SD card enumeration failed.
     SdCard(String),
-    /// PCI device enumeration failed.
     Pci(String),
-    /// Kill sequence encountered an error.
     Kill(String),
-    /// An I/O operation failed.
     Io(io::Error),
 }
 

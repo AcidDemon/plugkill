@@ -14,7 +14,6 @@ use std::io::ErrorKind;
 #[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
-/// A unique identifier for a Thunderbolt device (by unique_id UUID).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ThunderboltDeviceId {
     pub unique_id: String,
@@ -44,13 +43,11 @@ pub struct ThunderboltDeviceInfo {
     pub port: Option<String>,
 }
 
-/// Snapshot of all currently connected Thunderbolt devices, keyed by unique_id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThunderboltSnapshot {
     devices: HashSet<ThunderboltDeviceId>,
 }
 
-/// What kind of Thunderbolt change was detected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThunderboltChange {
     Added(ThunderboltDeviceId),
@@ -58,7 +55,6 @@ pub enum ThunderboltChange {
 }
 
 impl ThunderboltChange {
-    /// Extract the device ID from any change variant.
     pub fn device_id(&self) -> &ThunderboltDeviceId {
         match self {
             ThunderboltChange::Added(id) | ThunderboltChange::Removed(id) => id,
@@ -110,8 +106,9 @@ impl ThunderboltSnapshot {
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
     /// Presence/absence by unique_id; no count logic.
-    /// With several additions or several removals it returns the first by ID,
-    /// so a poll reports the same one as the poll before it.
+    /// Additions come before removals. Of several additions or several removals
+    /// it returns the first by ID, so each poll reports the same one as the
+    /// poll before it while the same devices are connected.
     pub fn detect_changes(
         &self,
         baseline: &ThunderboltSnapshot,
@@ -151,7 +148,6 @@ fn is_real_device(name: &str) -> bool {
     if name.starts_with("domain") || name.contains(':') || name.starts_with("usb4_port") {
         return false;
     }
-    // Must match digit(s)-digit(s) pattern
     let parts: Vec<&str> = name.splitn(2, '-').collect();
     parts.len() == 2
         && !parts[0].is_empty()
@@ -160,7 +156,6 @@ fn is_real_device(name: &str) -> bool {
         && parts[1].chars().all(|c| c.is_ascii_digit())
 }
 
-/// Enumerate all currently connected Thunderbolt devices.
 pub fn enumerate_thunderbolt_devices() -> Result<ThunderboltSnapshot, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -230,7 +225,6 @@ pub fn enumerate_thunderbolt_devices_from(sysfs_root: &Path) -> Result<Thunderbo
     Ok(ThunderboltSnapshot { devices })
 }
 
-/// Enumerate all connected Thunderbolt devices with extended info for display.
 pub fn enumerate_thunderbolt_devices_detailed() -> Result<Vec<ThunderboltDeviceInfo>, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -341,7 +335,6 @@ pub(crate) fn enumerate_thunderbolt_devices_detailed_from(
     Ok(devices)
 }
 
-/// Print a formatted list of Thunderbolt devices to stdout.
 pub fn print_thunderbolt_device_list(
     devices: &[ThunderboltDeviceInfo],
     whitelist: Option<&HashSet<String>>,
@@ -390,7 +383,6 @@ fn thunderbolt_device_list(
         }
     }
 
-    // Summary
     lines.push(String::new());
     lines.push("Thunderbolt device summary (for whitelist configuration):".to_string());
     for dev in devices {
@@ -531,7 +523,6 @@ mod tests {
     fn test_enumerate_from_mock_sysfs() {
         let dir = tempfile::tempdir().unwrap();
 
-        // Create a real Thunderbolt device directory (0-1)
         let dev1 = dir.path().join("0-1");
         fs::create_dir(&dev1).unwrap();
         let mut f = fs::File::create(dev1.join("unique_id")).unwrap();

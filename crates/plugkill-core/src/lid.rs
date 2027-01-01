@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
-/// State of the laptop lid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LidState {
     Open,

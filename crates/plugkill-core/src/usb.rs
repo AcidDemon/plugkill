@@ -26,7 +26,6 @@ pub struct UsbDeviceInfo {
     pub port: Option<String>,
 }
 
-/// A unique identifier for a USB device (vendor:product).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UsbDeviceId {
     pub vendor_id: String,
@@ -45,7 +44,6 @@ pub struct DeviceSnapshot {
     devices: HashMap<UsbDeviceId, u32>,
 }
 
-/// What kind of change was detected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceChange {
     /// A new device was connected that is not in the allowed set.
@@ -67,7 +65,6 @@ pub enum DeviceChange {
 }
 
 impl DeviceChange {
-    /// Extract the device ID from any change variant.
     pub fn device_id(&self) -> &UsbDeviceId {
         match self {
             DeviceChange::Added(id) | DeviceChange::Removed(id) => id,
@@ -143,9 +140,10 @@ impl DeviceSnapshot {
     /// Check current snapshot against a baseline + whitelist.
     /// Returns None if no unauthorized changes, Some(change) if violation detected.
     ///
-    /// With several additions or over-count devices, or several removals or
-    /// under-count devices, it returns the first by ID, so a poll reports the
-    /// same one as the poll before it.
+    /// Additions and over-count devices come before removals and under-count
+    /// devices. Of several in the same group it returns the first by ID, so
+    /// each poll reports the same one as the poll before it while the same
+    /// devices are connected.
     ///
     /// Detection rules:
     /// 1. Any device in current not in baseline AND not in whitelist => Added violation
@@ -157,7 +155,6 @@ impl DeviceSnapshot {
         baseline: &DeviceSnapshot,
         whitelist: &DeviceSnapshot,
     ) -> Option<DeviceChange> {
-        // Check 1 & 2: Look for added or over-count devices
         let added_or_over = self
             .devices
             .iter()
@@ -175,7 +172,6 @@ impl DeviceSnapshot {
             let whitelist_count = whitelist.count_of(device);
 
             if baseline_count == 0 && whitelist_count == 0 {
-                // Device not in baseline or whitelist at all => unauthorized addition
                 return Some(DeviceChange::Added(device.clone()));
             }
 
@@ -187,7 +183,6 @@ impl DeviceSnapshot {
             });
         }
 
-        // Check 3 & 4: Look for removed or decreased-count baseline devices
         let removed_or_under = baseline
             .devices()
             .iter()
@@ -202,7 +197,6 @@ impl DeviceSnapshot {
             let current_count = self.count_of(device);
 
             if current_count == 0 {
-                // Device was present at startup but is now completely gone
                 return Some(DeviceChange::Removed(device.clone()));
             }
 
@@ -222,7 +216,6 @@ fn is_valid_hex_id(s: &str) -> bool {
     !s.is_empty() && s.len() <= 4 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// Enumerate all currently connected USB devices.
 pub fn enumerate_devices() -> Result<DeviceSnapshot, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -262,7 +255,6 @@ pub(crate) fn enumerate_devices_from(sysfs_root: &Path) -> Result<DeviceSnapshot
 
         let dev_path = entry.path();
 
-        // Skip entries missing idVendor or idProduct.
         let vendor_id = match read_sysfs_attr(&dev_path.join("idVendor"))? {
             Some(v) => v,
             None => continue,
@@ -299,7 +291,6 @@ pub(crate) fn enumerate_devices_from(sysfs_root: &Path) -> Result<DeviceSnapshot
     Ok(DeviceSnapshot { devices })
 }
 
-/// Enumerate all connected USB devices with extended info for display.
 pub fn enumerate_devices_detailed() -> Result<Vec<UsbDeviceInfo>, Error> {
     #[cfg(target_os = "linux")]
     {
@@ -403,7 +394,6 @@ pub fn enumerate_devices_detailed_from(sysfs_root: &Path) -> Result<Vec<UsbDevic
     Ok(devices)
 }
 
-/// Format USB speed value into a human-readable string.
 fn format_speed(speed: &str) -> String {
     match speed {
         "1.5" => "1.5 Mbps (Low Speed)".to_string(),
@@ -478,7 +468,6 @@ fn device_list(devices: &[UsbDeviceInfo], whitelist: Option<&HashSet<(String, St
         }
     }
 
-    // Build ID → count map, preserving first-seen product name for display
     let mut counts: HashMap<(String, String), (u32, Option<String>)> = HashMap::new();
     for dev in devices {
         let key = (dev.vendor_id.clone(), dev.product_id.clone());
@@ -849,7 +838,6 @@ mod tests {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
 
-        // Create a mock USB device directory
         let dev1 = dir.path().join("1-1");
         fs::create_dir(&dev1).unwrap();
         let mut f = fs::File::create(dev1.join("idVendor")).unwrap();
@@ -926,7 +914,7 @@ mod tests {
         for (name, val) in [
             ("idVendor", "8087"),
             ("idProduct", "0033"),
-            ("manufacturer", "   \n"), // whitespace-only → None
+            ("manufacturer", "   \n"), // whitespace-only becomes None
         ] {
             let mut f = fs::File::create(dev.join(name)).unwrap();
             write!(f, "{val}").unwrap();

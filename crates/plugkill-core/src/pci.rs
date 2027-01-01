@@ -47,8 +47,10 @@ impl PciSnapshot {
 
     /// First add/remove versus a baseline. Ignored selectors are already absent
     /// from both sides (filtered at enumeration), so they never show up here.
-    /// With several additions or several removals it returns the first by ID,
-    /// so a poll reports the same one as the poll before it.
+    /// Additions come before removals. Of several additions or several removals
+    /// it returns the first by selector, so each poll reports the same one as
+    /// the poll before it while the same devices are connected. Selectors
+    /// compare as strings, so `pci0:10:0:0` comes before `pci0:2:0:0`.
     pub fn detect_changes(&self, baseline: &PciSnapshot) -> Option<PciChange> {
         let added = self
             .devices
@@ -399,7 +401,6 @@ none1@pci0:2:0:0:\tclass=0x088000 card=0x00000000 chip=0x54321234 rev=0x00
         assert!(is_ignored("0000:01:00.0", &ig, &exact));
         assert!(is_ignored("0000:01:00.1", &ig, &exact));
         assert!(!is_ignored("0000:02:00.0", &ig, &exact));
-        // empty token never matches
         assert!(!is_ignored("0000:01:00.0", &[String::new()], &exact));
     }
 

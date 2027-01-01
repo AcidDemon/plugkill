@@ -72,7 +72,6 @@ pub const MAX_STATE_FILE_SIZE: u64 = (FIXED
     + 3 * MAX_SETTING_ENTRIES * (json_str(MAX_ID_LEN) + 1))
     as u64;
 
-/// One bus: whether it is watched, and its baseline if it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BusState<B> {
     pub watched: bool,
@@ -123,7 +122,7 @@ pub struct SavedNetworkHold {
 /// `STATE_VERSION` and the loader refuses any other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedState {
-    /// `None` where the platform has no boot id (FreeBSD).
+    /// `None` where the kernel has no boot id (FreeBSD before 13.0).
     pub boot_id: Option<BootId>,
     pub written_at: BootInstant,
     /// How far the boot clock was ahead of the monotonic clock at the write.
@@ -411,8 +410,6 @@ fn bad(why: String) -> PersistError {
 fn not_writable(why: String) -> PersistError {
     PersistError::NotWritable(why)
 }
-
-// ---- writing ----
 
 fn put_id(what: &str, s: &str) -> Result<String, PersistError> {
     if s.len() > MAX_ID_LEN {
@@ -779,8 +776,6 @@ fn link_to_wire(l: LinkState) -> WireLinkState {
         LinkState::Unknown => WireLinkState::Unknown,
     }
 }
-
-// ---- loading ----
 
 fn get_id(what: &str, s: String) -> Result<String, PersistError> {
     if s.len() > MAX_ID_LEN {

@@ -650,7 +650,6 @@ fn check_file_permissions(path: &Path) -> Result<(), Error> {
 /// Load and validate configuration from a TOML file.
 /// Verifies the file is owned by root and not world/group-writable.
 pub fn load(path: &Path) -> Result<Config, Error> {
-    // Security: verify file ownership and permissions before trusting content
     check_file_permissions(path)?;
     load_from_path(path)
 }
@@ -846,7 +845,6 @@ pub fn parse(text: &str) -> Result<Config, Error> {
     Ok(config)
 }
 
-/// Whitelists loaded from a config file (USB, Thunderbolt, and SD card).
 pub struct LoadedWhitelists {
     pub usb: WhitelistConfig,
     pub thunderbolt: ThunderboltWhitelistConfig,
