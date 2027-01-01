@@ -966,7 +966,7 @@ fn build_readonly(root: &gtk::Box, out: &Rc<Out>) {
 }
 
 /// The output pane: what would be emitted, beside what was loaded, with the
-/// reload the spec asks for next to it.
+/// reload button next to it.
 fn build_output(root: &gtk::Box, out: &Rc<Out>, commands: &async_channel::Sender<Command>) {
     let heading = label(&["section"]);
     heading.set_label("OUTPUT");

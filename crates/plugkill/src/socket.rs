@@ -468,12 +468,6 @@ fn peer_pidfd(stream: &UnixStream) -> Option<OwnedFd> {
     }
 }
 
-/// Whether a socket peer may run the kill command.
-///
-/// The socket is 0660 with an optional group for non-root GUI and CLI use, so
-/// every other command is deliberately reachable by that group. `kill` is the
-/// only destructive one, so it is restricted to root. `None` (peer credentials
-/// unavailable) is not root: this fails closed on purpose.
 /// Who sent a command, for the journal. The uid is what the kernel reports for
 /// the peer, so it cannot be spoofed by the client; the name is a convenience
 /// and falls back to the number when the user is not in passwd.
@@ -487,6 +481,12 @@ fn peer_label(uid: Option<u32>) -> String {
     }
 }
 
+/// Whether a socket peer may run the kill command.
+///
+/// The socket is 0660 with an optional group for non-root GUI and CLI use, so
+/// every other command is deliberately reachable by that group. `kill` is the
+/// only destructive one, so it is restricted to root. `None` (peer credentials
+/// unavailable) is not root: this fails closed on purpose.
 fn kill_authorized(peer_uid: Option<u32>) -> bool {
     peer_uid == Some(0)
 }

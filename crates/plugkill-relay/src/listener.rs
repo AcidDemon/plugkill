@@ -26,7 +26,6 @@ type LocalKill = Arc<dyn Fn(&str, FirstRoundOver) + Send + Sync>;
 /// power off.
 pub type LocalKills = Mutex<Vec<thread::JoinHandle<()>>>;
 
-/// Bind the UDP socket the listener serves.
 pub fn bind(port: u16) -> Result<UdpSocket, String> {
     let bind_addr = format!("0.0.0.0:{port}");
     UdpSocket::bind(&bind_addr).map_err(|e| format!("cannot bind UDP {bind_addr}: {e}"))

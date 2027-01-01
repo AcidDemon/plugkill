@@ -25,7 +25,6 @@ let
   );
   defaultPackage = flake.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
-  # Collect paths that need write access from the destruction config
   destruction = cfg.settings.destruction or {};
   destructionPaths =
     (destruction.files_to_remove or [ ])
@@ -275,7 +274,6 @@ in
         User = "root";
         Group = "root";
 
-        # Capabilities the daemon needs
         AmbientCapabilities = [
           "CAP_SYS_BOOT"          # reboot(2) syscall for shutdown
           "CAP_SYS_ADMIN"         # swapoff
@@ -317,7 +315,6 @@ in
           "-/run/plugkill-state"
         ] ++ destructionWritePaths;
 
-        # Process hardening
         NoNewPrivileges = true;
         ProtectKernelTunables = true;
         ProtectKernelModules = true;
@@ -335,12 +332,10 @@ in
         RestrictAddressFamilies = [ "AF_UNIX" ];
         IPAddressDeny = "any";
 
-        # Syscall filtering
         SystemCallArchitectures = "native";
 
         UMask = "0077";
 
-        # Lock log level
         Environment = "RUST_LOG=info";
       };
     };

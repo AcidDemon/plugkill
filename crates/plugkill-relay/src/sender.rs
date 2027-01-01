@@ -391,7 +391,6 @@ mod tests {
         });
 
         let peers = vec![make_peer("alpha", &pubkey)];
-        // check against a different nonce, must reject
         let result = check_ack(&data, &other_nonce, &peers);
         assert!(result.is_none());
     }
@@ -421,7 +420,6 @@ mod tests {
             crypto::sign(&privkey, msg)
         });
 
-        // peer list has a different pubkey, sender is unknown
         let peers = vec![make_peer("stranger", &other_pubkey)];
         let result = check_ack(&data, &nonce, &peers);
         assert!(result.is_none());
@@ -438,7 +436,6 @@ mod tests {
                 crypto::sign(&privkey, msg)
             });
 
-        // corrupt the signature
         let last = data.len() - 1;
         data[last] ^= 0xFF;
 
@@ -499,7 +496,6 @@ mod tests {
             },
             peers: vec![make_peer("excluded", &peer_pubkey)],
         };
-        // exclude the one peer, nothing to send
         let result = fan_out(&config, &privkey, &pubkey, "test", Some(&peer_pubkey), None);
         assert!(result.acked.is_empty());
         assert!(result.timed_out.is_empty());

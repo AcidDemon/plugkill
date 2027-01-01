@@ -206,7 +206,6 @@ pub fn send_command(
     Ok(())
 }
 
-/// Render a whole-second duration as `1h 2m 5s`, dropping empty leading units.
 /// The watched buses, in one place: the key the daemon reports each bus under
 /// in a status response, and the name a person sees. The CLI status output, the
 /// daemon's startup line and the tray menu all read this list, so a bus cannot
@@ -286,6 +285,7 @@ pub fn bus_state_key(watching_key: &str) -> &str {
         .unwrap_or(watching_key)
 }
 
+/// Render a whole-second duration as `1h 2m 5s`, dropping empty leading units.
 pub fn format_duration(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
