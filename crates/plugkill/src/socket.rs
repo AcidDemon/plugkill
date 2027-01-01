@@ -74,7 +74,6 @@ pub fn start_socket_listener(
     authority: Arc<dyn Authority>,
     load_config: Arc<LoadConfig>,
 ) -> std::io::Result<()> {
-    // Clean up stale socket from previous run
     if socket_path.exists() {
         std::fs::remove_file(&socket_path)?;
     }
@@ -85,7 +84,6 @@ pub fn start_socket_listener(
 
     let listener = UnixListener::bind(&socket_path)?;
 
-    // Set socket permissions: 0660 (owner + group read/write)
     set_socket_permissions(&socket_path)?;
 
     // Optional group ownership, for non-root GUI access
@@ -411,7 +409,7 @@ fn peer_creds<'fd>(stream: &UnixStream, pidfd: Option<BorrowedFd<'fd>>) -> Optio
             pidfd,
         })
     }
-    // ponytail: no other platform ships this daemon. Anything else fails
+    // No other platform ships this daemon. Anything else fails
     // closed via kill_authorized; add its sockopt here if a port needs kill.
     #[cfg(not(any(
         target_os = "linux",
@@ -561,7 +559,7 @@ fn handle_connection(
 /// The polkit action id for a command that has to authenticate, or `None` for
 /// one that never does. `arm` and `enforce` only make the daemon stricter, and
 /// `status`, `devices` and `violations` change nothing, so none of them is
-/// gated (H4). `kill`
+/// gated. `kill`
 /// keeps its own root-only rule instead.
 fn gated_action(req: &Request) -> Option<&'static str> {
     match req {
@@ -569,10 +567,10 @@ fn gated_action(req: &Request) -> Option<&'static str> {
         Request::Learn { .. } => Some(ACTION_LEARN),
         Request::Reload => Some(ACTION_RELOAD),
         // A zero window only closes an open one, which removes a permission
-        // the way revoke does, so it is never gated (E3, B3).
+        // the way revoke does, so it is never gated.
         Request::Pair { window_secs: 0, .. } => None,
-        // Both accept hardware, which is the bypass gating disarm was for
-        // (E2). Revoking only removes a permission, so it is never gated (E3).
+        // Both accept hardware, which is the bypass gating disarm was for.
+        // Revoking only removes a permission, so it is never gated.
         Request::Pair { .. } | Request::AllowLast { .. } => Some(ACTION_ALLOW),
         Request::Status
         | Request::Devices
@@ -949,7 +947,7 @@ fn handle_status(
         "allowances": allowances,
         "pairing_window_secs_left": pairing_window_secs_left,
         // The file this daemon actually loaded, so a client reads the same one
-        // rather than guessing a default (C1, H1). Empty when nothing set it.
+        // rather than guessing a default. Empty when nothing set it.
         "config_path": st.config_path.display().to_string(),
         "state_saved": not_saved.is_none(),
         "state_not_saved_reason": not_saved,
@@ -959,7 +957,7 @@ fn handle_status(
     }))
 }
 
-/// The remembered violations, newest first (E2, H3). A read: it takes the
+/// The remembered violations, newest first. A read: it takes the
 /// state lock, copies, and changes nothing.
 fn handle_violations(state: &Arc<Mutex<DaemonState>>) -> Response {
     let st = state.lock().unwrap();
@@ -1242,7 +1240,7 @@ fn handle_disarm(
         return Response::err("timeout_secs must be > 0");
     }
 
-    const MAX_DISARM_SECS: u64 = 3600; // 1 hour max
+    const MAX_DISARM_SECS: u64 = 3600;
     if timeout_secs > MAX_DISARM_SECS {
         return Response::err(format!(
             "timeout_secs must be <= {MAX_DISARM_SECS} (1 hour)"
@@ -1396,10 +1394,10 @@ fn handle_reload(
     }))
 }
 
-/// The pairing window cap, the same hour disarm has (B1).
+/// The pairing window cap, the same hour disarm has.
 const MAX_PAIR_SECS: u64 = 3600;
 
-/// The longest expiry `--for` may set (W9).
+/// The longest expiry `--for` may set.
 const MAX_FOR_SECS: u64 = 30 * 24 * 3600;
 
 /// `window_secs`, or the refusal. The CLI checks `--pair` with this too, so
@@ -1425,11 +1423,11 @@ pub(crate) fn check_for_secs(secs: u64) -> Result<u64, String> {
 
 /// Whether this platform reports which monitor is attached. FreeBSD reports a
 /// display event counter with no connector data, so a display allowance could
-/// never match there (A2b).
+/// never match there.
 pub(crate) const DISPLAY_IDENTITY: bool = cfg!(target_os = "linux");
 
 /// The refusal for a display allowance on a platform that cannot identify a
-/// monitor, or None for anything that can be allowed (G12). Also the guard the
+/// monitor, or None for anything that can be allowed. Also the guard the
 /// poll loop uses before it admits a paired device.
 pub(crate) fn display_limit(id: &DeviceRef, has_identity: bool) -> Option<String> {
     (matches!(id, DeviceRef::Display(_)) && !has_identity).then(|| {
@@ -1452,7 +1450,7 @@ fn named(name: &Option<String>) -> String {
     name.as_deref().map_or(String::new(), |n| format!(" ({n})"))
 }
 
-/// The active allowances as `status` reports them (D2).
+/// The active allowances as `status` reports them.
 fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Value {
     table
         .active(now)
@@ -1472,8 +1470,8 @@ fn allowances_json(table: &AllowanceTable, now: BootInstant) -> serde_json::Valu
 }
 
 /// Open a pairing window. A second `pair` replaces the deadline rather than
-/// stacking, and 0 closes an open window (B3). What the window admits is the
-/// poll loop's business: it closes the window on the first admission (B2).
+/// stacking, and 0 closes an open window. What the window admits is the
+/// poll loop's business: it closes the window on the first admission.
 fn handle_pair(
     state: &Arc<Mutex<DaemonState>>,
     window_secs: u64,
@@ -1525,11 +1523,11 @@ fn handle_pair(
     }))
 }
 
-/// Promote the device behind the most recent recorded violation (B4). Refused
+/// Promote the device behind the most recent recorded violation. Refused
 /// with the reason when there is nothing recorded, or when what was recorded
-/// carries no device identity (B6). `has_identity` is `DISPLAY_IDENTITY` at the
+/// carries no device identity. `has_identity` is `DISPLAY_IDENTITY` at the
 /// dispatch site; it is a parameter so the refusal a non-Linux build takes is
-/// reachable from a test on any host (G12).
+/// reachable from a test on any host.
 fn handle_allow_last(
     state: &Arc<Mutex<DaemonState>>,
     for_secs: Option<u64>,
@@ -1574,8 +1572,8 @@ fn handle_allow_last(
     }))
 }
 
-/// Drop one allowance (C6). The selector parse carries the refusals for a bus
-/// that has no devices to allow (A3) and for anything malformed.
+/// Drop one allowance. The selector parse carries the refusals for a bus
+/// that has no devices to allow and for anything malformed.
 fn handle_revoke(
     state: &Arc<Mutex<DaemonState>>,
     selector: &str,
@@ -1677,7 +1675,6 @@ pub(crate) fn handle_kill(
     }))
 }
 
-/// Remove the socket file (for clean shutdown).
 pub fn cleanup_socket(socket_path: &Path) {
     if socket_path.exists()
         && let Err(e) = std::fs::remove_file(socket_path)
@@ -1795,7 +1792,7 @@ mod tests {
         resp
     }
 
-    /// C1, H1. The settings window reads the config off the path the daemon
+    /// The settings window reads the config off the path the daemon
     /// loaded, so status has to report that path and not a default guess, plus
     /// the version it is running.
     #[test]
@@ -1816,7 +1813,7 @@ mod tests {
         );
     }
 
-    /// E2, H3, H4. The history comes back newest first, with the fields the
+    /// The history comes back newest first, with the fields the
     /// panel needs. Ungatedness is proved by
     /// `test_ungated_commands_never_consult_the_authority`.
     #[test]
@@ -2366,7 +2363,7 @@ mod tests {
         );
     }
 
-    /// W9: connections are capped, so clients holding them open cannot use
+    /// Connections are capped, so clients holding them open cannot use
     /// up the descriptors a kill needs. The one over the cap is told why and
     /// closed at once, and a place that frees up is taken again. Every
     /// connection here comes from the user the tests run as, whose cap is
@@ -2571,7 +2568,7 @@ mod tests {
         );
     }
 
-    /// W9: bytes with no newline grew the daemon's heap until it was killed.
+    /// Bytes with no newline grew the daemon's heap until it was killed.
     /// A line over the cap closes the connection, with the reason first.
     #[test]
     fn test_a_line_over_the_cap_closes_the_connection() {
@@ -2916,7 +2913,7 @@ mod tests {
         st
     }
 
-    /// INV-442: the loop skips its passes while disarmed, so after a disarm of
+    /// The loop skips its passes while disarmed, so after a disarm of
     /// more than 30 s `last_poll` is past the GUI's stall limit. A status taken
     /// after `arm` and before the loop's next pass must not pair that age with
     /// `armed: true`.
@@ -3880,7 +3877,7 @@ mod tests {
         )
     }
 
-    /// B1 and D2: a window opens, status counts it down, and the cap is the
+    /// A window opens, status counts it down, and the cap is the
     /// hour disarm has.
     #[test]
     fn test_pair_opens_a_window_status_reports_and_an_hour_is_the_cap() {
@@ -3916,7 +3913,7 @@ mod tests {
         assert!(too_long.error.unwrap().contains("3600"));
     }
 
-    /// B3: a second pair replaces the deadline rather than stacking, and
+    /// A second pair replaces the deadline rather than stacking, and
     /// `--pair 0` closes the window.
     #[test]
     fn test_a_second_pair_replaces_the_deadline_and_zero_closes_it() {
@@ -3961,8 +3958,8 @@ mod tests {
         assert!(status["pairing_window_secs_left"].is_null(), "{status}");
     }
 
-    /// G5: the promoted allowance names the device the detector reported, and
-    /// keeps the friendly name with it (D2, E6).
+    /// The promoted allowance names the device the detector reported, and
+    /// keeps the friendly name with it.
     #[test]
     fn test_allow_last_promotes_the_device_the_detector_reported() {
         let (st, cfg, bl) = parts(false);
@@ -3983,7 +3980,7 @@ mod tests {
         assert!(list[0]["expires_in_secs"].is_null(), "no expiry by default");
     }
 
-    /// C2: `--for` is the tighter contract, and status says how long is left.
+    /// `--for` is the tighter contract, and status says how long is left.
     #[test]
     fn test_for_sets_an_expiry_and_zero_is_refused() {
         let (st, cfg, bl) = parts(false);
@@ -3999,7 +3996,7 @@ mod tests {
         assert!(!zero.ok, "an allowance that expires at once is refused");
     }
 
-    /// W9: both requests used to panic a thread on an expiry past the end of
+    /// Both requests used to panic a thread on an expiry past the end of
     /// the clock, allow_last with the state lock held. Both are refused now,
     /// the lock is not poisoned, and the same commands within the cap work.
     #[test]
@@ -4053,7 +4050,7 @@ mod tests {
         assert!(refusal.contains("<= 3600 (1 hour)"), "{refusal}");
     }
 
-    /// G6: nothing recorded, and a recorded event with no device behind it.
+    /// Nothing recorded, and a recorded event with no device behind it.
     #[test]
     fn test_allow_last_refuses_with_nothing_to_promote() {
         let (st, cfg, bl) = parts(false);
@@ -4099,7 +4096,7 @@ mod tests {
         );
     }
 
-    /// C6: one goes, then all of them, and revoking what is not there says so.
+    /// One goes, then all of them, and revoking what is not there says so.
     #[test]
     fn test_revoke_and_revoke_all() {
         let (st, cfg, bl) = parts(false);
@@ -4135,7 +4132,7 @@ mod tests {
         assert!(allowances_of(&st, &cfg, &bl).is_empty());
     }
 
-    /// G7 at the handler: neither request drops an allowance. Both only set a
+    /// Reload and arm at the handler: neither request drops an allowance. Both only set a
     /// pending flag, so the re-capture they schedule is asserted in main.rs,
     /// where `capture_baselines` is callable.
     #[test]
@@ -4174,7 +4171,7 @@ mod tests {
     /// but root.
     const SEE_THE_LOG: &str = "not reloaded, the running config is unchanged: the config file does not load, see the daemon log";
 
-    /// W10: a file that does not load is refused before anything is
+    /// A file that does not load is refused before anything is
     /// scheduled, and the running config stays. Root reads the loader's
     /// message, which can quote a line of the file; anyone else is sent to
     /// the log. Once the file loads, the same request schedules the reload.
@@ -4259,7 +4256,7 @@ mod tests {
         }
     }
 
-    /// A3 and G10: the event buses have nothing to identify, so a command
+    /// The event buses have nothing to identify, so a command
     /// naming one is refused with an error that says so.
     #[test]
     fn test_a_command_naming_an_event_bus_is_refused() {
@@ -4282,7 +4279,7 @@ mod tests {
         }
     }
 
-    /// G12: where the platform reports a display event counter and no
+    /// Where the platform reports a display event counter and no
     /// connector data, a monitor cannot be identified, so it cannot be
     /// allowed. Asserted on the guard both the promotion and the pairing
     /// admission run, since the answer is a build-time property of the host.
@@ -4302,7 +4299,7 @@ mod tests {
         );
     }
 
-    /// G5 and G12 through the command rather than the helper: a recorded
+    /// Through the command rather than the helper: a recorded
     /// display violation promotes to a selector on the monitor's identity,
     /// and the same command on a build with no connector data is refused.
     #[test]
@@ -4324,7 +4321,7 @@ mod tests {
         assert_eq!(list[0]["name"], "Odyssey G93SD");
     }
 
-    /// G9: every allowance command is reachable by the socket group, the way
+    /// Every allowance command is reachable by the socket group, the way
     /// disarm and arm are. Only kill is root's.
     #[test]
     fn test_every_allowance_command_works_for_a_non_root_peer() {
@@ -4359,7 +4356,7 @@ mod tests {
         assert!(killed.error.unwrap().contains("root"));
     }
 
-    /// G9a and E3: with require_auth on, granting asks and revoking does not.
+    /// With require_auth on, granting asks and revoking does not.
     /// The gated half is covered for pair by the shared `gated()` list; this
     /// is allow_last, whose happy path needs a violation to promote.
     #[test]
@@ -4403,7 +4400,7 @@ mod tests {
         let never = FakeAuthority::refusing();
         for req in [
             // Closing a window only removes a permission, the same as a
-            // revoke, so it must not need a password either (E3, B3).
+            // revoke, so it must not need a password either.
             Request::Pair {
                 window_secs: 0,
                 for_secs: None,
@@ -4649,7 +4646,7 @@ mod tests {
         assert!(st.lock().unwrap().allowances.is_empty());
     }
 
-    /// Cerberus F1: at a full table `allow-last` and `pair` answer an error
+    /// At a full table `allow-last` and `pair` answer an error
     /// that names the limit, and `pair` opens no window. Closing one still
     /// works.
     #[test]

@@ -37,7 +37,6 @@ const LEASE_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 /// Buffer size for reading /dev/urandom (8 KiB).
 const SHRED_BUF_SIZE: usize = 8192;
 
-/// Number of overwrite passes for file shredding.
 const SHRED_PASSES: u32 = 3;
 
 /// How many directory levels below a configured folder the shredder enters.
@@ -439,7 +438,6 @@ fn notify_relay(config: &Config, dry_run: bool, reason: &str) {
     }
 }
 
-/// Write kill event to log file.
 fn log_kill_event(config: &Config, reason: &str) {
     let log_path = &config.general.log_file;
 
@@ -2034,7 +2032,6 @@ fn reap_killed_child(child: &mut Child) -> bool {
     matches!(child.wait_timeout(REAP_TIMEOUT), Ok(Some(_)))
 }
 
-/// Trait extension for Child to add wait_timeout.
 trait ChildExt {
     fn wait_timeout(
         &mut self,

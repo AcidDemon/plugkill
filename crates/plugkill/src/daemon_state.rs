@@ -16,7 +16,6 @@ use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many violations the daemon remembers. Memory only, gone on restart.
-/// Spec E1, H2, I3.
 const HISTORY_LEN: usize = 50;
 
 /// A bus waiting out its grace period. Unless the condition clears first, the
@@ -49,7 +48,7 @@ pub struct EndedBySleep {
 
 /// An open pairing window. While one is open, the next device to appear on a
 /// watched bus is admitted as an allowance instead of firing the kill
-/// sequence. `ttl` is the `--for` expiry to hand whatever it admits. Spec B1.
+/// sequence. `ttl` is the `--for` expiry to hand whatever it admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingWindow {
     pub until: BootInstant,
@@ -58,7 +57,7 @@ pub struct PairingWindow {
 
 /// A violation with the identity of the device that caused it, when the bus
 /// reported one. Detection used to format the identity into the message and
-/// throw it away, which left `allow_last` nothing to promote. Spec B4, F1.
+/// throw it away, which left `allow_last` nothing to promote.
 #[derive(Debug, Clone)]
 pub struct Violation {
     pub description: String,
@@ -67,13 +66,13 @@ pub struct Violation {
     /// every violation carries one whether or not it has an identity.
     pub bus: &'static str,
     /// `None` for an event with nothing to identify: a lid close, a power
-    /// unplug, an enumeration failure. `allow_last` refuses on these. Spec B6.
+    /// unplug, an enumeration failure. `allow_last` refuses on these.
     pub id: Option<DeviceRef>,
     /// Friendly name from the baseline name maps, when one is known.
     pub name: Option<String>,
     /// The change was something appearing rather than going away. Only an
     /// appearance is admissible through a pairing window: a device being
-    /// yanked out stays a violation whatever window is open. Spec B1.
+    /// yanked out stays a violation whatever window is open.
     pub appeared: bool,
 }
 
@@ -166,14 +165,13 @@ pub struct DaemonState {
     /// Devices accepted for this boot. Saved in the state file, which a
     /// deliberate stop removes.
     pub allowances: AllowanceTable,
-    /// An open pairing window, or None.
     pub pairing: Option<PairingWindow>,
-    /// The config file this daemon loaded, as `status` reports it (C1, H1).
+    /// The config file this daemon loaded, as `status` reports it.
     /// A constructor argument so the daemon cannot forget to wire it.
     pub config_path: PathBuf,
     /// What the detector reported, newest first, capped at `HISTORY_LEN`. The
-    /// head is what `allow_last` promotes (B4, B5); the whole deque is what the
-    /// `violations` command returns (E1, E2). Not saved: after a restart
+    /// head is what `allow_last` promotes; the whole deque is what the
+    /// `violations` command returns. Not saved: after a restart
     /// `allow_last` has nothing to promote.
     violations: VecDeque<(u64, Violation)>,
     /// The violation the poll before handled, which this poll does not
@@ -237,8 +235,7 @@ impl DaemonState {
         self.network_down_held = None;
     }
 
-    /// Record a violation at the head of the history, dropping the oldest past
-    /// `HISTORY_LEN` (E1, I3).
+    /// Record a violation at the head of the history, dropping the oldest past `HISTORY_LEN`.
     ///
     /// The timestamp is a unix second taken here, not an `Instant`: the state
     /// has no wall clock anywhere else, and a client rendering a table wants
@@ -329,11 +326,11 @@ impl DaemonState {
 
     /// Admit one device through an open pairing window: record it as an
     /// allowance and close the window, so a window admits one device rather
-    /// than everything plugged in during the next minute (B2). False when no
+    /// than everything plugged in during the next minute. False when no
     /// window is open, when it has run out, or when the device is one this
     /// platform cannot identify, and the caller treats the change as the
     /// violation it would otherwise be. `has_identity` is `DISPLAY_IDENTITY` at
-    /// the poll loop; a parameter so the non-Linux refusal is testable (G12).
+    /// the poll loop; a parameter so the non-Linux refusal is testable.
     ///
     /// An error when the window's expiry cannot be built, or when the table of
     /// allowances is full. The window closes then too, since it would fail the
@@ -1047,7 +1044,7 @@ pub fn finish_poll(
 ///
 /// A thread that panics while holding a std lock poisons it, and every later
 /// `lock().unwrap()` panics too: one bad socket request took the poll loop
-/// down that way (W9). This one hands out the guard anyway and logs the first
+/// down that way. This one hands out the guard anyway and logs the first
 /// time it does. `lock()` keeps the std signature so call sites read the same,
 /// but its error is `Infallible`, so the `unwrap()` there cannot panic.
 pub struct Mutex<T> {
@@ -1155,7 +1152,7 @@ mod tests {
         });
     }
 
-    /// G3. A window admits one device and then closes, so it does not take in
+    /// A window admits one device and then closes, so it does not take in
     /// everything plugged in over the next minute.
     #[test]
     fn test_a_pairing_window_admits_one_device_then_closes() {
@@ -1180,7 +1177,7 @@ mod tests {
         assert_eq!(granted.name.as_deref(), Some("DataTraveler"));
     }
 
-    /// G12. A platform that cannot identify a monitor cannot admit one
+    /// A platform that cannot identify a monitor cannot admit one
     /// either, so the change stays the violation it was and the window stays
     /// open for a device this platform can identify.
     #[test]
@@ -1196,7 +1193,7 @@ mod tests {
         assert!(st.pairing.is_some(), "the window is not spent on a refusal");
     }
 
-    /// G4. A window that runs out admits nothing.
+    /// A window that runs out admits nothing.
     #[test]
     fn test_a_pairing_window_that_times_out_leaves_no_allowance() {
         let now = BootInstant::now();
@@ -1232,7 +1229,7 @@ mod tests {
         st.last_poll.expect("a poll time is recorded").elapsed()
     }
 
-    /// INV-442, the disarm-timeout path: re-arming restarts the stall clock
+    /// The disarm-timeout path: re-arming restarts the stall clock
     /// along with the re-baseline, so status does not show a poll as old as
     /// the disarm next to `armed`.
     #[test]
@@ -1333,7 +1330,7 @@ mod tests {
         assert_eq!(st.mode, DaemonMode::Learn);
     }
 
-    /// W9: a window whose expiry the clock cannot hold panicked the poll
+    /// A window whose expiry the clock cannot hold panicked the poll
     /// thread on the next new device. It admits nothing now and closes.
     #[test]
     fn test_a_window_whose_expiry_cannot_be_built_admits_nothing() {
@@ -1356,7 +1353,7 @@ mod tests {
         );
     }
 
-    /// W9: a socket handler that panicked with the state lock held poisoned
+    /// A socket handler that panicked with the state lock held poisoned
     /// it, and the poll loop died on its next `lock().unwrap()`. What the poll
     /// loop does with the lock on every pass has to keep working.
     #[test]
@@ -1396,7 +1393,7 @@ mod tests {
         assert_eq!(*lock.read().unwrap(), 8);
     }
 
-    /// I3. The history is bounded and the oldest entry is the one that goes.
+    /// The history is bounded and the oldest entry is the one that goes.
     #[test]
     fn test_violation_history_is_bounded_and_drops_the_oldest() {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
@@ -1437,7 +1434,7 @@ mod tests {
     }
 
     /// A violation with nothing to identify is still recorded, with a bus and
-    /// no device (E1).
+    /// no device.
     #[test]
     fn test_an_event_violation_is_recorded_without_an_identity() {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
@@ -1834,7 +1831,7 @@ mod tests {
         assert!(files_in(dir.path()).is_empty());
     }
 
-    /// Cerberus F2: `written_at` is read after the lock is taken, so an
+    /// `written_at` is read after the lock is taken, so an
     /// allowance the socket thread granted after the poll read its clock is
     /// not later than it.
     #[test]
@@ -1869,7 +1866,7 @@ mod tests {
         assert_eq!(loaded.allowances[0].id, stick("5583"));
     }
 
-    /// Cerberus F1: a table of 256 still saves.
+    /// A table of 256 still saves.
     #[test]
     fn test_a_full_table_of_allowances_still_saves() {
         let (dir, uid) = state_dir();
@@ -1897,7 +1894,7 @@ mod tests {
         assert_eq!(loaded.allowances.len(), 256);
     }
 
-    /// Cerberus F1: a window that meets a full table admits nothing, closes,
+    /// A window that meets a full table admits nothing, closes,
     /// and leaves the device the violation it is without a window.
     #[test]
     fn test_a_pairing_window_at_a_full_table_admits_nothing() {
