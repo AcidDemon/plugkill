@@ -175,8 +175,8 @@ impl fmt::Display for Grant {
 }
 
 /// One allowed device. No expiry by default: a timer running out on a kill
-/// switch would power the machine off with the device still plugged in, and the
-/// in memory table already bounds an allowance to one uptime.
+/// switch would power the machine off with the device still plugged in, and
+/// an allowance already ends at a deliberate stop or a reboot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allowance {
     pub id: DeviceRef,
