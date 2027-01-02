@@ -184,11 +184,20 @@ pub struct DaemonState {
     /// promote.
     violations: VecDeque<(u64, Violation)>,
     /// The violations the last pass handled, in the order of the pass. This
-    /// pass does not handle them again in learn mode or a dry run. Emptied by
-    /// a pass that finds no violation and by a pass that skips the checks
-    /// because the daemon is disarmed. Not saved. Written by the poll thread
-    /// only.
+    /// pass does not handle them again in learn mode or a dry run, and takes
+    /// their place when it ends. Emptied by a pass that finds no violation
+    /// and by a pass that skips the checks because the daemon is disarmed.
+    /// Not saved. Written by the poll thread only.
     pub last_pass: Vec<HandledViolation>,
+    /// The violations the pass that runs has handled so far, in its order,
+    /// with the mode and dry run setting each was handled in. `finish_pass`
+    /// puts them in the history and in `last_pass`. Written by the poll
+    /// thread only.
+    pub this_pass: Vec<(Violation, HandledViolation)>,
+    /// For each bus, how many changes the last pass found and did not list,
+    /// in the order of the pass. A bus that is not here had none. Written by
+    /// the poll thread only.
+    pub unlisted: Vec<(&'static str, usize)>,
     /// The state file and the start record. Behind the state lock, so there
     /// is one writer of either file at a time.
     pub persist: Persist,
@@ -223,6 +232,8 @@ impl DaemonState {
             config_path,
             violations: VecDeque::new(),
             last_pass: Vec::new(),
+            this_pass: Vec::new(),
+            unlisted: Vec::new(),
             persist,
         }
     }
@@ -245,19 +256,25 @@ impl DaemonState {
         self.network_down_held = None;
     }
 
-    /// Record the violation of a pass in the history, before the pass handles
-    /// it.
-    ///
-    /// The timestamp is a unix second taken here, not an `Instant`: the state
-    /// has no wall clock anywhere else, and a client rendering a table wants
-    /// the time the violation happened rather than an age it has to subtract
-    /// from a "now" that is already a few milliseconds stale.
+    /// Record a violation in the history on its own: a kill from a relay
+    /// peer, which is no part of a pass.
     pub fn record_violation(&mut self, violation: Violation) {
-        let at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        self.record_pass(at, vec![violation]);
+        self.record_pass(unix_now(), vec![violation]);
+    }
+
+    /// End a poll pass: record the violations it handled in the history, make
+    /// them the list of the last pass, and keep `unlisted`, for each bus the
+    /// number of changes its check did not list. Logs one line for each bus
+    /// whose number changed to something above 0. A pass that handled nothing
+    /// empties the list.
+    pub fn finish_pass(&mut self, unlisted: Vec<(&'static str, usize)>) {
+        let (violations, handled) = std::mem::take(&mut self.this_pass).into_iter().unzip();
+        self.record_pass(unix_now(), violations);
+        self.last_pass = handled;
+        for &(bus, count) in changed_counts(&self.unlisted, &unlisted) {
+            warn!("{}: {count} more changes not listed", bus_label(bus));
+        }
+        self.unlisted = unlisted;
     }
 
     /// Record the violations of one pass at `at`. The history holds each
@@ -631,6 +648,39 @@ impl DaemonState {
     /// The start of the kill the start record holds, if it holds one.
     pub fn recorded_kill(&self) -> Option<BootInstant> {
         self.persist.kill().map(KillRecord::started_at)
+    }
+}
+
+/// The time a violation goes into the history at, a unix second and not an
+/// `Instant`: the state has no wall clock anywhere else, and a client
+/// rendering a table wants the time the violation happened rather than an age
+/// it has to subtract from a "now" that is already a few milliseconds stale.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The counts of changes not listed in `now` that get a log line: each bus
+/// whose count is not the one it had in `before`. A bus that is not in `now`
+/// had none, and gets no line.
+fn changed_counts<'a>(
+    before: &[(&'static str, usize)],
+    now: &'a [(&'static str, usize)],
+) -> impl Iterator<Item = &'a (&'static str, usize)> {
+    now.iter().filter(move |count| !before.contains(count))
+}
+
+/// How a log line names the bus of a violation.
+fn bus_label(bus: &str) -> &str {
+    match bus {
+        "usb" => "USB",
+        "thunderbolt" => "Thunderbolt",
+        "sdcard" => "SD card",
+        "pci" => "PCI",
+        "display" => "Display",
+        other => other,
     }
 }
 
@@ -1600,6 +1650,105 @@ mod tests {
             Some("seized"),
             "the top of the history"
         );
+    }
+
+    /// A pass handles `found` in its order and ends, as the poll loop runs it.
+    fn finished_pass(st: &mut DaemonState, found: &[Violation]) {
+        for v in found {
+            let handled = HandledViolation {
+                bus: v.bus,
+                id: v.id.clone(),
+                description: v.description.clone(),
+                mode: DaemonMode::Learn,
+                dry_run: false,
+            };
+            st.this_pass.push((v.clone(), handled));
+        }
+        st.finish_pass(Vec::new());
+    }
+
+    /// The first violation of a pass stands at the bottom of a full history,
+    /// and the same pass puts a new one on top: the first drops out, and
+    /// `allow_last` falls back to the top.
+    #[test]
+    fn test_allow_last_takes_the_top_when_the_first_of_the_pass_dropped_out() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+        let oldest = Violation::event("lid", "lid closed 0".to_string());
+        finished_pass(&mut st, std::slice::from_ref(&oldest));
+        for i in 1..HISTORY_LEN {
+            let other = Violation::event("network", format!("link down {i}"));
+            finished_pass(&mut st, &[oldest.clone(), other]);
+        }
+        assert_eq!(st.violations().count(), HISTORY_LEN);
+        assert_eq!(
+            st.violations().last().map(|(_, v)| v.description.as_str()),
+            Some("lid closed 0"),
+            "it stands, so it keeps its place at the bottom"
+        );
+
+        finished_pass(&mut st, &[oldest, device("5583")]);
+
+        assert_eq!(st.violations().count(), HISTORY_LEN);
+        assert!(
+            !st.violations()
+                .any(|(_, v)| v.description == "lid closed 0"),
+            "the first of the pass dropped out"
+        );
+        assert_eq!(st.last_pass[0].description, "lid closed 0");
+        assert_eq!(
+            st.last_violation().and_then(|v| v.id.clone()),
+            Some(stick("5583")),
+            "the top of the history"
+        );
+    }
+
+    #[test]
+    fn test_finish_pass_records_the_pass_with_its_first_on_top_and_replaces_the_last_pass() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+        finished_pass(&mut st, &[device("0001"), lid(), device("0002")]);
+
+        let texts: Vec<_> = st
+            .violations()
+            .map(|(_, v)| v.description.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            ["USB VIOLATION: 0001", "lid closed", "USB VIOLATION: 0002"]
+        );
+        let last: Vec<_> = st
+            .last_pass
+            .iter()
+            .map(|h| h.description.as_str())
+            .collect();
+        assert_eq!(texts, last, "the last pass in its order");
+        assert!(st.this_pass.is_empty());
+
+        finished_pass(&mut st, &[]);
+        assert!(st.last_pass.is_empty(), "a pass that handled none");
+        assert_eq!(st.violations().count(), 3, "the history stays");
+    }
+
+    #[test]
+    fn test_a_count_of_changes_not_listed_is_logged_when_it_changes_to_above_0() {
+        let logged = |before: &[(&'static str, usize)], now: &[(&'static str, usize)]| {
+            changed_counts(before, now).copied().collect::<Vec<_>>()
+        };
+        assert_eq!(logged(&[], &[("usb", 4)]), [("usb", 4)], "new");
+        assert!(logged(&[("usb", 4)], &[("usb", 4)]).is_empty(), "the same");
+        assert_eq!(logged(&[("usb", 4)], &[("usb", 5)]), [("usb", 5)], "more");
+        assert_eq!(logged(&[("usb", 4)], &[("usb", 3)]), [("usb", 3)], "fewer");
+        assert!(logged(&[("usb", 4)], &[]).is_empty(), "down to 0");
+        assert_eq!(
+            logged(&[("usb", 4)], &[("usb", 4), ("pci", 1)]),
+            [("pci", 1)],
+            "each bus on its own"
+        );
+
+        let mut st = DaemonState::new_for_test(DaemonMode::Learn);
+        st.finish_pass(vec![("usb", 4), ("display", 2)]);
+        assert_eq!(st.unlisted, [("usb", 4), ("display", 2)]);
+        st.finish_pass(Vec::new());
+        assert!(st.unlisted.is_empty());
     }
 
     /// A violation with nothing to identify is still recorded, with a bus and

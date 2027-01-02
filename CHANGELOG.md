@@ -115,6 +115,10 @@ first or last in its section: two entries added there conflict. -->
 - The allowance table holds at most 256 allowances. `--allow-last` refuses
   the 257th, `--pair` opens no window while the table is full, and a
   window still open when it fills admits nothing.
+- A pairing window that sees two new devices in the same poll admits the
+  first, and the second is a violation in that poll. In enforce mode the
+  second device kills one poll sooner than before. Before, the poll after
+  the admission found it.
 - A command that changes the state answers after the state is written,
   and says so when it could not be written.
 - A listed folder that is a symlink is no longer followed: a kill removes
@@ -246,8 +250,23 @@ first or last in its section: two entries added there conflict. -->
   unplug.
 - In learning mode and in a dry run a violation that stays is logged once,
   and again when it has gone and come back, where it was logged on every
-  poll. A dry run simulates the kill once for it. The violation count of
+  poll. A dry run simulates no second kill for it. The violation count of
   learning mode now counts occurrences, not polls.
+- In learning mode and in a dry run a poll goes on through every bus and
+  reports each violation it finds, up to 8 per bus. Before, it stopped at
+  the first, so a charger pulled while a USB stick was plugged in went
+  unreported until the stick was allowed or pulled. When a bus has more
+  than 8 changes, a line such as `USB: 4 more changes not listed` says how
+  many were left out. It is logged again only when that number changes,
+  and not when the bus drops back to 8 or fewer. Power, network and lid
+  are checked in these polls too, so their grace periods start when the
+  event happens. A dry run simulates one kill per poll, for the first
+  violation it has not reported before; before, each device got a
+  simulated kill of its own. Enforce mode still kills at the first
+  violation and reads no further bus.
+- With policy `monitor` the PCI and display checks log every change they
+  see, one line each, and then take the new baseline. Before, they logged
+  the first change only.
 - The violation history, which the `violations` command and the Settings
   window of plugkill-gui show, holds each violation once. One that comes
   back after a poll without it moves to the top with its new time, where it
@@ -517,7 +536,8 @@ first or last in its section: two entries added there conflict. -->
   failed, or a USB bus whose baseline failed on reload or re-arm, stayed
   unmonitored until the next re-arm, reload or restart.
 - With two or more devices on one bus that are not allowed, every poll
-  reports the same one, the first by ID. Before, each poll reported one of
+  takes them in the order of their IDs, so the first it reports is the
+  same from poll to poll. Before, each poll reported one of
   them at random, so the violation history alternated between them and
   `--allow-last` allowed whichever the last poll had picked.
 - Linux, with `watch_lid` on: when logind does not grant the sleep
