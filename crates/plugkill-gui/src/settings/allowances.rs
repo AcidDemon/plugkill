@@ -155,7 +155,7 @@ impl AllowancesPanel {
 
         root.append(&label("ALLOWANCES", &["section"]));
         root.append(&label(
-            "Devices the running daemon accepts. Held in memory only, so a restart clears them.",
+            "Devices the running daemon accepts. A crash keeps them, and a stop or a reboot clears them.",
             &["state-detail"],
         ));
 
