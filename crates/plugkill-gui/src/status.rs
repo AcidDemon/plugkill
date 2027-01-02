@@ -393,6 +393,22 @@ mod tests {
         assert_eq!(v[1].message, "lid closed");
     }
 
+    /// A daemon that marks what stands and counts what it did not list.
+    #[test]
+    fn test_parse_violations_reads_an_entry_with_the_fields_it_does_not_know() {
+        let resp = serde_json::json!({"ok": true, "data": {
+            "violations": [
+                {"at_unix": 2, "bus": "usb", "selector": "usb:1050:0407", "name": "YubiKey",
+                 "message": "new usb device", "standing": true, "appeared": true},
+            ],
+            "not_listed": {"usb": 4},
+        }});
+        let v = parse_violations(&resp).expect("violations parse");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].selector.as_deref(), Some("usb:1050:0407"));
+        assert_eq!(v[0].message, "new usb device");
+    }
+
     #[test]
     fn test_parse_violations_rejects_a_refusal_or_an_older_daemon() {
         assert!(parse_violations(&serde_json::json!({"ok": false, "error": "nope"})).is_none());

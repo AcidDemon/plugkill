@@ -1052,8 +1052,9 @@ fn handle_status_with(
     }))
 }
 
-/// The remembered violations, newest first. A read: it takes the
-/// state lock, copies, and changes nothing.
+/// The remembered violations, newest first, each marked with whether the last
+/// pass found it, and for each bus the number of changes the last pass did not
+/// list. A read: it takes the state lock, copies, and changes nothing.
 fn handle_violations(state: &Arc<Mutex<DaemonState>>) -> Response {
     let st = state.lock().unwrap();
     let violations: Vec<serde_json::Value> = st
@@ -1069,10 +1070,20 @@ fn handle_violations(state: &Arc<Mutex<DaemonState>>) -> Response {
                 // table line: a client draws it as one row.
                 "name": v.name.as_deref().map(one_line),
                 "message": one_message(&v.description),
+                "standing": st.stands(v),
+                "appeared": v.appeared,
             })
         })
         .collect();
-    Response::ok(serde_json::json!({ "violations": violations }))
+    let not_listed: serde_json::Map<String, serde_json::Value> = st
+        .unlisted
+        .iter()
+        .map(|&(bus, count)| (bus.to_string(), count.into()))
+        .collect();
+    Response::ok(serde_json::json!({
+        "violations": violations,
+        "not_listed": not_listed,
+    }))
 }
 
 /// How many entries a bus reports before the rest are only counted.
@@ -2014,6 +2025,110 @@ mod tests {
 
         assert!(!name.contains('\n'), "one name, one row: {name:?}");
         assert!(name.chars().count() <= MAX_LINE, "{name:?}");
+    }
+
+    /// A poll pass that handles `found` in its order and ends with `unlisted`,
+    /// as the poll loop runs it.
+    fn pass(
+        state: &Arc<Mutex<DaemonState>>,
+        found: &[Violation],
+        unlisted: Vec<(&'static str, usize)>,
+    ) {
+        let mut st = state.lock().unwrap();
+        for v in found {
+            let handled = crate::daemon_state::HandledViolation {
+                bus: v.bus,
+                id: v.id.clone(),
+                description: v.description.clone(),
+                mode: DaemonMode::Learn,
+                dry_run: false,
+            };
+            st.this_pass.push((v.clone(), handled));
+        }
+        st.finish_pass(unlisted);
+    }
+
+    /// The `violations` reply, keyed by message.
+    fn violation_rows(
+        state: &Arc<Mutex<DaemonState>>,
+    ) -> (HashMap<String, serde_json::Value>, serde_json::Value) {
+        let data = handle_violations(state)
+            .data
+            .expect("the reply carries data");
+        let rows = data["violations"]
+            .as_array()
+            .expect("a violations array")
+            .iter()
+            .map(|row| (row["message"].as_str().unwrap().to_string(), row.clone()))
+            .collect();
+        (rows, data["not_listed"].clone())
+    }
+
+    /// A row stands when the last pass found it, in any mode, and `appeared`
+    /// is what the detector said of the change.
+    #[test]
+    fn test_violations_marks_what_the_last_pass_found() {
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        let mouse: DeviceRef = "usb:046d:c52b".parse().unwrap();
+        let gone = Violation::device("USB VIOLATION: gone".to_string(), mouse, None, true);
+        let stick = Violation::device(
+            "USB VIOLATION: added".to_string(),
+            usb_ref(),
+            Some("DataTraveler".to_string()),
+            true,
+        );
+        let keyboard: DeviceRef = "usb:04d9:0169".parse().unwrap();
+        let removed =
+            Violation::device("USB VIOLATION: removed".to_string(), keyboard, None, false);
+        let lid = Violation::event("lid", "LID VIOLATION: closed".to_string());
+
+        pass(&state, std::slice::from_ref(&gone), Vec::new());
+        pass(&state, &[stick, removed, lid], Vec::new());
+        let (rows, _) = violation_rows(&state);
+
+        let row = |message: &str| rows.get(message).unwrap_or_else(|| panic!("{message}"));
+        let marks = |message: &str| {
+            let r = row(message);
+            (r["standing"].as_bool(), r["appeared"].as_bool())
+        };
+        assert_eq!(rows.len(), 4);
+        assert_eq!(marks("USB VIOLATION: added"), (Some(true), Some(true)));
+        assert_eq!(marks("USB VIOLATION: gone"), (Some(false), Some(true)));
+        assert_eq!(marks("USB VIOLATION: removed"), (Some(true), Some(false)));
+        assert_eq!(marks("LID VIOLATION: closed"), (Some(true), Some(false)));
+        let stick = row("USB VIOLATION: added");
+        assert_eq!(stick["selector"], json_str(&usb_ref()));
+        assert_eq!(stick["name"], "DataTraveler");
+        assert_eq!(stick["bus"], "usb");
+        assert!(stick["at_unix"].as_u64().unwrap() > 1_700_000_000);
+        assert!(row("LID VIOLATION: closed")["selector"].is_null());
+
+        pass(&state, &[], Vec::new());
+        let (rows, _) = violation_rows(&state);
+        assert_eq!(rows.len(), 4, "the history keeps them");
+        for (message, row) in &rows {
+            assert_eq!(
+                row["standing"], false,
+                "a pass with no violation: {message}"
+            );
+        }
+    }
+
+    /// `not_listed` has the count of each bus whose check found more changes
+    /// than it listed, and is empty when none did.
+    #[test]
+    fn test_violations_counts_the_changes_not_listed() {
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        let (_, not_listed) = violation_rows(&state);
+        assert_eq!(not_listed, serde_json::json!({}));
+
+        pass(&state, &[], vec![("usb", 4), ("display", 1)]);
+        let (_, not_listed) = violation_rows(&state);
+        assert_eq!(not_listed, serde_json::json!({"usb": 4, "display": 1}));
+
+        pass(&state, &[], Vec::new());
+        let (_, not_listed) = violation_rows(&state);
+        assert_eq!(not_listed, serde_json::json!({}));
     }
 
     /// An allowance keeps the name its device gave, and the tray and the

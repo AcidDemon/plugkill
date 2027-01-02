@@ -101,6 +101,16 @@ sudo plugkill --allow-last          # allow the device that caused the last viol
 
 `--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. In learning mode and in a dry run a poll reports each device that is not allowed, up to 8 per bus, and `--allow-last` allows the first of them: the first by ID on the first bus, in the order plugkill checks the buses (USB, Thunderbolt, SD card, power, network, lid, PCI, display). If the first violation of the last poll names no device, such as a pulled charger, `--allow-last` refuses and allows nothing. Check the selector it answers with, and `--revoke` it if it is not the device you meant. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
 
+`--violations` lists the violations the daemon remembers, each once, up to the last 50. A line says whether the last poll still found it (`stands`) or not (`gone`), how long ago a poll last saw it, its selector and the message, followed by the device name in brackets when the message does not hold it. The age is not the time the device was plugged in: a violation that stays is seen again at every poll. An event such as a closed lid has no selector and shows its bus there. After the entries comes a line for each bus where the last poll found more changes than the 8 it lists. The list is in the order of the history, which puts a new violation on top and leaves one that stays where it is, so it is not sorted by age. The history is kept in memory only, and a restart empties it. `--violations --json` prints the daemon's reply as it came.
+
+```console
+$ sudo plugkill --violations
+stands  seen 2s ago        usb:0951:1666           USB VIOLATION: unauthorized device added: 0951:1666 [DataTraveler 3.0]
+gone    seen 1h 2m 5s ago  lid                     LID VIOLATION: laptop lid closed
+gone    seen 40s ago       display:DEL:a0b1:12345  DISPLAY VIOLATION: DP-1 connected [DELL U2720Q]
+USB: 4 more changes not listed
+```
+
 The table holds at most 256 allowances, the most the saved state can carry. The 257th is refused: `--allow-last` says so, `--pair` opens no window while the table is full, and a window that is still open when the table fills admits nothing, so the device it would have admitted is a violation like any other, and in enforce mode a kill. A replacement for a device already in the table is never refused.
 
 ```bash
@@ -342,6 +352,7 @@ Client, against a running daemon:
       --for <DURATION>      Expiry for --pair or --allow-last (default: none, max 720h)
       --revoke <SELECTOR>   Revoke one allowance
       --revoke-all          Revoke every allowance
+      --violations          List the violations the daemon remembers
       --allowances          List active allowances
 
 No root required:
