@@ -1210,7 +1210,14 @@ fn poll_once<T>(
                     }
                 }
             }
-            daemon_state.lock().unwrap().finish_pass(unlisted);
+            let changed = daemon_state.lock().unwrap().finish_pass(unlisted);
+            // No line on the way to a real kill: a write that blocks would
+            // hold up the kill before its deadline is armed.
+            if real.is_none() {
+                for (bus, count) in changed {
+                    warn!("{}", daemon_state::unlisted_line(bus, count));
+                }
+            }
             real.or(simulated)
         }
     };
@@ -12944,11 +12951,12 @@ mod tests {
     }
 
     // Enforce mode kills on the first violation, after the reads these rows
-    // list and no later. Task 1 of the poll design pinned these rows, and with
-    // them the helpers they rest on: `PASS_BUSES`, `reads_up_to`,
-    // `readings_with_changes`, `all_buses_fixture`, `recording_readers` and
-    // `recording_pass`. A later task of that design adds rows here and edits
-    // none of these.
+    // list and no later. Task 1 of the poll design pinned the four rows below,
+    // and with them the reads that the helpers they rest on log: `PASS_BUSES`,
+    // `reads_up_to`, `readings_with_changes`, `all_buses_fixture`,
+    // `recording_readers` and `recording_pass`. A later task of that design
+    // may add rows here and change those helpers, but neither the four rows
+    // nor the reads the helpers log.
 
     #[test]
     fn test_an_enforce_pass_reads_up_to_the_first_bus_with_a_change_and_kills_once() {
@@ -13053,8 +13061,7 @@ mod tests {
             &PollWake::default(),
             &no_notify(),
         );
-        let kills = kills.lock().unwrap().clone();
-        kills
+        kills.lock().unwrap().clone()
     }
 
     /// The history, newest first, as the device of each entry and its text.
@@ -13508,6 +13515,163 @@ mod tests {
         let st = fixture.2.lock().unwrap();
         assert!(st.last_pass.is_empty(), "no violation was handled");
         assert_eq!(st.violations().count(), 0);
+    }
+
+    /// A real kill writes no line between the decision and the kill function,
+    /// also when its bus has more changes than a check lists. The count is
+    /// kept all the same.
+    #[test]
+    fn test_a_real_kill_with_nine_new_devices_logs_nothing_before_the_kill_function() {
+        const NAME: &str =
+            "tests::test_a_real_kill_with_nine_new_devices_logs_nothing_before_the_kill_function";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let (config, baselines, state) = all_buses_fixture(DaemonMode::Enforce, false);
+            let mut readings = quiet_readings();
+            readings.usb = usb_devices(9);
+            let (_, _, readers) = recording_readers(readings);
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kill_fn = {
+                let records = Arc::clone(&records);
+                let calls = Arc::clone(&calls);
+                move |_: &config::Config, reason: &str, dry_run: bool, _: kill::KillStart<'_>| {
+                    let logged: Vec<String> = records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|r| r.message.clone())
+                        .collect();
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((reason.to_string(), dry_run, logged));
+                }
+            };
+            let mut inhibitor = None;
+
+            run_poll_pass(
+                BootInstant::now(),
+                &config,
+                &baselines,
+                &state,
+                &readers,
+                &kill_fn,
+                &mut inhibitor,
+                &PollWake::default(),
+                &no_notify(),
+            );
+
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let (reason, dry_run, logged) = &calls[0];
+            assert!(reason.starts_with("USB VIOLATION"), "{reason}");
+            assert!(!dry_run, "a real kill");
+            assert!(
+                logged.is_empty(),
+                "lines before the kill function: {logged:?}"
+            );
+            let records = records.lock().unwrap();
+            assert!(
+                !records.iter().any(|r| r.message.contains("not listed")),
+                "a pass that ends in a real kill logs no count line: {records:?}"
+            );
+            assert_eq!(state.lock().unwrap().unlisted, [("usb", 1)]);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// With policy `monitor` the PCI check logs each change of its list on a
+    /// line of its own.
+    #[test]
+    fn test_policy_monitor_logs_each_pci_change_on_a_line_of_its_own() {
+        const NAME: &str = "tests::test_policy_monitor_logs_each_pci_change_on_a_line_of_its_own";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+            fixture.0.write().unwrap().pci.policy = PciPolicy::Monitor;
+            let mut readings = quiet_readings();
+            readings.pci = pci_of(&["0000:03:00.0", "0000:04:00.0"]);
+            let (_, _, readers) = recording_readers(readings.clone());
+
+            let kills = pass_on(&fixture, &readers);
+
+            assert!(kills.is_empty(), "{kills:?}");
+            let records = records.lock().unwrap();
+            let lines: Vec<_> = records
+                .iter()
+                .filter(|r| r.message.starts_with("PCI change:"))
+                .map(|r| r.message.as_str())
+                .collect();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            for selector in ["0000:00:02.0", "0000:03:00.0", "0000:04:00.0"] {
+                assert_eq!(
+                    lines.iter().filter(|l| l.contains(selector)).count(),
+                    1,
+                    "{selector}: {lines:?}"
+                );
+            }
+            assert_eq!(fixture.1.read().unwrap().pci, Some(readings.pci));
+            let st = fixture.2.lock().unwrap();
+            assert!(st.last_pass.is_empty(), "no violation was handled");
+            assert_eq!(st.violations().count(), 0);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// The count line says `change` for 1 and `changes` for more, and a
+    /// count that stays logs nothing.
+    #[test]
+    fn test_learn_mode_logs_the_count_of_changes_not_listed_when_it_changes() {
+        const NAME: &str =
+            "tests::test_learn_mode_logs_the_count_of_changes_not_listed_when_it_changes";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let fixture = all_buses_fixture(DaemonMode::Learn, false);
+            let counted = || {
+                records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.message.contains("not listed"))
+                    .map(|r| {
+                        assert_eq!(r.level, log::Level::Warn, "{}", r.message);
+                        r.message.clone()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            const ONE: &str = "USB: 1 more change not listed";
+            const TWO: &str = "USB: 2 more changes not listed";
+            let mut readings = quiet_readings();
+
+            readings.usb = usb_devices(9);
+            let (_, _, readers) = recording_readers(readings.clone());
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE]);
+
+            readings.usb = usb_devices(10);
+            let (_, _, readers) = recording_readers(readings);
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE, TWO]);
+
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE, TWO], "the same 10 log no count line");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
     }
 
     #[test]

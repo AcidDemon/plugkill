@@ -264,17 +264,20 @@ impl DaemonState {
 
     /// End a poll pass: record the violations it handled in the history, make
     /// them the list of the last pass, and keep `unlisted`, for each bus the
-    /// number of changes its check did not list. Logs one line for each bus
-    /// whose number changed to something above 0. A pass that handled nothing
-    /// empties the list.
-    pub fn finish_pass(&mut self, unlisted: Vec<(&'static str, usize)>) {
+    /// number of changes its check did not list. A pass that handled nothing
+    /// empties the list. Logs nothing, because a pass that ends in a real
+    /// kill calls this before the deadline of the kill is armed. Returns the
+    /// buses whose number changed to something above 0, for `unlisted_line`.
+    pub fn finish_pass(
+        &mut self,
+        unlisted: Vec<(&'static str, usize)>,
+    ) -> Vec<(&'static str, usize)> {
         let (violations, handled) = std::mem::take(&mut self.this_pass).into_iter().unzip();
         self.record_pass(unix_now(), violations);
         self.last_pass = handled;
-        for &(bus, count) in changed_counts(&self.unlisted, &unlisted) {
-            warn!("{}: {count} more changes not listed", bus_label(bus));
-        }
+        let changed = changed_counts(&self.unlisted, &unlisted).copied().collect();
         self.unlisted = unlisted;
+        changed
     }
 
     /// Record the violations of one pass at `at`. The history holds each
@@ -670,6 +673,12 @@ fn changed_counts<'a>(
     now: &'a [(&'static str, usize)],
 ) -> impl Iterator<Item = &'a (&'static str, usize)> {
     now.iter().filter(move |count| !before.contains(count))
+}
+
+/// The log line for `count` changes on `bus` that a pass did not list.
+pub fn unlisted_line(bus: &str, count: usize) -> String {
+    let changes = if count == 1 { "change" } else { "changes" };
+    format!("{}: {count} more {changes} not listed", bus_label(bus))
 }
 
 /// How a log line names the bus of a violation.
@@ -1745,10 +1754,23 @@ mod tests {
         );
 
         let mut st = DaemonState::new_for_test(DaemonMode::Learn);
-        st.finish_pass(vec![("usb", 4), ("display", 2)]);
+        let changed = st.finish_pass(vec![("usb", 4), ("display", 2)]);
+        assert_eq!(changed, [("usb", 4), ("display", 2)]);
         assert_eq!(st.unlisted, [("usb", 4), ("display", 2)]);
-        st.finish_pass(Vec::new());
+        let changed = st.finish_pass(vec![("usb", 4), ("display", 3)]);
+        assert_eq!(changed, [("display", 3)]);
+        assert!(st.finish_pass(Vec::new()).is_empty());
         assert!(st.unlisted.is_empty());
+    }
+
+    #[test]
+    fn test_the_line_for_changes_not_listed_names_the_bus_and_the_count() {
+        assert_eq!(unlisted_line("usb", 1), "USB: 1 more change not listed");
+        assert_eq!(unlisted_line("usb", 4), "USB: 4 more changes not listed");
+        assert_eq!(
+            unlisted_line("sdcard", 2),
+            "SD card: 2 more changes not listed"
+        );
     }
 
     /// A violation with nothing to identify is still recorded, with a bus and
