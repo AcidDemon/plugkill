@@ -1,4 +1,4 @@
-use crate::daemon_state::{DaemonState, Mutex, PairingWindow, RwLock};
+use crate::daemon_state::{DaemonState, Mutex, PairingWindow, RwLock, Violation};
 use log::{debug, error, info, warn};
 use plugkill_core::allowances::{Allowance, AllowanceTable, DeviceRef, Grant};
 use plugkill_core::authz::{
@@ -569,9 +569,11 @@ fn gated_action(req: &Request) -> Option<&'static str> {
         // A zero window only closes an open one, which removes a permission
         // the way revoke does, so it is never gated.
         Request::Pair { window_secs: 0, .. } => None,
-        // Both accept hardware, which is the bypass gating disarm was for.
+        // All three accept hardware, which is the bypass gating disarm was for.
         // Revoking only removes a permission, so it is never gated.
-        Request::Pair { .. } | Request::AllowLast { .. } => Some(ACTION_ALLOW),
+        Request::Pair { .. } | Request::Allow { .. } | Request::AllowLast { .. } => {
+            Some(ACTION_ALLOW)
+        }
         Request::Status
         | Request::Devices
         | Request::Violations
@@ -664,6 +666,7 @@ fn handle_request(
             | Request::Learn { .. }
             | Request::Enforce
             | Request::Pair { .. }
+            | Request::Allow { .. }
             | Request::AllowLast { .. }
             | Request::Revoke { .. }
             | Request::RevokeAll
@@ -681,6 +684,9 @@ fn handle_request(
             window_secs,
             for_secs,
         } => handle_pair(state, window_secs, for_secs, peer_uid),
+        Request::Allow { selector, for_secs } => {
+            handle_allow(state, &selector, for_secs, peer_uid, DISPLAY_IDENTITY)
+        }
         Request::AllowLast { for_secs } => {
             handle_allow_last(state, for_secs, peer_uid, DISPLAY_IDENTITY)
         }
@@ -1629,11 +1635,151 @@ fn handle_pair(
     }))
 }
 
-/// Promote the device behind the most recent recorded violation. Refused
-/// with the reason when there is nothing recorded, or when what was recorded
-/// carries no device identity. `has_identity` is `DISPLAY_IDENTITY` at the
-/// dispatch site; it is a parameter so the refusal a non-Linux build takes is
-/// reachable from a test on any host.
+/// Add a promoted allowance for `id`, named `name`, and answer with its
+/// selector. `how` says in the log how the device was chosen.
+fn promote(
+    st: &mut DaemonState,
+    id: DeviceRef,
+    name: Option<String>,
+    ttl: Option<Duration>,
+    has_identity: bool,
+    how: &str,
+    peer_uid: Option<u32>,
+) -> Response {
+    if let Some(refusal) = display_limit(&id, has_identity) {
+        return Response::err(refusal);
+    }
+    let selector = id.selector();
+    let allowance = match Allowance::new(id, Grant::Promoted, BootInstant::now(), ttl) {
+        Ok(allowance) => allowance.with_name(name.clone()),
+        Err(e) => return Response::err(e),
+    };
+    if let Err(e) = st.allowances.add(allowance) {
+        return Response::err(format!("{} not allowed: {e}", escaped(&selector)));
+    }
+    info!(
+        "allowed {selector}{} {how}, asked for by {}",
+        named(&name),
+        peer_label(peer_uid)
+    );
+    Response::ok(serde_json::json!({
+        "message": format!("allowed {selector}"),
+        "selector": selector,
+    }))
+}
+
+/// What a selector as the client typed it fits.
+enum Fit<T> {
+    Nothing,
+    One(T),
+    Several,
+}
+
+/// The item of `items` that the selector `typed` means, with its device: the
+/// first whose device it names by the exact value or whose selector prints as
+/// `typed`. Nothing is decoded, `typed` is held against what `escaped` makes
+/// of each selector. `escaped` leaves a backslash as it is, so two selectors
+/// can print alike, and text that fits two devices is `Several`, also when it
+/// names one of them by the exact value.
+fn fit<'a, T>(
+    typed: &str,
+    items: impl IntoIterator<Item = &'a T>,
+    id_of: impl Fn(&'a T) -> Option<&'a DeviceRef>,
+) -> Fit<(&'a T, &'a DeviceRef)> {
+    let exact = typed.parse::<DeviceRef>().ok();
+    let mut found: Option<(&T, &DeviceRef)> = None;
+    for item in items {
+        let Some(id) = id_of(item) else {
+            continue;
+        };
+        if exact.as_ref() != Some(id) && escaped(&id.selector()) != typed {
+            continue;
+        }
+        match found {
+            Some((_, first)) if first != id => return Fit::Several,
+            Some(_) => {}
+            None => found = Some((item, id)),
+        }
+    }
+    found.map_or(Fit::Nothing, Fit::One)
+}
+
+/// Allow the device an entry of the violation history names, with
+/// `selector` as the client typed it. The newest entry for the device has to
+/// be an appearance, since an allowance covers a device that is plugged in.
+/// Refused when no entry names it and when the text fits the entries of two
+/// devices. `has_identity` as for `handle_allow_last`.
+pub(crate) fn handle_allow(
+    state: &Arc<Mutex<DaemonState>>,
+    selector: &str,
+    for_secs: Option<u64>,
+    peer_uid: Option<u32>,
+    has_identity: bool,
+) -> Response {
+    let ttl = match ttl(for_secs) {
+        Ok(ttl) => ttl,
+        Err(refusal) => return refusal,
+    };
+
+    let mut st = state.lock().unwrap();
+    // Newest first, so the entry that fits is the newest for its device.
+    let entries = st.violations().map(|(_, v)| v);
+    let (newest, id) = match fit(selector, entries, |v| v.id.as_ref()) {
+        Fit::One((newest, id)) => (newest, id.clone()),
+        Fit::Several => {
+            return Response::err(format!(
+                "nothing allowed: {} fits more than one device in the violation history, \
+                 as two selectors can print alike. The settings window and the tray send \
+                 the exact selector",
+                escaped(selector)
+            ));
+        }
+        Fit::Nothing => {
+            return Response::err(match selector.parse::<DeviceRef>() {
+                Err(e) => escaped(&e).into_owned(),
+                Ok(_) => format!(
+                    "nothing allowed: no entry of the violation history names {}. \
+                     --violations lists what was recorded",
+                    escaped(selector)
+                ),
+            });
+        }
+    };
+    if !newest.appeared {
+        return Response::err(format!(
+            "{} not allowed: it was removed, and an allowance covers a device that is plugged in",
+            escaped(&id.selector())
+        ));
+    }
+    let name = newest.name.clone();
+    promote(
+        &mut st,
+        id,
+        name,
+        ttl,
+        has_identity,
+        "from the violation history",
+        peer_uid,
+    )
+}
+
+/// The refusal of `allow_last` when no device stands.
+const NONE_STANDS: &str = "nothing allowed: no device stands. --violations lists what was \
+                           recorded, and --allow <selector> allows a device from that list";
+
+/// Whether a violation on `bus` can name a device. A power, network or lid
+/// violation is an event.
+fn is_device_bus(bus: &str) -> bool {
+    !matches!(bus, "power" | "network" | "lid")
+}
+
+/// Allow the one device that stands: the last pass found it, it has an ID
+/// and it appeared. Refused with the selectors when several stand or when
+/// the last pass did not list every change on a device bus, and refused
+/// when none stands, since then it is not clear which device is meant.
+/// `has_identity` is `DISPLAY_IDENTITY` at the dispatch site; it is a
+/// parameter so the refusal a non-Linux build takes is reachable from a test
+/// on any host.
 pub(crate) fn handle_allow_last(
     state: &Arc<Mutex<DaemonState>>,
     for_secs: Option<u64>,
@@ -1646,51 +1792,89 @@ pub(crate) fn handle_allow_last(
     };
 
     let mut st = state.lock().unwrap();
-    let Some(last) = st.last_violation().cloned() else {
-        return Response::err("no violation has been recorded, so there is nothing to allow");
+    let standing = st.standing_devices();
+    let not_listed: usize = st
+        .unlisted
+        .iter()
+        .filter(|(bus, _)| is_device_bus(bus))
+        .map(|&(_, count)| count)
+        .sum();
+    let (id, name) = match standing.as_slice() {
+        [] if not_listed == 0 => return Response::err(NONE_STANDS),
+        [(id, Some(entry))] if not_listed == 0 => ((*id).clone(), entry.name.clone()),
+        [(id, None)] if not_listed == 0 => {
+            return Response::err(format!(
+                "{} not allowed: it stands, but its entry has left the violation history, \
+                 so nothing says that it appeared",
+                escaped(&id.selector())
+            ));
+        }
+        _ => return Response::err(unclear(&standing, not_listed)),
     };
-    let Some(id) = last.id else {
-        return Response::err(format!(
-            "the last violation names no device, so there is nothing to allow: {}",
-            last.description
-        ));
-    };
-    if let Some(refusal) = display_limit(&id, has_identity) {
-        return Response::err(refusal);
-    }
-
-    let selector = id.selector();
-    let allowance = match Allowance::new(id, Grant::Promoted, BootInstant::now(), ttl) {
-        Ok(allowance) => allowance.with_name(last.name.clone()),
-        Err(e) => return Response::err(e),
-    };
-    if let Err(e) = st.allowances.add(allowance) {
-        return Response::err(format!("{} not allowed: {e}", escaped(&selector)));
-    }
-    info!(
-        "allowed {selector}{} promoted from the last violation, asked for by {}",
-        named(&last.name),
-        peer_label(peer_uid)
-    );
-    Response::ok(serde_json::json!({
-        "message": format!("allowed {selector}"),
-        "selector": selector,
-    }))
+    promote(
+        &mut st,
+        id,
+        name,
+        ttl,
+        has_identity,
+        "as the one device that stands",
+        peer_uid,
+    )
 }
 
-/// Drop one allowance. The selector parse carries the refusals for a bus
-/// that has no devices to allow and for anything malformed.
+/// The refusal of `allow_last` when more than one device may be meant.
+fn unclear(standing: &[(&DeviceRef, Option<&Violation>)], not_listed: usize) -> String {
+    let mut why = Vec::new();
+    if !standing.is_empty() {
+        let selectors: Vec<String> = standing
+            .iter()
+            .map(|(id, _)| escaped(&id.selector()).into_owned())
+            .collect();
+        let verb = if selectors.len() == 1 {
+            "stands"
+        } else {
+            "stand"
+        };
+        why.push(format!("{} {verb}", selectors.join(", ")));
+    }
+    if not_listed > 0 {
+        let changes = if not_listed == 1 { "change" } else { "changes" };
+        why.push(format!(
+            "the last pass did not list {not_listed} more {changes} on a device bus"
+        ));
+    }
+    format!(
+        "nothing allowed, as it is not clear which device is meant: {}. \
+         Name one with --allow <selector>, as --violations prints it",
+        why.join(", and ")
+    )
+}
+
+/// Drop one allowance, with `selector` as the client typed it. The selector
+/// parse carries the refusals for a bus that has no devices to allow and for
+/// anything malformed.
 fn handle_revoke(
     state: &Arc<Mutex<DaemonState>>,
     selector: &str,
     peer_uid: Option<u32>,
 ) -> Response {
-    let id: DeviceRef = match selector.parse() {
-        Ok(id) => id,
-        Err(e) => return Response::err(e),
+    let mut st = state.lock().unwrap();
+    let id = match fit(selector, st.allowances.iter(), |a| Some(&a.id)) {
+        Fit::One((_, id)) => id.clone(),
+        Fit::Several => {
+            return Response::err(format!(
+                "nothing revoked: {} fits more than one allowance, as two selectors can \
+                 print alike. The settings window and the tray send the exact selector, \
+                 and --revoke-all revokes every allowance",
+                escaped(selector)
+            ));
+        }
+        Fit::Nothing => match selector.parse::<DeviceRef>() {
+            Ok(id) => id,
+            Err(e) => return Response::err(escaped(&e).into_owned()),
+        },
     };
 
-    let mut st = state.lock().unwrap();
     match st.allowances.remove(&id) {
         Some(gone) => {
             info!(
@@ -4331,14 +4515,16 @@ mod tests {
         "usb:1d6b:0002".parse().unwrap()
     }
 
-    /// What the detector records for a device that appeared.
+    /// What the detector records for a device that appeared, as the one
+    /// violation of a pass, so the device stands.
     fn seen(state: &Arc<Mutex<DaemonState>>, id: DeviceRef, name: &str) {
-        state.lock().unwrap().record_violation(Violation::device(
+        let appeared = Violation::device(
             format!("new device {}", id.selector()),
             id,
             Some(name.to_string()),
             true,
-        ));
+        );
+        pass(state, &[appeared], Vec::new());
     }
 
     /// The `allowances` array out of a status response.
@@ -4552,29 +4738,18 @@ mod tests {
         assert!(refusal.contains("<= 3600 (1 hour)"), "{refusal}");
     }
 
-    /// Nothing recorded, and a recorded event with no device behind it.
+    /// Nothing recorded, and a recorded event with no device behind it: no
+    /// device stands.
     #[test]
     fn test_allow_last_refuses_with_nothing_to_promote() {
         let (st, cfg, bl) = parts(false);
 
         let empty = run(Request::AllowLast { for_secs: None }, &st, &cfg, &bl);
-        assert!(!empty.ok);
-        assert!(
-            empty
-                .error
-                .unwrap()
-                .contains("no violation has been recorded"),
-            "the refusal names the reason"
-        );
+        assert_eq!(empty.error.as_deref(), Some(NONE_STANDS));
 
-        st.lock()
-            .unwrap()
-            .record_violation(Violation::event("lid", "lid closed".to_string()));
+        pass(&st, &[lid_closed()], Vec::new());
         let no_identity = run(Request::AllowLast { for_secs: None }, &st, &cfg, &bl);
-        assert!(!no_identity.ok);
-        let error = no_identity.error.unwrap();
-        assert!(error.contains("names no device"), "{error}");
-        assert!(error.contains("lid closed"), "the reason is named: {error}");
+        assert_eq!(no_identity.error.as_deref(), Some(NONE_STANDS));
         assert!(allowances_of(&st, &cfg, &bl).is_empty());
     }
 
@@ -4957,20 +5132,16 @@ mod tests {
             .expect("a state file")
     }
 
-    fn last_violation_on(st: &Arc<Mutex<DaemonState>>, product: &str) {
+    fn stick_stands(st: &Arc<Mutex<DaemonState>>, product: &str) {
         let id = DeviceRef::Usb(plugkill_core::usb::UsbDeviceId {
             vendor_id: "0781".to_string(),
             product_id: product.to_string(),
         });
-        st.lock().unwrap().record_violation(Violation::device(
-            format!("USB VIOLATION: 0781:{product}"),
-            id,
-            None,
-            true,
-        ));
+        let appeared = Violation::device(format!("USB VIOLATION: 0781:{product}"), id, None, true);
+        pass(st, &[appeared], Vec::new());
     }
 
-    /// Each of the eight commands answers once the state file holds what it
+    /// Each of the nine commands answers once the state file holds what it
     /// changed: the file is read straight after the answer.
     #[test]
     fn test_each_command_that_changes_the_state_answers_after_the_write() {
@@ -5005,14 +5176,19 @@ mod tests {
             for_secs: None,
         });
         assert!(saved.pairing.is_some(), "pair");
-        last_violation_on(&st, "5583");
+        stick_stands(&st, "5583");
         let saved = run(Request::AllowLast { for_secs: None });
         assert_eq!(saved.allowances.len(), 1, "allow-last");
         let saved = run(Request::Revoke {
             selector: "usb:0781:5583".to_string(),
         });
         assert!(saved.allowances.is_empty(), "revoke");
-        last_violation_on(&st, "5584");
+        let saved = run(Request::Allow {
+            selector: "usb:0781:5583".to_string(),
+            for_secs: None,
+        });
+        assert_eq!(saved.allowances.len(), 1, "allow");
+        stick_stands(&st, "5584");
         run(Request::AllowLast { for_secs: None });
         let saved = run(Request::RevokeAll);
         assert!(saved.allowances.is_empty(), "revoke-all");
@@ -5127,7 +5303,7 @@ mod tests {
 
         let (st, _, _) = parts(false);
         fill_the_table(&st);
-        last_violation_on(&st, "5583");
+        stick_stands(&st, "5583");
         let resp = handle_allow_last(&st, None, Some(0), true);
         assert!(!resp.ok);
         assert_eq!(
@@ -5155,7 +5331,7 @@ mod tests {
     fn test_allow_last_and_pair_refuse_at_a_full_table() {
         let (st, _, _) = parts(false);
         fill_the_table(&st);
-        last_violation_on(&st, "5583");
+        stick_stands(&st, "5583");
 
         let resp = handle_allow_last(&st, None, Some(0), true);
         assert!(!resp.ok);
@@ -5176,5 +5352,511 @@ mod tests {
             "closing is never refused"
         );
         assert!(st.lock().unwrap().pairing.is_none());
+    }
+
+    // --- allow, allow_last and a selector typed as it is printed ----------
+
+    fn lid_closed() -> Violation {
+        Violation::event("lid", "LID VIOLATION: closed".to_string())
+    }
+
+    fn stick(product: &str) -> DeviceRef {
+        format!("usb:0781:{product}").parse().unwrap()
+    }
+
+    fn appeared(id: &DeviceRef) -> Violation {
+        Violation::device(
+            format!("new device {}", id.selector()),
+            id.clone(),
+            Some(format!("Stick {}", id.selector())),
+            true,
+        )
+    }
+
+    fn removed(id: &DeviceRef) -> Violation {
+        Violation::device(
+            format!("device removed {}", id.selector()),
+            id.clone(),
+            None,
+            false,
+        )
+    }
+
+    fn allow(st: &Arc<Mutex<DaemonState>>, selector: &str) -> Response {
+        handle_allow(st, selector, None, Some(1000), true)
+    }
+
+    fn allow_last(st: &Arc<Mutex<DaemonState>>) -> Response {
+        handle_allow_last(st, None, Some(1000), true)
+    }
+
+    fn allowed(st: &Arc<Mutex<DaemonState>>) -> Vec<String> {
+        let st = st.lock().unwrap();
+        st.allowances.iter().map(|a| a.id.selector()).collect()
+    }
+
+    /// The refusal, checked to show every selector in it as text.
+    fn refusal(resp: Response) -> String {
+        assert!(!resp.ok, "refused: {:?}", resp.data);
+        let error = resp.error.expect("a refusal carries an error");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
+        error
+    }
+
+    /// A device the history names and that appeared is allowed by its
+    /// selector, with the name of its entry and `--for`, also when it no
+    /// longer stands and when another device stands next to it.
+    #[test]
+    fn test_allow_allows_a_recorded_device_that_appeared() {
+        let (st, cfg, bl) = parts(false);
+        pass(&st, &[appeared(&stick("0001"))], Vec::new());
+        pass(
+            &st,
+            &[appeared(&stick("5583")), appeared(&stick("5584"))],
+            Vec::new(),
+        );
+
+        let resp = handle_allow(&st, "usb:0781:5584", Some(90), Some(1000), true);
+        assert!(resp.ok, "{:?}", resp.error);
+        let data = resp.data.unwrap();
+        assert_eq!(data["message"], "allowed usb:0781:5584");
+        assert_eq!(data["selector"], "usb:0781:5584");
+        let list = allowances_of(&st, &cfg, &bl);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0]["selector"], "usb:0781:5584");
+        assert_eq!(list[0]["granted_by"], "promoted");
+        assert_eq!(list[0]["name"], "Stick usb:0781:5584");
+        assert_eq!(list[0]["expires_in_secs"], 90);
+
+        assert!(allow(&st, "usb:0781:0001").ok, "recorded, no longer found");
+        assert_eq!(allowed(&st), ["usb:0781:5584", "usb:0781:0001"]);
+        assert!(
+            !handle_allow(&st, "usb:0781:5583", Some(0), Some(1000), true).ok,
+            "--for 0 is refused as for allow_last"
+        );
+    }
+
+    /// A device no entry names is refused, with the selector as text, and so
+    /// is a selector that names no device.
+    #[test]
+    fn test_allow_refuses_a_device_the_history_does_not_name() {
+        let (st, _, _) = parts(false);
+        pass(&st, &[appeared(&stick("5583")), lid_closed()], Vec::new());
+
+        assert_eq!(
+            refusal(allow(&st, "usb:0781:5584")),
+            "nothing allowed: no entry of the violation history names usb:0781:5584. \
+             --violations lists what was recorded"
+        );
+        let error = refusal(allow(&st, "sdcard:0xdead\nbeef\u{1b}[2J"));
+        assert!(
+            error.contains("names sdcard:0xdead\\nbeef\\x1b[2J."),
+            "{error}"
+        );
+        let error = refusal(allow(&st, "lid:closed"));
+        assert!(error.contains("events rather than devices"), "{error}");
+        let error = refusal(allow(&st, "usb:\u{1b}"));
+        assert!(error.contains("\\x1b"), "{error}");
+        assert!(allowed(&st).is_empty());
+    }
+
+    /// An allowance covers a device that is plugged in, so a device whose
+    /// newest entry is a removal is refused, and a device that came back is
+    /// allowed.
+    #[test]
+    fn test_allow_refuses_a_device_that_was_removed() {
+        let (st, _, _) = parts(false);
+        pass(&st, &[removed(&stick("5583"))], Vec::new());
+        pass(&st, &[appeared(&stick("5584"))], Vec::new());
+        pass(&st, &[removed(&stick("5584"))], Vec::new());
+
+        for selector in ["usb:0781:5583", "usb:0781:5584"] {
+            assert_eq!(
+                refusal(allow(&st, selector)),
+                format!(
+                    "{selector} not allowed: it was removed, and an allowance covers a device \
+                     that is plugged in"
+                )
+            );
+        }
+        assert!(allowed(&st).is_empty());
+
+        pass(&st, &[appeared(&stick("5584"))], Vec::new());
+        assert!(allow(&st, "usb:0781:5584").ok, "plugged in again");
+    }
+
+    /// Without connector data a monitor cannot be identified, so `allow`
+    /// refuses a display there as `allow_last` does.
+    #[test]
+    fn test_allow_refuses_a_display_without_connector_data() {
+        let (st, _, _) = parts(false);
+        let display: DeviceRef = "display:SAM:772d:811021873".parse().unwrap();
+        pass(&st, &[appeared(&display)], Vec::new());
+
+        let error = refusal(handle_allow(&st, &display.selector(), None, Some(0), false));
+        assert!(error.contains("connector data"), "{error}");
+        assert!(allowed(&st).is_empty());
+
+        assert!(handle_allow(&st, &display.selector(), None, Some(0), true).ok);
+        assert_eq!(allowed(&st), ["display:SAM:772d:811021873"]);
+    }
+
+    #[test]
+    fn test_allow_refuses_at_a_full_table() {
+        let (st, _, _) = parts(false);
+        fill_the_table(&st);
+        let selector = "sdcard:0xdead\nbeef\u{1b}[2J";
+        pass(&st, &[appeared(&selector.parse().unwrap())], Vec::new());
+
+        assert_eq!(
+            refusal(allow(&st, selector)),
+            "sdcard:0xdead\\nbeef\\x1b[2J not allowed: the allowance table is full: it holds \
+             256, the most the saved state can carry; revoke one first"
+        );
+        assert_eq!(st.lock().unwrap().allowances.len(), 256);
+    }
+
+    /// With one device standing `allow_last` allows it and names it, also
+    /// with a closed lid in the same pass and older devices in the history.
+    #[test]
+    fn test_allow_last_allows_the_one_device_that_stands() {
+        for found in [
+            vec![appeared(&stick("5583"))],
+            vec![lid_closed(), appeared(&stick("5583"))],
+            vec![
+                appeared(&stick("5583")),
+                lid_closed(),
+                removed(&stick("0001")),
+            ],
+        ] {
+            let (st, _, _) = parts(false);
+            pass(&st, &[appeared(&stick("0002"))], Vec::new());
+            pass(&st, &found, Vec::new());
+
+            let resp = allow_last(&st);
+            assert!(resp.ok, "{:?}", resp.error);
+            let data = resp.data.unwrap();
+            assert_eq!(data["message"], "allowed usb:0781:5583");
+            assert_eq!(data["selector"], "usb:0781:5583");
+            assert_eq!(allowed(&st), ["usb:0781:5583"]);
+        }
+    }
+
+    /// With two devices standing it refuses, lists each of them once, and
+    /// allows nothing. So does a device bus with changes the pass did not
+    /// list.
+    #[test]
+    fn test_allow_last_refuses_when_several_devices_stand() {
+        let (st, _, _) = parts(false);
+        let odd = "sdcard:ab\u{1b}cd".parse::<DeviceRef>().unwrap();
+        let again = Violation::device(
+            "SD VIOLATION: the same card again".to_string(),
+            odd.clone(),
+            None,
+            true,
+        );
+        pass(
+            &st,
+            &[
+                appeared(&stick("5583")),
+                lid_closed(),
+                appeared(&odd),
+                again,
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            refusal(allow_last(&st)),
+            "nothing allowed, as it is not clear which device is meant: usb:0781:5583, \
+             sdcard:ab\\x1bcd stand. Name one with --allow <selector>, as --violations prints it"
+        );
+
+        pass(&st, &[appeared(&stick("5583"))], vec![("usb", 3)]);
+        assert_eq!(
+            refusal(allow_last(&st)),
+            "nothing allowed, as it is not clear which device is meant: usb:0781:5583 stands, \
+             and the last pass did not list 3 more changes on a device bus. Name one with \
+             --allow <selector>, as --violations prints it"
+        );
+        pass(&st, &[removed(&stick("5583"))], vec![("sdcard", 1)]);
+        assert_eq!(
+            refusal(allow_last(&st)),
+            "nothing allowed, as it is not clear which device is meant: the last pass did not \
+             list 1 more change on a device bus. Name one with --allow <selector>, as \
+             --violations prints it"
+        );
+        assert!(allowed(&st).is_empty());
+    }
+
+    /// With no device standing it refuses: a device that is recorded and
+    /// gone, one the last pass found removed, a closed lid alone.
+    #[test]
+    fn test_allow_last_refuses_when_no_device_stands() {
+        let (st, _, _) = parts(false);
+        pass(&st, &[appeared(&stick("5583"))], Vec::new());
+        pass(&st, &[], Vec::new());
+        assert_eq!(refusal(allow_last(&st)), NONE_STANDS, "recorded and gone");
+
+        pass(&st, &[removed(&stick("5583"))], Vec::new());
+        assert_eq!(refusal(allow_last(&st)), NONE_STANDS, "found removed");
+
+        pass(&st, &[lid_closed()], vec![("lid", 2)]);
+        assert_eq!(refusal(allow_last(&st)), NONE_STANDS, "an event");
+
+        st.lock()
+            .unwrap()
+            .record_violation(Violation::event("relay", "seized".to_string()));
+        assert_eq!(refusal(allow_last(&st)), NONE_STANDS, "a relay kill");
+        assert!(allowed(&st).is_empty());
+    }
+
+    /// A device that stands after its entry dropped out of the history has
+    /// nothing left that says it appeared. It is refused alone, and it keeps
+    /// the one device next to it from being taken for the only one.
+    #[test]
+    fn test_allow_last_refuses_a_device_whose_entry_left_the_history() {
+        let first = appeared(&stick("0000"));
+        // The history full, with `first` standing at its bottom, and then a
+        // pass that finds `first` and `last`: `first` drops out.
+        let pushed_out_by = |last: Violation| {
+            let (st, _, _) = parts(false);
+            pass(&st, std::slice::from_ref(&first), Vec::new());
+            for i in 1..crate::daemon_state::HISTORY_LEN {
+                let other = Violation::event("network", format!("link down {i}"));
+                pass(&st, &[first.clone(), other], Vec::new());
+            }
+            pass(&st, &[first.clone(), last], Vec::new());
+            assert!(
+                !st.lock()
+                    .unwrap()
+                    .violations()
+                    .any(|(_, v)| v.description == first.description),
+                "its entry dropped out"
+            );
+            st
+        };
+
+        let st = pushed_out_by(Violation::event("network", "link down".to_string()));
+        assert_eq!(
+            refusal(allow_last(&st)),
+            "usb:0781:0000 not allowed: it stands, but its entry has left the violation \
+             history, so nothing says that it appeared"
+        );
+        assert!(allowed(&st).is_empty());
+
+        let st = pushed_out_by(appeared(&stick("5583")));
+        let error = refusal(allow_last(&st));
+        assert!(
+            error.contains(": usb:0781:0000, usb:0781:5583 stand."),
+            "{error}"
+        );
+        assert!(allowed(&st).is_empty());
+    }
+
+    /// `revoke` and `allow` take a selector as the daemon prints it: an SD
+    /// card serial with an escape character reaches its entry, and nothing
+    /// is decoded the other way round.
+    #[test]
+    fn test_revoke_and_allow_take_a_selector_as_it_is_printed() {
+        let (st, _, _) = parts(false);
+        let exact = "sdcard:ab\u{1b}cd";
+        let printed = "sdcard:ab\\x1bcd";
+        pass(&st, &[appeared(&exact.parse().unwrap())], Vec::new());
+
+        let resp = allow(&st, printed);
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["selector"], exact);
+        assert_eq!(allowed(&st), [exact]);
+
+        let resp = handle_revoke(&st, printed, Some(0));
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["selector"], exact);
+        assert!(allowed(&st).is_empty());
+
+        let (st, _, _) = parts(false);
+        pass(&st, &[appeared(&printed.parse().unwrap())], Vec::new());
+        assert_eq!(
+            refusal(allow(&st, exact)),
+            "nothing allowed: no entry of the violation history names sdcard:ab\\x1bcd. \
+             --violations lists what was recorded",
+            "the escape character is not the four characters it prints as"
+        );
+        assert!(
+            allow(&st, printed).ok,
+            "the four characters, by the exact value"
+        );
+        assert_eq!(
+            refusal(handle_revoke(&st, exact, Some(0))),
+            "no allowance for sdcard:ab\\x1bcd"
+        );
+        assert_eq!(allowed(&st), [printed]);
+    }
+
+    /// Two entries that print alike, with neither the typed text itself: both
+    /// commands refuse and say which ways send the exact selector.
+    #[test]
+    fn test_revoke_and_allow_refuse_two_entries_that_print_alike() {
+        let (st, _, _) = parts(false);
+        let first: DeviceRef = "sdcard:\u{1b}\\x1b".parse().unwrap();
+        let second: DeviceRef = "sdcard:\\x1b\u{1b}".parse().unwrap();
+        let printed = "sdcard:\\x1b\\x1b";
+        assert_eq!(escaped(&first.selector()), printed);
+        assert_eq!(escaped(&second.selector()), printed);
+        pass(&st, &[appeared(&first), appeared(&second)], Vec::new());
+
+        assert_eq!(
+            refusal(allow(&st, printed)),
+            "nothing allowed: sdcard:\\x1b\\x1b fits more than one device in the violation \
+             history, as two selectors can print alike. The settings window and the tray \
+             send the exact selector"
+        );
+        assert!(allowed(&st).is_empty());
+
+        assert!(allow(&st, &first.selector()).ok, "by the exact value");
+        assert!(allow(&st, &second.selector()).ok, "by the exact value");
+        assert_eq!(
+            refusal(handle_revoke(&st, printed, Some(0))),
+            "nothing revoked: sdcard:\\x1b\\x1b fits more than one allowance, as two selectors \
+             can print alike. The settings window and the tray send the exact selector, and \
+             --revoke-all revokes every allowance"
+        );
+        assert_eq!(allowed(&st).len(), 2, "nothing revoked");
+    }
+
+    /// One entry by the exact value and another that prints like it: the
+    /// typed text fits both, and both commands refuse. The exact value of the
+    /// serial with the four characters is that text, so it is refused however
+    /// it is sent. The escape character itself fits only its own entry.
+    #[test]
+    fn test_revoke_and_allow_refuse_an_exact_value_that_another_prints_like() {
+        let (st, _, _) = parts(false);
+        let escape: DeviceRef = "sdcard:ab\u{1b}cd".parse().unwrap();
+        let backslash: DeviceRef = "sdcard:ab\\x1bcd".parse().unwrap();
+        let typed = backslash.selector();
+        assert_eq!(escaped(&escape.selector()), typed);
+        pass(&st, &[appeared(&escape), appeared(&backslash)], Vec::new());
+
+        let error = refusal(allow(&st, &typed));
+        assert_eq!(
+            error,
+            "nothing allowed: sdcard:ab\\x1bcd fits more than one device in the violation \
+             history, as two selectors can print alike. The settings window and the tray \
+             send the exact selector"
+        );
+        assert!(allowed(&st).is_empty());
+
+        assert!(allow(&st, &escape.selector()).ok);
+        assert_eq!(allowed(&st), [escape.selector()]);
+        st.lock()
+            .unwrap()
+            .allowances
+            .add(
+                Allowance::new(backslash.clone(), Grant::Promoted, BootInstant::now(), None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let error = refusal(handle_revoke(&st, &typed, Some(0)));
+        assert_eq!(
+            error,
+            "nothing revoked: sdcard:ab\\x1bcd fits more than one allowance, as two selectors \
+             can print alike. The settings window and the tray send the exact selector, and \
+             --revoke-all revokes every allowance"
+        );
+        assert_eq!(allowed(&st).len(), 2, "nothing revoked");
+        assert!(handle_revoke(&st, &escape.selector(), Some(0)).ok);
+        assert_eq!(allowed(&st), [typed]);
+    }
+
+    /// With `require_auth` on, `allow` asks under the action of `pair` and
+    /// `allow_last`, and a refused authority allows nothing.
+    #[test]
+    fn test_allow_is_gated() {
+        let (st, cfg, bl) = parts(true);
+        seen(&st, usb_ref(), "Kingston DataTraveler");
+        let req = || Request::Allow {
+            selector: "usb:1d6b:0002".to_string(),
+            for_secs: None,
+        };
+        let refusing = FakeAuthority::refusing();
+
+        let resp = handle_request(req(), &st, &cfg, &bl, USER, &refusing, &file_loads);
+        assert!(!resp.ok, "a refused authority stops allow");
+        assert!(resp.error.unwrap().starts_with(AUTH_REQUIRED_ERROR));
+        assert_eq!(
+            refusing.calls(),
+            vec![(ACTION_ALLOW.to_string(), 1000, 4242)]
+        );
+        assert!(allowed(&st).is_empty());
+
+        let allowing = FakeAuthority::allowing();
+        let resp = handle_request(req(), &st, &cfg, &bl, USER, &allowing, &file_loads);
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(allowed(&st), ["usb:1d6b:0002"]);
+    }
+
+    /// The clients wait for a password on the commands in `GATED_COMMANDS`,
+    /// and the daemon asks for one on the commands `gated_action` names. The
+    /// two lists name the same commands.
+    #[test]
+    fn test_gated_commands_are_the_commands_the_daemon_gates() {
+        for line in [
+            serde_json::json!({"command": "status"}),
+            serde_json::json!({"command": "devices"}),
+            serde_json::json!({"command": "violations"}),
+            serde_json::json!({"command": "disarm", "timeout_secs": 60}),
+            serde_json::json!({"command": "arm"}),
+            serde_json::json!({"command": "learn"}),
+            serde_json::json!({"command": "enforce"}),
+            serde_json::json!({"command": "reload"}),
+            serde_json::json!({"command": "pair", "window_secs": 60}),
+            serde_json::json!({"command": "allow", "selector": "usb:1d6b:0002"}),
+            serde_json::json!({"command": "allow_last"}),
+            serde_json::json!({"command": "revoke", "selector": "usb:1d6b:0002"}),
+            serde_json::json!({"command": "revoke_all"}),
+            serde_json::json!({"command": "kill", "reason": "test"}),
+        ] {
+            let command = line["command"].as_str().unwrap();
+            let req: Request = serde_json::from_value(line.clone()).unwrap();
+            assert_eq!(
+                gated_action(&req).is_some(),
+                plugkill_core::ipc::GATED_COMMANDS.contains(&command),
+                "{command}"
+            );
+        }
+    }
+
+    /// A field `Request` does not know is dropped, so an `allow_last` with a
+    /// `selector` is answered as one without. A daemon from before `allow`
+    /// would answer a selector on `allow_last` the same way and allow its
+    /// own choice, which is why `allow` is a command of its own.
+    #[test]
+    fn test_a_selector_on_allow_last_is_answered_as_one_without() {
+        let (_dir, socket_path, state) = start_test_listener();
+        pass(
+            &state,
+            &[appeared(&stick("5583")), appeared(&stick("5584"))],
+            Vec::new(),
+        );
+        let ask = |request: serde_json::Value| {
+            plugkill_core::ipc::send_request(&socket_path, &request).unwrap()
+        };
+
+        let without = ask(serde_json::json!({"command": "allow_last"}));
+        let with = ask(serde_json::json!({"command": "allow_last", "selector": "usb:0781:5584"}));
+        assert_eq!(without["ok"], false, "{without}");
+        assert_eq!(with, without);
+
+        pass(&state, &[appeared(&stick("5583"))], Vec::new());
+        let with = ask(serde_json::json!({"command": "allow_last", "selector": "usb:0781:5584"}));
+        assert_eq!(with["ok"], true, "{with}");
+        assert_eq!(
+            with["data"]["selector"], "usb:0781:5583",
+            "not the one named"
+        );
+        assert_eq!(allowed(&state), ["usb:0781:5583"]);
+
+        let allow = ask(serde_json::json!({"command": "allow", "selector": "usb:0781:5584"}));
+        assert_eq!(allow["ok"], true, "{allow}");
+        assert_eq!(allow["data"]["selector"], "usb:0781:5584");
     }
 }

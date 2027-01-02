@@ -77,6 +77,15 @@ first or last in its section: two entries added there conflict. -->
   or, for an event, its bus, and the message, with the device name when
   the message does not hold it. A line for each bus in `not_listed`
   follows. With `--json` it prints the reply as it came.
+- `plugkill --allow <selector>` and the request `allow`, with `selector`
+  and an optional `for_secs`. It allows a device that the violation
+  history names, with the selector as `--violations` prints it, when the
+  newest entry for the device is the device appearing. It refuses a device
+  the history does not name and one that was removed. `--for` works with
+  it as with `--allow-last`, and with `require_auth` on it asks for a
+  password under the polkit action `net.acidnetworks.plugkill.allow`. A
+  daemon from before this version refuses it as a command it does not
+  know.
 - plugkill-gui: the read-only section "Commands and destruction" in the
   Settings ends with the kill deadline, as
   `Kill deadline: powers off 30 s after a kill starts`, or as
@@ -122,9 +131,9 @@ first or last in its section: two entries added there conflict. -->
   refused, and the relay powers the machine off at once. It used to be
   answered as accepted and never ran: with a relay the machine went off
   about 2 seconds late, and a root caller without one got no kill.
-- The allowance table holds at most 256 allowances. `--allow-last` refuses
-  the 257th, `--pair` opens no window while the table is full, and a
-  window still open when it fills admits nothing.
+- The allowance table holds at most 256 allowances. `--allow` and
+  `--allow-last` refuse the 257th, `--pair` opens no window while the
+  table is full, and a window still open when it fills admits nothing.
 - A poll goes on after a pairing window admits a device. Any other
   violation in that poll, such as a second new device, a removal or a
   closed lid, is handled in that same poll, so in enforce mode it kills one
@@ -551,6 +560,23 @@ first or last in its section: two entries added there conflict. -->
   same from poll to poll. Before, each poll reported one of
   them at random, so the violation history alternated between them and
   `--allow-last` allowed whichever the last poll had picked.
+- `--allow-last` allows the one device that stands, a device the last
+  poll found appearing. With several standing, or with more changes on a
+  device bus than the poll listed, it refuses and lists their selectors,
+  and `--allow` takes the one you mean. With none standing it refuses and
+  points to `--violations` and `--allow`. Before, it allowed the first
+  violation of the last poll, or the newest entry of the history when the
+  last poll found none, even a device that had been removed or was gone.
+  No command allows a removed device now. The button "Allow the newest
+  violation" in the Settings window sends the same request and gets the
+  same answers.
+- `--revoke` takes a selector as `--allowances` prints it, also when it
+  shows a control character as text, such as `sdcard:ab\x1bcd` for a
+  serial with an escape character in it. Before, that text named a serial
+  with the four characters `\x1b` in it, and the daemon answered that no
+  allowance existed. When the text fits more than one allowance, because
+  a backslash prints as it is and two selectors print alike, `--revoke`
+  refuses and revokes nothing. `--allow` does the same for the history.
 - Linux, with `watch_lid` on: when logind does not grant the sleep
   inhibitor, plugkill now asks again 30 seconds after a failed try and
   after the next resume, until it holds one. The first failure of an

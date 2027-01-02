@@ -352,6 +352,41 @@ fn test_client_reload_exits_non_zero_on_an_error_reply() {
     assert_eq!(request, serde_json::json!({"command": "reload"}));
 }
 
+/// `--allow` sends its selector and `--for`, and a refusal exits with 1.
+#[test]
+fn test_client_allow_exits_with_1_on_a_refusal() {
+    let (_dir, socket, daemon) = fake_daemon(
+        r#"{"ok":false,"error":"nothing allowed: no entry of the violation history names usb:0781:5583. --violations lists what was recorded"}"#,
+    );
+
+    Command::cargo_bin("plugkill")
+        .unwrap()
+        .args(["--allow", "usb:0781:5583", "--for", "10m", "--socket"])
+        .arg(&socket)
+        .assert()
+        .code(1)
+        .stderr(predicates::str::contains(
+            "Error: nothing allowed: no entry of the violation history names usb:0781:5583.",
+        ));
+
+    let request: serde_json::Value = serde_json::from_str(&daemon.join().unwrap()).unwrap();
+    assert_eq!(
+        request,
+        serde_json::json!({"command": "allow", "selector": "usb:0781:5583", "for_secs": 600})
+    );
+}
+
+/// `--allow` without a selector is a usage error and sends nothing.
+#[test]
+fn test_client_allow_without_a_selector_is_a_usage_error() {
+    Command::cargo_bin("plugkill")
+        .unwrap()
+        .args(["--allow", "--socket", "/tmp/plugkill-test-nonexistent.sock"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("--allow <SELECTOR>"));
+}
+
 #[test]
 fn test_client_reload_exits_zero_on_an_ok_reply() {
     let (_dir, socket, daemon) =
