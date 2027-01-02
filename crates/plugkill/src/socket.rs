@@ -1623,7 +1623,7 @@ fn handle_pair(
 /// carries no device identity. `has_identity` is `DISPLAY_IDENTITY` at the
 /// dispatch site; it is a parameter so the refusal a non-Linux build takes is
 /// reachable from a test on any host.
-fn handle_allow_last(
+pub(crate) fn handle_allow_last(
     state: &Arc<Mutex<DaemonState>>,
     for_secs: Option<u64>,
     peer_uid: Option<u32>,

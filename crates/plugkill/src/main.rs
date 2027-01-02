@@ -1149,7 +1149,7 @@ fn poll_once<T>(
     let watch_lid = config_arc.read().unwrap().general.watch_lid;
     let violation = match poll_action(remote_kill, is_armed) {
         PollAction::Skip => {
-            daemon_state.lock().unwrap().last_handled = None;
+            daemon_state.lock().unwrap().last_pass.clear();
             release_unless_killing(sleep_inhibitor, going_to_sleep, false);
             let (skip_suspends, skip_ended) = wake.take_suspends(SleepClocks::now());
             let line = retry_sleep_inhibitor(
@@ -1239,7 +1239,7 @@ fn poll_once<T>(
     let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
 
     if violation.is_none() {
-        daemon_state.lock().unwrap().last_handled = None;
+        daemon_state.lock().unwrap().last_pass.clear();
     }
     // Process violation outside of read locks
     let kill = violation.and_then(|v| poll_kill(&daemon_state, v, &config_arc.read().unwrap()));
@@ -3102,11 +3102,11 @@ fn poll_kill(
 /// learn mode, and once accepted, a `learn` before this poll does not call
 /// it off.
 ///
-/// A violation the poll before handled in the same mode and dry run setting
+/// A violation the pass before handled in the same mode and dry run setting
 /// is a repeat. In learn mode and in a dry run a repeat is not logged,
 /// counted or simulated again, and this returns false. A real kill is never
 /// held back. A kill from a relay peer is never a repeat and leaves the
-/// remembered violation as it is.
+/// violations the last pass handled as they are.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
     violation: &Violation,
@@ -3129,7 +3129,7 @@ fn handle_violation(
             mode,
             dry_run,
         };
-        remember_handled(&mut st.last_handled, Some(found))
+        remember_handled(&mut st.last_pass, vec![found])[0]
     };
     match mode {
         DaemonMode::Enforce => {
@@ -3159,16 +3159,17 @@ fn handle_violation(
     }
 }
 
-/// Put `found`, the violation this poll handles, in place of `last`, the one
-/// the poll before handled, and tell whether it is a repeat of it. `None` is
-/// a poll that found nothing, which forgets.
+/// Put `found`, the violations this pass handles in its order, in place of
+/// `last`, those the pass before handled, and tell for each whether it is a
+/// repeat: whether `last` holds it in the same mode and dry run setting. An
+/// empty `found` is a pass that found nothing, which forgets.
 ///
 /// Pure, like `poll_action`, so the rule is testable without a running
 /// daemon.
-fn remember_handled(last: &mut Option<HandledViolation>, found: Option<HandledViolation>) -> bool {
-    let repeat = found.is_some() && *last == found;
+fn remember_handled(last: &mut Vec<HandledViolation>, found: Vec<HandledViolation>) -> Vec<bool> {
+    let repeats = found.iter().map(|f| last.contains(f)).collect();
     *last = found;
-    repeat
+    repeats
 }
 
 /// USB product names keyed by (vendor id, product id), the shape
@@ -8054,14 +8055,14 @@ mod tests {
             mode: DaemonMode::Learn,
             dry_run: false,
         };
-        let mut last = None;
+        let mut last = Vec::new();
 
-        assert!(!remember_handled(&mut last, Some(found())), "first poll");
-        assert!(remember_handled(&mut last, Some(found())), "second poll");
-        assert!(remember_handled(&mut last, Some(found())), "third poll");
-        assert!(!remember_handled(&mut last, None), "a poll without one");
-        assert_eq!(last, None, "a poll without a violation forgets");
-        assert!(!remember_handled(&mut last, Some(found())), "back again");
+        assert_eq!(remember_handled(&mut last, vec![found()]), [false], "first");
+        assert_eq!(remember_handled(&mut last, vec![found()]), [true], "second");
+        assert_eq!(remember_handled(&mut last, vec![found()]), [true], "third");
+        assert!(remember_handled(&mut last, Vec::new()).is_empty());
+        assert!(last.is_empty(), "a pass without a violation forgets");
+        assert_eq!(remember_handled(&mut last, vec![found()]), [false], "back");
 
         for other in [
             HandledViolation {
@@ -8085,11 +8086,91 @@ mod tests {
                 ..found()
             },
         ] {
-            let mut last = Some(found());
-            let repeat = remember_handled(&mut last, Some(other.clone()));
-            assert!(!repeat, "{other:?}");
-            assert_eq!(last, Some(other), "the new one is remembered");
+            let mut last = vec![found()];
+            let repeats = remember_handled(&mut last, vec![other.clone()]);
+            assert_eq!(repeats, [false], "{other:?}");
+            assert_eq!(last, [other], "the new one is remembered");
         }
+    }
+
+    #[test]
+    fn test_each_violation_of_a_pass_is_a_repeat_only_while_it_stays() {
+        let first = HandledViolation {
+            bus: "usb",
+            id: Some(DeviceRef::Usb(usb_id("0781", "5583"))),
+            description: "USB VIOLATION: 0781:5583".to_string(),
+            mode: DaemonMode::Learn,
+            dry_run: false,
+        };
+        let second = HandledViolation {
+            bus: "pci",
+            id: Some(DeviceRef::Pci("0000:01:00.0".to_string())),
+            description: "PCI VIOLATION: new".to_string(),
+            ..first.clone()
+        };
+        let both = || vec![first.clone(), second.clone()];
+        let mut last = both();
+
+        assert_eq!(remember_handled(&mut last, both()), [true, true]);
+        assert_eq!(last, both(), "in the order of the pass");
+
+        assert_eq!(remember_handled(&mut last, vec![second.clone()]), [true]);
+        assert_eq!(
+            last,
+            std::slice::from_ref(&second),
+            "the one that is gone drops out"
+        );
+
+        assert_eq!(remember_handled(&mut last, both()), [false, true]);
+        assert_eq!(last, both(), "the one that came back is new");
+
+        for (mode, dry_run) in [(DaemonMode::Enforce, false), (DaemonMode::Learn, true)] {
+            let other = || HandledViolation {
+                mode,
+                dry_run,
+                ..first.clone()
+            };
+            let mut last = both();
+            let repeats = remember_handled(&mut last, vec![other(), second.clone()]);
+            assert_eq!(repeats, [false, true], "mode={mode:?} dry_run={dry_run}");
+            assert_eq!(last, [other(), second.clone()]);
+        }
+    }
+
+    /// A relay kill is never a repeat and leaves the list of the last pass
+    /// as it is, however many violations it holds.
+    #[test]
+    fn test_a_relay_kill_leaves_every_violation_of_the_last_pass() {
+        let mut dry_run = config::Config::default();
+        dry_run.general.dry_run = true;
+        let stick = Violation::device(
+            "USB VIOLATION: 0781:5583".to_string(),
+            DeviceRef::Usb(usb_id("0781", "5583")),
+            None,
+            true,
+        );
+        let lid = Violation::event("lid", "LID VIOLATION: closed".to_string());
+        let relay = Violation::event("relay", "RELAY VIOLATION: seized".to_string());
+        let handled = |v: &Violation| HandledViolation {
+            bus: v.bus,
+            id: v.id.clone(),
+            description: v.description.clone(),
+            mode: DaemonMode::Enforce,
+            dry_run: true,
+        };
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
+        let pass = vec![handled(&stick), handled(&lid)];
+        state.lock().unwrap().last_pass = pass.clone();
+
+        assert!(
+            handle_violation(&state, &relay, &dry_run),
+            "first relay kill"
+        );
+        assert!(
+            handle_violation(&state, &relay, &dry_run),
+            "second relay kill"
+        );
+        assert_eq!(state.lock().unwrap().last_pass, pass);
     }
 
     /// Only a violation that would not kill is held back as a repeat. A
@@ -11899,6 +11980,98 @@ mod tests {
         );
 
         assert!(kills.lock().unwrap().is_empty(), "learn mode never kills");
+    }
+
+    #[test]
+    fn test_a_device_that_stays_through_three_learn_mode_passes_is_logged_and_listed_once() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let (config, baselines, state) =
+            usb_pass_fixture(usb_only_config(), DaemonMode::Learn, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+        let t0 = BootInstant::now();
+
+        for secs in 0..3 {
+            run_poll_pass(
+                after(t0, secs),
+                &config,
+                &baselines,
+                &state,
+                &readers,
+                &kill_fn,
+                &mut inhibitor,
+                &wake,
+                &notify,
+            );
+        }
+
+        let st = state.lock().unwrap();
+        assert_eq!(st.violations_logged, 1);
+        assert_eq!(st.violations().count(), 1);
+        assert!(kills.lock().unwrap().is_empty(), "learn mode never kills");
+    }
+
+    /// A relay kill in a dry run goes on top of the history, and the device
+    /// that still stands keeps its place under it. `allow_last` promotes the
+    /// device the last pass reported, not the relay entry, which names none.
+    #[test]
+    fn test_allow_last_promotes_the_device_that_stands_under_a_relay_kill() {
+        let stick = usb_id("0781", "5583");
+        let baseline = snapshot_of(&[]);
+        let live = snapshot_of(&[(&stick, 1)]);
+        let mut cfg = usb_only_config();
+        cfg.general.dry_run = true;
+        let (config, baselines, state) = usb_pass_fixture(cfg, DaemonMode::Enforce, &baseline);
+        let readers = usb_readers(&live);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+        let t0 = BootInstant::now();
+
+        for secs in 0..3 {
+            if secs == 1 {
+                state.lock().unwrap().kill_pending = Some("seized".to_string());
+            }
+            run_poll_pass(
+                after(t0, secs),
+                &config,
+                &baselines,
+                &state,
+                &readers,
+                &kill_fn,
+                &mut inhibitor,
+                &wake,
+                &notify,
+            );
+        }
+
+        let added = format!("USB VIOLATION: {}", DeviceChange::Added(stick.clone()));
+        let relay = "RELAY VIOLATION: remote kill from peer: seized";
+        assert_eq!(
+            *kills.lock().unwrap(),
+            [(added.clone(), true), (relay.to_string(), true)],
+            "the pass after the relay kill holds back the repeat"
+        );
+        let history: Vec<String> = state
+            .lock()
+            .unwrap()
+            .violations()
+            .map(|(_, v)| v.description.clone())
+            .collect();
+        assert_eq!(history, [relay.to_string(), added]);
+
+        let resp = socket::handle_allow_last(&state, None, Some(0), true);
+        assert!(resp.ok, "{:?}", resp.error);
+        assert_eq!(resp.data.unwrap()["selector"], "usb:0781:5583");
+        let st = state.lock().unwrap();
+        let allowed: Vec<&DeviceRef> = st.allowances.iter().map(|a| &a.id).collect();
+        assert_eq!(allowed, [&DeviceRef::Usb(stick)]);
     }
 
     #[test]
