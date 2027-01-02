@@ -1147,9 +1147,9 @@ fn poll_once<T>(
     let sleep_duration = Duration::from_millis(config_arc.read().unwrap().general.sleep_ms);
 
     let watch_lid = config_arc.read().unwrap().general.watch_lid;
-    let violation = match poll_action(remote_kill, is_armed) {
+    let kill = match poll_action(remote_kill, is_armed) {
         PollAction::Skip => {
-            daemon_state.lock().unwrap().last_pass.clear();
+            daemon_state.lock().unwrap().finish_pass(Vec::new());
             release_unless_killing(sleep_inhibitor, going_to_sleep, false);
             let (skip_suspends, skip_ended) = wake.take_suspends(SleepClocks::now());
             let line = retry_sleep_inhibitor(
@@ -1168,81 +1168,60 @@ fn poll_once<T>(
             ping_watchdog(notify_socket, notify_warned);
             return sleep_duration;
         }
-        PollAction::Kill(description) => Some(Violation::event("relay", description)),
-        PollAction::Check => detect_violations_with(
-            (
-                || (readers.enumerate_usb)(),
-                || (readers.enumerate_thunderbolt)(),
-                || (readers.enumerate_sdcard)(),
-            ),
-            &config_arc,
-            &baselines,
-            &daemon_state,
-            now,
-        )
-        .or_else(|| {
-            check_power_violation_with(
-                || (readers.read_power)(),
-                || (readers.session_locked)(),
+        PollAction::Kill(description) => {
+            admit_or_keep(&daemon_state, Violation::event("relay", description), now)
+                .and_then(|v| poll_kill(&daemon_state, v, &config_arc.read().unwrap()))
+        }
+        PollAction::Check => {
+            let checks = pass_checks(
+                readers,
                 &config_arc,
                 &baselines,
                 &daemon_state,
-                BootInstant::now,
+                now,
                 going_to_sleep,
-            )
-            .map(|d| Violation::event("power", d))
-        })
-        .or_else(|| {
-            check_network_violation_with(
-                |interfaces| (readers.enumerate_network)(interfaces),
-                &config_arc,
-                &baselines,
-                &daemon_state,
-                BootInstant::now,
                 suspends,
-            )
-            .map(|d| Violation::event("network", d))
-        })
-        .or_else(|| {
-            check_lid_violation_with(
-                || (readers.read_lid)(),
-                &config_arc,
-                &baselines,
-                &daemon_state,
-                BootInstant::now,
-                going_to_sleep,
-            )
-            .map(|d| Violation::event("lid", d))
-        })
-        .or_else(|| {
-            check_pci_violation_with(
-                |ignore, exact| (readers.enumerate_pci)(ignore, exact),
-                &config_arc,
-                &baselines,
-                &daemon_state,
-                now,
-            )
-        })
-        .or_else(|| {
-            check_display_violation_with(
-                |ignore| (readers.display_snapshot)(ignore),
-                &config_arc,
-                &baselines,
-                &daemon_state,
-                now,
-            )
-        }),
+            );
+            let mut unlisted = Vec::new();
+            let mut simulated = None;
+            let mut real = None;
+            'checks: for check in checks {
+                let mut found = check();
+                if found.len() > MAX_LISTED {
+                    unlisted.push((found[0].bus, found.len() - MAX_LISTED));
+                    found.truncate(MAX_LISTED);
+                }
+                for violation in found {
+                    // A device appearing while a pairing window is open is
+                    // admitted rather than killed for, and the window closes
+                    // behind it.
+                    let Some(violation) = admit_or_keep(&daemon_state, violation, now) else {
+                        continue;
+                    };
+                    match poll_kill(&daemon_state, violation, &config_arc.read().unwrap()) {
+                        Some(kill) if !kill.dry_run => {
+                            real = Some(kill);
+                            break 'checks;
+                        }
+                        Some(kill) => {
+                            simulated.get_or_insert(kill);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            let changed = daemon_state.lock().unwrap().finish_pass(unlisted);
+            // No line on the way to a real kill: a write that blocks would
+            // hold up the kill before its deadline is armed.
+            if real.is_none() {
+                for (bus, count) in changed {
+                    warn!("{}", daemon_state::unlisted_line(bus, count));
+                }
+            }
+            real.or(simulated)
+        }
     };
 
-    // A device appearing while a pairing window is open is admitted rather
-    // than killed for, and the window closes behind it.
-    let violation = violation.and_then(|v| admit_or_keep(&daemon_state, v, now));
-
-    if violation.is_none() {
-        daemon_state.lock().unwrap().last_pass.clear();
-    }
-    // Process violation outside of read locks
-    let kill = violation.and_then(|v| poll_kill(&daemon_state, v, &config_arc.read().unwrap()));
     release_unless_killing(
         sleep_inhibitor,
         going_to_sleep,
@@ -1300,6 +1279,101 @@ fn poll_once<T>(
     daemon_state.lock().unwrap().last_poll = Some(std::time::Instant::now());
     ping_watchdog(notify_socket, notify_warned);
     sleep_duration
+}
+
+/// The most violations one check of a pass hands over. It counts the rest.
+const MAX_LISTED: usize = 8;
+
+/// One check of a pass. It reads its bus when it is called and returns every
+/// violation it finds, in the order of its bus.
+type PassCheck<'a> = Box<dyn FnOnce() -> Vec<Violation> + 'a>;
+
+/// The eight checks of a poll pass, in the order the pass runs them: USB,
+/// Thunderbolt, SD card, power, network, lid, PCI, display.
+fn pass_checks<'a>(
+    readers: &'a DeviceReaders,
+    config_arc: &'a Arc<RwLock<config::Config>>,
+    baselines: &'a Arc<RwLock<Baselines>>,
+    daemon_state: &'a Arc<Mutex<DaemonState>>,
+    now: BootInstant,
+    going_to_sleep: bool,
+    suspends: Suspends,
+) -> [PassCheck<'a>; 8] {
+    [
+        Box::new(move || {
+            let (cfg, bl) = (config_arc.read().unwrap(), baselines.read().unwrap());
+            let allowed = allowed_ids(daemon_state, now);
+            check_usb_with(|| (readers.enumerate_usb)(), &cfg, &bl, &allowed)
+        }),
+        Box::new(move || {
+            let (cfg, bl) = (config_arc.read().unwrap(), baselines.read().unwrap());
+            let allowed = allowed_ids(daemon_state, now);
+            check_thunderbolt_with(|| (readers.enumerate_thunderbolt)(), &cfg, &bl, &allowed)
+        }),
+        Box::new(move || {
+            let (cfg, bl) = (config_arc.read().unwrap(), baselines.read().unwrap());
+            let allowed = allowed_ids(daemon_state, now);
+            check_sdcard_with(|| (readers.enumerate_sdcard)(), &cfg, &bl, &allowed)
+        }),
+        Box::new(move || {
+            check_power_violation_with(
+                || (readers.read_power)(),
+                || (readers.session_locked)(),
+                config_arc,
+                baselines,
+                daemon_state,
+                BootInstant::now,
+                going_to_sleep,
+            )
+            .map(|d| Violation::event("power", d))
+            .into_iter()
+            .collect()
+        }),
+        Box::new(move || {
+            check_network_violation_with(
+                |interfaces| (readers.enumerate_network)(interfaces),
+                config_arc,
+                baselines,
+                daemon_state,
+                BootInstant::now,
+                suspends,
+            )
+            .map(|d| Violation::event("network", d))
+            .into_iter()
+            .collect()
+        }),
+        Box::new(move || {
+            check_lid_violation_with(
+                || (readers.read_lid)(),
+                config_arc,
+                baselines,
+                daemon_state,
+                BootInstant::now,
+                going_to_sleep,
+            )
+            .map(|d| Violation::event("lid", d))
+            .into_iter()
+            .collect()
+        }),
+        Box::new(move || {
+            check_pci_violation_with(
+                |ignore, exact| (readers.enumerate_pci)(ignore, exact),
+                config_arc,
+                baselines,
+                daemon_state,
+                now,
+            )
+        }),
+        Box::new(move || {
+            check_display_violation_with(
+                |ignore| (readers.display_snapshot)(ignore),
+                config_arc,
+                baselines,
+                daemon_state,
+                now,
+            )
+        }),
+    ]
 }
 
 /// Register SIGINT and SIGTERM: the first sets the returned flag, which ends
@@ -2195,135 +2269,126 @@ fn admit_or_keep(
     }
 }
 
-/// Check the USB, Thunderbolt and SD card buses for violations, in that order,
-/// with the three enumerations passed in so a test can change what the buses
-/// hold. Returns the first violation found, with the identity of the device
-/// behind it so `allow_last` and the pairing window have something to act on.
-fn detect_violations_with(
-    (enumerate_usb, enumerate_thunderbolt, enumerate_sdcard): (
-        impl FnOnce() -> Result<DeviceSnapshot, Error>,
-        impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
-        impl FnOnce() -> Result<SdCardSnapshot, Error>,
-    ),
-    config_arc: &Arc<RwLock<config::Config>>,
-    baselines: &Arc<RwLock<Baselines>>,
-    daemon_state: &Arc<Mutex<DaemonState>>,
-    now: BootInstant,
-) -> Option<Violation> {
-    let cfg = config_arc.read().unwrap();
-    let bl = baselines.read().unwrap();
-    let allowed = allowed_ids(daemon_state, now);
-
-    if cfg.general.watch_usb
-        && let Some(ref baseline) = bl.usb
-    {
-        match enumerate_usb() {
-            Ok(current) => {
-                if let Some(change) =
-                    current.detect_changes(baseline, &build_usb_whitelist(&cfg, &allowed))
-                {
-                    let appeared = matches!(
-                        change,
-                        DeviceChange::Added(_) | DeviceChange::CountIncreased { .. }
-                    );
-                    let id = change.device_id().clone();
-                    let name = bl
-                        .names
-                        .usb
-                        .get(&(id.vendor_id.clone(), id.product_id.clone()))
-                        .cloned();
-                    return Some(Violation::device(
-                        format!("USB VIOLATION: {change}{}", shown(&name)),
-                        DeviceRef::Usb(id),
-                        name,
-                        appeared,
-                    ));
-                }
-            }
-            Err(e) => {
-                return Some(Violation::event(
-                    "usb",
-                    format!("USB VIOLATION: enumeration failure (possible tampering): {e}"),
-                ));
-            }
-        }
+/// Check the USB bus for violations, with the enumeration passed in so a test
+/// can change what the bus holds. Returns every change `changes` lists, in its
+/// order, each with the identity of the device behind it so `allow_last` and
+/// the pairing window have something to act on. An enumeration that fails is
+/// the one violation.
+fn check_usb_with(
+    enumerate: impl FnOnce() -> Result<DeviceSnapshot, Error>,
+    cfg: &config::Config,
+    bl: &Baselines,
+    allowed: &HashSet<DeviceRef>,
+) -> Vec<Violation> {
+    if !cfg.general.watch_usb {
+        return Vec::new();
     }
-
-    if let Some(violation) = check_thunderbolt_with(enumerate_thunderbolt, &cfg, &bl, &allowed) {
-        return Some(violation);
+    let Some(baseline) = bl.usb.as_ref() else {
+        return Vec::new();
+    };
+    match enumerate() {
+        Ok(current) => current
+            .changes(baseline, &build_usb_whitelist(cfg, allowed))
+            .into_iter()
+            .map(|change| {
+                let appeared = matches!(
+                    change,
+                    DeviceChange::Added(_) | DeviceChange::CountIncreased { .. }
+                );
+                let id = change.device_id().clone();
+                let name = bl
+                    .names
+                    .usb
+                    .get(&(id.vendor_id.clone(), id.product_id.clone()))
+                    .cloned();
+                Violation::device(
+                    format!("USB VIOLATION: {change}{}", shown(&name)),
+                    DeviceRef::Usb(id),
+                    name,
+                    appeared,
+                )
+            })
+            .collect(),
+        Err(e) => vec![Violation::event(
+            "usb",
+            format!("USB VIOLATION: enumeration failure (possible tampering): {e}"),
+        )],
     }
-
-    if let Some(violation) = check_sdcard_with(enumerate_sdcard, &cfg, &bl, &allowed) {
-        return Some(violation);
-    }
-
-    // Power check is handled separately in check_power_violation_with() because
-    // it needs mutable access to DaemonState for grace period tracking.
-    None
 }
 
-/// The SD card part of `detect_violations_with`, with the enumeration passed in so
-/// a test can change what the bus holds.
+/// The SD card check, with the enumeration passed in so a test can change
+/// what the bus holds. Returns every change `changes` lists, in its order, or
+/// the enumeration failure as the one violation.
 fn check_sdcard_with(
     enumerate: impl FnOnce() -> Result<SdCardSnapshot, Error>,
     cfg: &config::Config,
     bl: &Baselines,
     allowed: &HashSet<DeviceRef>,
-) -> Option<Violation> {
+) -> Vec<Violation> {
     if !cfg.general.watch_sdcard {
-        return None;
+        return Vec::new();
     }
-    let sd_base = bl.sdcard.as_ref()?;
+    let Some(sd_base) = bl.sdcard.as_ref() else {
+        return Vec::new();
+    };
     match enumerate() {
-        Ok(current) => {
-            let change = current.detect_changes(sd_base, &build_sdcard_whitelist(cfg, allowed))?;
-            let appeared = matches!(change, SdCardChange::Added(_));
-            let id = change.device_id().clone();
-            let name = bl.names.sdcard.get(&id.serial).cloned();
-            Some(Violation::device(
-                format!("SD CARD VIOLATION: {change}{}", shown(&name)),
-                DeviceRef::SdCard(id),
-                name,
-                appeared,
-            ))
-        }
-        Err(e) => Some(Violation::event(
+        Ok(current) => current
+            .changes(sd_base, &build_sdcard_whitelist(cfg, allowed))
+            .into_iter()
+            .map(|change| {
+                let appeared = matches!(change, SdCardChange::Added(_));
+                let id = change.device_id().clone();
+                let name = bl.names.sdcard.get(&id.serial).cloned();
+                Violation::device(
+                    format!("SD CARD VIOLATION: {change}{}", shown(&name)),
+                    DeviceRef::SdCard(id),
+                    name,
+                    appeared,
+                )
+            })
+            .collect(),
+        Err(e) => vec![Violation::event(
             "sdcard",
             format!("SD CARD VIOLATION: enumeration failure (possible tampering): {e}"),
-        )),
+        )],
     }
 }
 
-/// The Thunderbolt part of `detect_violations_with`, with the enumeration passed
-/// in so a test can point it at a fake sysfs root.
+/// The Thunderbolt check, with the enumeration passed in so a test can point
+/// it at a fake sysfs root. Returns every change `changes` lists, in its
+/// order, or the enumeration failure as the one violation.
 fn check_thunderbolt_with(
     enumerate: impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
     cfg: &config::Config,
     bl: &Baselines,
     allowed: &HashSet<DeviceRef>,
-) -> Option<Violation> {
+) -> Vec<Violation> {
     if !cfg.general.watch_thunderbolt {
-        return None;
+        return Vec::new();
     }
-    let tb_base = bl.thunderbolt.as_ref()?;
+    let Some(tb_base) = bl.thunderbolt.as_ref() else {
+        return Vec::new();
+    };
     match enumerate() {
-        Ok(current) => {
-            let change =
-                current.detect_changes(tb_base, &build_thunderbolt_whitelist(cfg, allowed))?;
-            let appeared = matches!(change, ThunderboltChange::Added(_));
-            let id = change.device_id().clone();
-            let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
-            Some(Violation::device(
-                format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
-                DeviceRef::Thunderbolt(id),
-                name,
-                appeared,
-            ))
-        }
-        Err(e) => Some(Violation::event(
+        Ok(current) => current
+            .changes(tb_base, &build_thunderbolt_whitelist(cfg, allowed))
+            .into_iter()
+            .map(|change| {
+                let appeared = matches!(change, ThunderboltChange::Added(_));
+                let id = change.device_id().clone();
+                let name = bl.names.thunderbolt.get(&id.unique_id).cloned();
+                Violation::device(
+                    format!("THUNDERBOLT VIOLATION: {change}{}", shown(&name)),
+                    DeviceRef::Thunderbolt(id),
+                    name,
+                    appeared,
+                )
+            })
+            .collect(),
+        Err(e) => vec![Violation::event(
             "thunderbolt",
             format!("THUNDERBOLT VIOLATION: enumeration failure (possible tampering): {e}"),
-        )),
+        )],
     }
 }
 
@@ -2475,95 +2540,119 @@ fn buses_to_capture(g: &config::GeneralConfig, bl: &Baselines, only_missing: boo
     }
 }
 
-/// Check for PCI add/remove violations, carrying the selector of the device
-/// behind one so `pair` and `allow_last` have something to act on. A
-/// removal keeps no identity: there is nothing plugged in to allow. Enumeration
-/// failure is logged rather than treated as a kill, since the FreeBSD backend
-/// shells out to pciconf. The enumeration is passed in so a test can change
-/// what the bus holds.
+/// Check for PCI add/remove violations, every change `changes` lists, in its
+/// order, each carrying the selector of the device behind it so `pair` and
+/// `allow_last` have something to act on. A removal keeps no identity: there
+/// is nothing plugged in to allow. Enumeration failure is logged rather than
+/// treated as a kill, since the FreeBSD backend shells out to pciconf. The
+/// enumeration is passed in so a test can change what the bus holds.
 fn check_pci_violation_with(
     enumerate: impl FnOnce(&[String], &HashSet<String>) -> Result<pci::PciSnapshot, Error>,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     now: BootInstant,
-) -> Option<Violation> {
+) -> Vec<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_pci {
-        return None;
+        return Vec::new();
     }
 
     let bl = baselines.read().unwrap();
-    let baseline = bl.pci.as_ref()?;
+    let Some(baseline) = bl.pci.as_ref() else {
+        return Vec::new();
+    };
 
     let (ignore, exact) = pci_ignore(&cfg, &allowed_ids(daemon_state, now));
     let current = match enumerate(&ignore, &exact) {
         Ok(c) => c,
         Err(e) => {
             warn!("PCI enumeration failed: {e}");
-            return None;
+            return Vec::new();
         }
     };
 
-    let change = current.detect_changes(baseline)?;
+    let changes = current.changes(baseline);
     drop(bl);
-
-    if cfg.pci.policy == PciPolicy::Monitor {
-        info!("PCI change: {change} (monitor mode, no action)");
-        baselines.write().unwrap().pci = Some(current);
-        return None;
+    if changes.is_empty() {
+        return Vec::new();
     }
 
-    let description = format!("PCI VIOLATION: {change}");
-    Some(match change {
-        pci::PciChange::Added(selector) => {
-            Violation::device(description, DeviceRef::Pci(selector), None, true)
+    if cfg.pci.policy == PciPolicy::Monitor {
+        for change in &changes {
+            info!("PCI change: {change} (monitor mode, no action)");
         }
-        pci::PciChange::Removed(_) => Violation::event("pci", description),
-    })
+        baselines.write().unwrap().pci = Some(current);
+        return Vec::new();
+    }
+
+    changes
+        .into_iter()
+        .map(|change| {
+            let description = format!("PCI VIOLATION: {change}");
+            match change {
+                pci::PciChange::Added(selector) => {
+                    Violation::device(description, DeviceRef::Pci(selector), None, true)
+                }
+                pci::PciChange::Removed(_) => Violation::event("pci", description),
+            }
+        })
+        .collect()
 }
 
 /// Check for display changes by comparing the current snapshot against the
-/// baseline. Reports the first difference: a connector appearing or
-/// disappearing, connecting or disconnecting, or a different monitor on the
-/// same connector. Carries the monitor's EDID identity when the change names
-/// one, so `pair` and `allow_last` can allow that monitor and not the port it
-/// happens to sit in. The display read is passed in so a test can change what
-/// the connectors hold.
+/// baseline. Reports every difference `changes` lists, in its order: a
+/// connector appearing or disappearing, connecting or disconnecting, or a
+/// different monitor on the same connector. Each carries the monitor's EDID
+/// identity when the change names one, so `pair` and `allow_last` can allow
+/// that monitor and not the port it happens to sit in. The display read is
+/// passed in so a test can change what the connectors hold.
 fn check_display_violation_with(
     read_display: impl FnOnce(&[String]) -> display::DisplaySnapshot,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
     now: BootInstant,
-) -> Option<Violation> {
+) -> Vec<Violation> {
     let cfg = config_arc.read().unwrap();
     if !cfg.general.watch_display {
-        return None;
+        return Vec::new();
     }
 
-    let baseline = baselines.read().unwrap().display.clone()?;
+    let Some(baseline) = baselines.read().unwrap().display.clone() else {
+        return Vec::new();
+    };
     let allowed = allowed_ids(daemon_state, now);
     // Both sides are blanked, so an allowed monitor cancels out wherever it is
     // plugged in. The blanked snapshot is never stored, so a revoke takes
     // effect on the next poll with nothing to undo.
     let current = hide_allowed_displays(&read_display(&cfg.display.ignore), &allowed);
-    let change = current.detect_changes(&hide_allowed_displays(&baseline, &allowed))?;
-
-    if cfg.display.policy == DisplayPolicy::Monitor {
-        info!("display change: {change} (monitor mode, no action)");
-        baselines.write().unwrap().display = Some(current);
-        return None;
+    let changes = current.changes(&hide_allowed_displays(&baseline, &allowed));
+    if changes.is_empty() {
+        return Vec::new();
     }
 
-    let description = format!("DISPLAY VIOLATION: {change}");
-    Some(match display_identity(&change, &current) {
-        Some(id) => {
-            let name = Some(id.name.clone()).filter(|n| !n.is_empty());
-            Violation::device(description, DeviceRef::Display(id), name, true)
+    if cfg.display.policy == DisplayPolicy::Monitor {
+        for change in &changes {
+            info!("display change: {change} (monitor mode, no action)");
         }
-        None => Violation::event("display", description),
-    })
+        baselines.write().unwrap().display = Some(current);
+        return Vec::new();
+    }
+
+    changes
+        .into_iter()
+        .map(|change| {
+            let description = format!("DISPLAY VIOLATION: {change}");
+            match display_identity(&change, &current) {
+                Some(id) => {
+                    let name = Some(id.name.clone()).filter(|n| !n.is_empty());
+                    Violation::device(description, DeviceRef::Display(id), name, true)
+                }
+                None => Violation::event("display", description),
+            }
+        })
+        .collect()
 }
 
 /// The monitor a display change names, when it names one. A replacement
@@ -3070,15 +3159,14 @@ struct PollKill {
     dry_run: bool,
 }
 
-/// Record a violation in the history and decide whether the poll kills for
-/// it. A kill in the start record runs for real whatever the config says
-/// now, so that no record stays behind while the daemon patrols.
+/// Decide whether the poll kills for a violation. A kill in the start record
+/// runs for real whatever the config says now, so that no record stays
+/// behind while the daemon patrols.
 fn poll_kill(
     state: &Arc<Mutex<DaemonState>>,
     violation: Violation,
     config: &config::Config,
 ) -> Option<PollKill> {
-    state.lock().unwrap().record_violation(violation.clone());
     if !handle_violation(state, &violation, config) {
         return None;
     }
@@ -3105,8 +3193,11 @@ fn poll_kill(
 /// A violation the pass before handled in the same mode and dry run setting
 /// is a repeat. In learn mode and in a dry run a repeat is not logged,
 /// counted or simulated again, and this returns false. A real kill is never
-/// held back. A kill from a relay peer is never a repeat and leaves the
-/// violations the last pass handled as they are.
+/// held back. Every violation but a relay kill joins the violations of this
+/// pass, under the same lock as the decision, and `finish_pass` puts them in
+/// the history when the pass ends. A kill from a relay peer is never a
+/// repeat, goes into the history here and leaves the violations the last
+/// pass handled as they are.
 fn handle_violation(
     state: &Arc<Mutex<DaemonState>>,
     violation: &Violation,
@@ -3121,7 +3212,10 @@ fn handle_violation(
     };
     // A recorded kill is real whatever the config says.
     let dry_run = config.general.dry_run && st.recorded_kill().is_none();
-    let repeat = bus != "relay" && {
+    let repeat = if bus == "relay" {
+        st.record_violation(violation.clone());
+        false
+    } else {
         let found = HandledViolation {
             bus,
             id: violation.id.clone(),
@@ -3129,7 +3223,9 @@ fn handle_violation(
             mode,
             dry_run,
         };
-        remember_handled(&mut st.last_pass, vec![found])[0]
+        let repeat = is_repeat(&st.last_pass, &found);
+        st.this_pass.push((violation.clone(), found));
+        repeat
     };
     match mode {
         DaemonMode::Enforce => {
@@ -3159,17 +3255,13 @@ fn handle_violation(
     }
 }
 
-/// Put `found`, the violations this pass handles in its order, in place of
-/// `last`, those the pass before handled, and tell for each whether it is a
-/// repeat: whether `last` holds it in the same mode and dry run setting. An
-/// empty `found` is a pass that found nothing, which forgets.
+/// Whether `found` is a repeat: whether `last`, the violations the pass
+/// before handled, holds it in the same mode and dry run setting.
 ///
 /// Pure, like `poll_action`, so the rule is testable without a running
 /// daemon.
-fn remember_handled(last: &mut Vec<HandledViolation>, found: Vec<HandledViolation>) -> Vec<bool> {
-    let repeats = found.iter().map(|f| last.contains(f)).collect();
-    *last = found;
-    repeats
+fn is_repeat(last: &[HandledViolation], found: &HandledViolation) -> bool {
+    last.contains(found)
 }
 
 /// USB product names keyed by (vendor id, product id), the shape
@@ -8047,7 +8139,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_violation_that_stays_is_new_once_and_again_after_it_has_gone() {
+    fn test_a_violation_is_a_repeat_only_with_the_same_bus_device_text_mode_and_dry_run() {
         let found = || HandledViolation {
             bus: "pci",
             id: Some(DeviceRef::Pci("0000:01:00.0".to_string())),
@@ -8055,15 +8147,9 @@ mod tests {
             mode: DaemonMode::Learn,
             dry_run: false,
         };
-        let mut last = Vec::new();
 
-        assert_eq!(remember_handled(&mut last, vec![found()]), [false], "first");
-        assert_eq!(remember_handled(&mut last, vec![found()]), [true], "second");
-        assert_eq!(remember_handled(&mut last, vec![found()]), [true], "third");
-        assert!(remember_handled(&mut last, Vec::new()).is_empty());
-        assert!(last.is_empty(), "a pass without a violation forgets");
-        assert_eq!(remember_handled(&mut last, vec![found()]), [false], "back");
-
+        assert!(!is_repeat(&[], &found()), "an empty last pass");
+        assert!(is_repeat(&[found()], &found()));
         for other in [
             HandledViolation {
                 id: Some(DeviceRef::Pci("0000:02:00.0".to_string())),
@@ -8086,55 +8172,107 @@ mod tests {
                 ..found()
             },
         ] {
-            let mut last = vec![found()];
-            let repeats = remember_handled(&mut last, vec![other.clone()]);
-            assert_eq!(repeats, [false], "{other:?}");
-            assert_eq!(last, [other], "the new one is remembered");
+            assert!(!is_repeat(&[found()], &other), "{other:?}");
+            assert!(is_repeat(&[other.clone(), found()], &found()), "{other:?}");
         }
+    }
+
+    /// One pass that handles `violations` in their order, as `poll_once`
+    /// does: each through `handle_violation`, then `finish_pass`. Returns
+    /// whether each kills.
+    fn handle_pass(
+        state: &Arc<Mutex<DaemonState>>,
+        violations: &[Violation],
+        config: &config::Config,
+    ) -> Vec<bool> {
+        let kills = violations
+            .iter()
+            .map(|v| handle_violation(state, v, config))
+            .collect();
+        state.lock().unwrap().finish_pass(Vec::new());
+        kills
+    }
+
+    /// `handle_violation` in a pass of its own. A kill from a relay peer is
+    /// no part of a pass, so nothing finishes one after it.
+    fn handle_alone(
+        state: &Arc<Mutex<DaemonState>>,
+        violation: &Violation,
+        config: &config::Config,
+    ) -> bool {
+        let kills = handle_violation(state, violation, config);
+        if violation.bus != "relay" {
+            state.lock().unwrap().finish_pass(Vec::new());
+        }
+        kills
+    }
+
+    /// The violations the last pass handled, as bus and text.
+    fn last_pass_of(state: &Arc<Mutex<DaemonState>>) -> Vec<(&'static str, String)> {
+        let st = state.lock().unwrap();
+        st.last_pass
+            .iter()
+            .map(|h| (h.bus, h.description.clone()))
+            .collect()
     }
 
     #[test]
     fn test_each_violation_of_a_pass_is_a_repeat_only_while_it_stays() {
-        let first = HandledViolation {
-            bus: "usb",
-            id: Some(DeviceRef::Usb(usb_id("0781", "5583"))),
-            description: "USB VIOLATION: 0781:5583".to_string(),
-            mode: DaemonMode::Learn,
-            dry_run: false,
+        let cfg = config::Config::default();
+        let stick = Violation::device(
+            "USB VIOLATION: 0781:5583".to_string(),
+            DeviceRef::Usb(usb_id("0781", "5583")),
+            None,
+            true,
+        );
+        let card = Violation::device(
+            "PCI VIOLATION: new".to_string(),
+            DeviceRef::Pci("0000:01:00.0".to_string()),
+            None,
+            true,
+        );
+        let both = || vec![stick.clone(), card.clone()];
+        let pair = || {
+            vec![
+                ("usb", stick.description.clone()),
+                ("pci", card.description.clone()),
+            ]
         };
-        let second = HandledViolation {
-            bus: "pci",
-            id: Some(DeviceRef::Pci("0000:01:00.0".to_string())),
-            description: "PCI VIOLATION: new".to_string(),
-            ..first.clone()
-        };
-        let both = || vec![first.clone(), second.clone()];
-        let mut last = both();
+        let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
+        let logged = || state.lock().unwrap().violations_logged;
 
-        assert_eq!(remember_handled(&mut last, both()), [true, true]);
-        assert_eq!(last, both(), "in the order of the pass");
+        handle_pass(&state, &both(), &cfg);
+        assert_eq!(logged(), 2, "both are new");
+        assert_eq!(last_pass_of(&state), pair(), "in the order of the pass");
 
-        assert_eq!(remember_handled(&mut last, vec![second.clone()]), [true]);
+        handle_pass(&state, &both(), &cfg);
+        assert_eq!(logged(), 2, "both stand");
+        assert_eq!(last_pass_of(&state), pair());
+
+        handle_pass(&state, std::slice::from_ref(&card), &cfg);
+        assert_eq!(logged(), 2, "the one that stays is a repeat");
         assert_eq!(
-            last,
-            std::slice::from_ref(&second),
+            last_pass_of(&state),
+            [("pci", card.description.clone())],
             "the one that is gone drops out"
         );
 
-        assert_eq!(remember_handled(&mut last, both()), [false, true]);
-        assert_eq!(last, both(), "the one that came back is new");
+        handle_pass(&state, &both(), &cfg);
+        assert_eq!(logged(), 3, "the one that came back is new");
+        assert_eq!(last_pass_of(&state), pair());
 
-        for (mode, dry_run) in [(DaemonMode::Enforce, false), (DaemonMode::Learn, true)] {
-            let other = || HandledViolation {
-                mode,
-                dry_run,
-                ..first.clone()
-            };
-            let mut last = both();
-            let repeats = remember_handled(&mut last, vec![other(), second.clone()]);
-            assert_eq!(repeats, [false, true], "mode={mode:?} dry_run={dry_run}");
-            assert_eq!(last, [other(), second.clone()]);
-        }
+        handle_pass(&state, &[], &cfg);
+        assert!(
+            last_pass_of(&state).is_empty(),
+            "a pass without a violation forgets"
+        );
+        handle_pass(&state, &both(), &cfg);
+        assert_eq!(logged(), 5, "both are new again");
+
+        let mut dry_run = cfg.clone();
+        dry_run.general.dry_run = true;
+        handle_pass(&state, &both(), &dry_run);
+        assert_eq!(logged(), 7, "a dry run is a different setting");
     }
 
     /// A relay kill is never a repeat and leaves the list of the last pass
@@ -8162,14 +8300,8 @@ mod tests {
         let pass = vec![handled(&stick), handled(&lid)];
         state.lock().unwrap().last_pass = pass.clone();
 
-        assert!(
-            handle_violation(&state, &relay, &dry_run),
-            "first relay kill"
-        );
-        assert!(
-            handle_violation(&state, &relay, &dry_run),
-            "second relay kill"
-        );
+        assert!(handle_alone(&state, &relay, &dry_run), "first relay kill");
+        assert!(handle_alone(&state, &relay, &dry_run), "second relay kill");
         assert_eq!(state.lock().unwrap().last_pass, pass);
     }
 
@@ -8194,11 +8326,11 @@ mod tests {
             cfg.general.dry_run = dry_run;
             let state = Arc::new(Mutex::new(DaemonState::new_for_test(mode)));
             if repeat {
-                handle_violation(&state, &violation, &cfg);
+                handle_alone(&state, &violation, &cfg);
             }
             let logged = state.lock().unwrap().violations_logged;
 
-            assert_eq!(handle_violation(&state, &violation, &cfg), kills, "{case}");
+            assert_eq!(handle_alone(&state, &violation, &cfg), kills, "{case}");
             assert_eq!(
                 state.lock().unwrap().violations_logged - logged,
                 u64::from(mode == DaemonMode::Learn && !repeat),
@@ -8214,9 +8346,9 @@ mod tests {
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
         let violation = Violation::event("lid", "LID VIOLATION: closed".to_string());
 
-        assert!(!handle_violation(&state, &violation, &cfg));
+        assert!(!handle_alone(&state, &violation, &cfg));
         state.lock().unwrap().mode = DaemonMode::Enforce;
-        assert!(handle_violation(&state, &violation, &cfg));
+        assert!(handle_alone(&state, &violation, &cfg));
     }
 
     #[test]
@@ -8225,15 +8357,15 @@ mod tests {
         let mut cfg = config::Config::default();
         cfg.general.dry_run = true;
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
-        assert!(!handle_violation(&state, &violation, &cfg));
+        assert!(!handle_alone(&state, &violation, &cfg));
         state.lock().unwrap().mode = DaemonMode::Enforce;
-        assert!(handle_violation(&state, &violation, &cfg));
+        assert!(handle_alone(&state, &violation, &cfg));
 
         let mut cfg = config::Config::default();
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
-        handle_violation(&state, &violation, &cfg);
+        handle_alone(&state, &violation, &cfg);
         cfg.general.dry_run = true;
-        handle_violation(&state, &violation, &cfg);
+        handle_alone(&state, &violation, &cfg);
         assert_eq!(state.lock().unwrap().violations_logged, 2);
     }
 
@@ -8250,16 +8382,16 @@ mod tests {
         leave_kill(dir.path(), BootInstant::now(), "usb");
         let state = state_in(dir.path(), uid, DaemonMode::Enforce);
         assert!(state.lock().unwrap().recorded_kill().is_some());
-        assert!(handle_violation(&state, &violation, &cfg), "first poll");
-        assert!(handle_violation(&state, &violation, &cfg), "second poll");
+        assert!(handle_alone(&state, &violation, &cfg), "first poll");
+        assert!(handle_alone(&state, &violation, &cfg), "second poll");
 
         let (dir, uid) = kill_dir();
         let state = state_in(dir.path(), uid, DaemonMode::Learn);
-        handle_violation(&state, &violation, &cfg);
+        handle_alone(&state, &violation, &cfg);
         let mut st = state.lock().unwrap();
         st.persist.record_kill(BootInstant::now(), "usb").unwrap();
         drop(st);
-        handle_violation(&state, &violation, &cfg);
+        handle_alone(&state, &violation, &cfg);
         assert_eq!(state.lock().unwrap().violations_logged, 2);
     }
 
@@ -8274,15 +8406,15 @@ mod tests {
         dry_run.general.dry_run = true;
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Enforce)));
 
-        assert!(handle_violation(&state, &local, &dry_run));
-        assert!(handle_violation(&state, &relay, &dry_run));
-        assert!(handle_violation(&state, &relay, &dry_run));
-        let handled = handle_violation(&state, &local, &dry_run);
+        assert!(handle_alone(&state, &local, &dry_run));
+        assert!(handle_alone(&state, &relay, &dry_run));
+        assert!(handle_alone(&state, &relay, &dry_run));
+        let handled = handle_alone(&state, &local, &dry_run);
         assert!(!handled, "the relay kills changed nothing remembered");
 
         let state = Arc::new(Mutex::new(DaemonState::new_for_test(DaemonMode::Learn)));
-        assert!(handle_violation(&state, &relay, &dry_run));
-        assert!(handle_violation(&state, &relay, &dry_run));
+        assert!(handle_alone(&state, &relay, &dry_run));
+        assert!(handle_alone(&state, &relay, &dry_run));
         assert_eq!(state.lock().unwrap().violations_logged, 0);
     }
 
@@ -8361,7 +8493,7 @@ mod tests {
         let nothing_allowed = HashSet::new();
 
         assert!(
-            check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed).is_none(),
+            check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed).is_empty(),
             "still no bus, so nothing changed"
         );
 
@@ -8370,6 +8502,8 @@ mod tests {
         std::fs::write(dock.join("unique_id"), "dock-0001\n").unwrap();
 
         let violation = check_thunderbolt_with(enumerate, &cfg, &bl, &nothing_allowed)
+            .into_iter()
+            .next()
             .expect("a device on a bus that appeared after the baseline is a violation");
         assert!(
             violation.description.starts_with("THUNDERBOLT VIOLATION"),
@@ -8645,13 +8779,15 @@ mod tests {
         std::fs::remove_dir_all(&devices).unwrap();
 
         let violation = check_thunderbolt_with(enumerate, &cfg, &with_dock, &nothing_allowed)
+            .into_iter()
+            .next()
             .expect("the dock in the baseline is gone");
         assert!(!violation.appeared, "a removal, not an enumeration failure");
         assert_eq!(
             violation.id,
             Some(DeviceRef::Thunderbolt(tb_id("dock-0001")))
         );
-        assert!(check_thunderbolt_with(enumerate, &cfg, &empty, &nothing_allowed).is_none());
+        assert!(check_thunderbolt_with(enumerate, &cfg, &empty, &nothing_allowed).is_empty());
     }
 
     /// The SD card counterpart of the late Thunderbolt bus: no MMC bus at
@@ -8686,7 +8822,7 @@ mod tests {
                 &bl,
                 &nothing_allowed
             )
-            .is_none(),
+            .is_empty(),
             "still no bus, so nothing changed"
         );
 
@@ -8696,6 +8832,8 @@ mod tests {
             &bl,
             &nothing_allowed,
         )
+        .into_iter()
+        .next()
         .expect("a card on a bus that appeared after the baseline is a violation");
         assert!(
             violation.description.starts_with("SD CARD VIOLATION"),
@@ -8742,8 +8880,7 @@ mod tests {
         );
     }
 
-    /// The display check as the daemon filled it before `DeviceReaders`
-    /// carried the display read: on this host's real capture.
+    /// The first violation of the display check on this host's real capture.
     fn check_display_violation(
         config_arc: &Arc<RwLock<config::Config>>,
         baselines: &Arc<RwLock<Baselines>>,
@@ -8757,6 +8894,8 @@ mod tests {
             daemon_state,
             now,
         )
+        .into_iter()
+        .next()
     }
 
     /// `check_display_violation` end to end in enforce (Kill) mode. The
@@ -10579,11 +10718,16 @@ mod tests {
             )
         };
 
-        assert!(check(&["0x0000aaaa", "0x0000bbbb"]).is_none(), "allowed");
+        assert!(check(&["0x0000aaaa", "0x0000bbbb"]).is_empty(), "allowed");
         let added = check(&["0x0000aaaa", "0x0000bbbb", "0x0000cccc"])
+            .into_iter()
+            .next()
             .expect("a card plugged in meanwhile is a violation");
         assert_eq!(added.id, Some(DeviceRef::SdCard(sd_id("0x0000cccc"))));
-        let removed = check(&["0x0000bbbb"]).expect("a card pulled meanwhile too");
+        let removed = check(&["0x0000bbbb"])
+            .into_iter()
+            .next()
+            .expect("a card pulled meanwhile too");
         assert_eq!(removed.id, Some(DeviceRef::SdCard(sd_id("0x0000aaaa"))));
     }
 
@@ -10646,6 +10790,8 @@ mod tests {
 
         let current = SdCardSnapshot::from_set([kept, allowed_card.clone()].into());
         let revoked = check_sdcard_with(|| Ok(current), &cfg, &bl, &HashSet::new())
+            .into_iter()
+            .next()
             .expect("the card is a violation once its allowance is revoked");
         assert_eq!(revoked.id, Some(DeviceRef::SdCard(allowed_card)));
     }
@@ -12538,6 +12684,11 @@ mod tests {
 
     type ReadLog = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
 
+    /// What the network, PCI and display readers were handed, in the order of
+    /// their reads: the name of each list and the list, the exact PCI
+    /// selectors sorted.
+    type ArgLog = std::rc::Rc<std::cell::RefCell<Vec<(&'static str, Vec<String>)>>>;
+
     /// The reads of one recording pass in their order, its kill calls, and the
     /// state after it.
     type RecordedPass = (
@@ -12614,12 +12765,18 @@ mod tests {
 
     /// Readers that write the name of their read into the log and return the
     /// readings handed in. The two capture reads log too, so a pass that
-    /// takes a baseline shows it.
-    fn recording_readers(readings: PassReadings) -> (ReadLog, DeviceReaders) {
+    /// takes a baseline shows it. The network, PCI and display readers also
+    /// write what they were handed into a log of their own.
+    fn recording_readers(readings: PassReadings) -> (ReadLog, ArgLog, DeviceReaders) {
         let log: ReadLog = Default::default();
+        let args: ArgLog = Default::default();
         let logged = |name: &'static str| {
             let log = log.clone();
             move || log.borrow_mut().push(name)
+        };
+        let handed = |name: &'static str| {
+            let args = args.clone();
+            move |list: Vec<String>| args.borrow_mut().push((name, list))
         };
         let (r, note) = (readings.clone(), logged("capture usb"));
         let capture_usb = Box::new(move || {
@@ -12656,19 +12813,26 @@ mod tests {
             note();
             r.session_locked
         });
-        let (r, note) = (readings.clone(), logged("network"));
-        let enumerate_network = Box::new(move |_: &[String]| {
+        let (r, note, hand) = (readings.clone(), logged("network"), handed("interfaces"));
+        let enumerate_network = Box::new(move |interfaces: &[String]| {
             note();
+            hand(interfaces.to_vec());
             r.network.clone()
         });
         let (r, note) = (readings.clone(), logged("pci"));
-        let enumerate_pci = Box::new(move |_: &[String], _: &HashSet<String>| {
+        let (hand_ignore, hand_exact) = (handed("pci ignore"), handed("pci exact"));
+        let enumerate_pci = Box::new(move |ignore: &[String], exact: &HashSet<String>| {
             note();
+            hand_ignore(ignore.to_vec());
+            let mut exact: Vec<String> = exact.iter().cloned().collect();
+            exact.sort();
+            hand_exact(exact);
             Ok(r.pci.clone())
         });
-        let (r, note) = (readings, logged("display"));
-        let display_snapshot = Box::new(move |_: &[String]| {
+        let (r, note, hand) = (readings, logged("display"), handed("display ignore"));
+        let display_snapshot = Box::new(move |ignore: &[String]| {
             note();
+            hand(ignore.to_vec());
             r.display.clone()
         });
         let readers = DeviceReaders {
@@ -12683,7 +12847,7 @@ mod tests {
             enumerate_pci,
             display_snapshot,
         };
-        (log, readers)
+        (log, args, readers)
     }
 
     /// All eight checks on, each with a baseline, so the baseline step of a
@@ -12752,7 +12916,7 @@ mod tests {
                 other => unreachable!("no bus {other}"),
             }
         }
-        let (log, readers) = recording_readers(readings);
+        let (log, _, readers) = recording_readers(readings);
         let (kills, kill_fn) = recording_kill();
         let notify = no_notify();
         let wake = PollWake::default();
@@ -12786,9 +12950,13 @@ mod tests {
         reads
     }
 
-    // Enforce mode kills on the first violation, after the same reads as
-    // before and no later. Task 1 of the poll design pinned these rows; no
-    // later task of that design edits them.
+    // Enforce mode kills on the first violation, after the reads these rows
+    // list and no later. Task 1 of the poll design pinned the four rows below,
+    // and with them the reads that the helpers they rest on log: `PASS_BUSES`,
+    // `reads_up_to`, `readings_with_changes`, `all_buses_fixture`,
+    // `recording_readers` and `recording_pass`. A later task of that design
+    // may add rows here and change those helpers, but neither the four rows
+    // nor the reads the helpers log.
 
     #[test]
     fn test_an_enforce_pass_reads_up_to_the_first_bus_with_a_change_and_kills_once() {
@@ -12876,11 +13044,242 @@ mod tests {
         }
     }
 
-    // Learn mode and a dry run read as far as enforce mode while the checks
-    // stop at the first violation.
+    /// One pass at now over `fixture`, a fixture of `all_buses_fixture`, with
+    /// `readers`. Returns the kill calls of the pass.
+    fn pass_on(fixture: &UsbPassFixture, readers: &DeviceReaders) -> Vec<(String, bool)> {
+        let (config, baselines, state) = fixture;
+        let (kills, kill_fn) = recording_kill();
+        let mut inhibitor = None;
+        run_poll_pass(
+            BootInstant::now(),
+            config,
+            baselines,
+            state,
+            readers,
+            &kill_fn,
+            &mut inhibitor,
+            &PollWake::default(),
+            &no_notify(),
+        );
+        kills.lock().unwrap().clone()
+    }
+
+    /// The history, newest first, as the device of each entry and its text.
+    fn history_of(state: &Arc<Mutex<DaemonState>>) -> Vec<(Option<DeviceRef>, String)> {
+        let st = state.lock().unwrap();
+        st.violations()
+            .map(|(_, v)| (v.id.clone(), v.description.clone()))
+            .collect()
+    }
+
+    /// `count` USB devices, one of each, with IDs that sort in the order they
+    /// are numbered in.
+    fn usb_devices(count: usize) -> DeviceSnapshot {
+        let ids: Vec<_> = (1..=count)
+            .map(|i| usb_id("0781", &format!("{i:04}")))
+            .collect();
+        snapshot_of(&ids.iter().map(|id| (id, 1)).collect::<Vec<_>>())
+    }
+
+    /// Opens a pairing window of a minute on `state`.
+    fn open_pairing(state: &Arc<Mutex<DaemonState>>) {
+        state.lock().unwrap().pairing = Some(daemon_state::PairingWindow {
+            until: BootInstant::now()
+                .checked_add(Duration::from_secs(60))
+                .unwrap(),
+            ttl: None,
+        });
+    }
 
     #[test]
-    fn test_a_learn_mode_pass_reads_up_to_the_first_bus_with_a_change() {
+    fn test_an_enforce_pass_with_two_new_usb_devices_reads_up_to_usb_and_kills_once() {
+        let (stick, phone) = (usb_id("0781", "5583"), usb_id("18d1", "4ee7"));
+        let mut readings = readings_with_changes(&[1, 6]);
+        readings.usb = snapshot_of(&[(&phone, 1), (&stick, 1)]);
+        let (reads, kills, state) = recording_pass(
+            BootInstant::now(),
+            DaemonMode::Enforce,
+            false,
+            None,
+            readings,
+        );
+
+        assert_eq!(reads, reads_up_to(1));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(!kills[0].1, "not a dry run");
+        assert_eq!(
+            history_of(&state),
+            [(Some(DeviceRef::Usb(stick)), kills[0].0.clone())],
+            "one entry, for the first by ID"
+        );
+    }
+
+    #[test]
+    fn test_an_enforce_pass_with_two_new_pci_devices_reads_up_to_pci_and_kills_once() {
+        let mut readings = readings_with_changes(&[7, 8]);
+        readings.pci = pci_of(&["0000:00:02.0", "0000:04:00.0", "0000:03:00.0"]);
+        let (reads, kills, state) = recording_pass(
+            BootInstant::now(),
+            DaemonMode::Enforce,
+            false,
+            None,
+            readings,
+        );
+
+        assert_eq!(reads, reads_up_to(7));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(!kills[0].1, "not a dry run");
+        assert_eq!(
+            history_of(&state),
+            [(
+                Some(DeviceRef::Pci("0000:03:00.0".to_string())),
+                kills[0].0.clone()
+            )],
+            "one entry, for the first by selector"
+        );
+    }
+
+    #[test]
+    fn test_an_enforce_pass_kills_for_a_removal_before_a_pairing_window_sees_a_new_device() {
+        let stick = usb_id("0781", "5583");
+        let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+        fixture.1.write().unwrap().usb = Some(snapshot_of(&[(&stick, 1)]));
+        open_pairing(&fixture.2);
+        let (log, _, readers) = recording_readers(readings_with_changes(&[2]));
+
+        let kills = pass_on(&fixture, &readers);
+
+        assert_eq!(*log.borrow(), reads_up_to(1));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(
+            kills[0].0.starts_with("USB VIOLATION: device removed"),
+            "{}",
+            kills[0].0
+        );
+        assert!(!kills[0].1, "not a dry run");
+        let st = fixture.2.lock().unwrap();
+        assert!(st.pairing.is_some(), "the window is still open");
+        assert!(st.allowances.is_empty(), "nothing was admitted");
+    }
+
+    #[test]
+    fn test_a_pairing_window_admits_the_first_of_two_new_devices_and_the_second_kills() {
+        let (stick, phone) = (usb_id("0781", "5583"), usb_id("18d1", "4ee7"));
+        let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+        open_pairing(&fixture.2);
+        let mut readings = quiet_readings();
+        readings.usb = snapshot_of(&[(&stick, 1), (&phone, 1)]);
+        let (log, _, readers) = recording_readers(readings);
+
+        let kills = pass_on(&fixture, &readers);
+
+        assert_eq!(*log.borrow(), reads_up_to(1));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(kills[0].0.contains("18d1:4ee7"), "{}", kills[0].0);
+        assert!(!kills[0].1, "not a dry run");
+        let st = fixture.2.lock().unwrap();
+        assert!(st.pairing.is_none(), "the window closed");
+        let allowed: Vec<_> = st.allowances.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(allowed, [DeviceRef::Usb(stick)]);
+    }
+
+    #[test]
+    fn test_a_switch_to_enforce_in_the_middle_of_a_pass_kills_for_the_next_violation() {
+        let fixture = all_buses_fixture(DaemonMode::Learn, false);
+        let (log, _, mut readers) = recording_readers(readings_with_changes(&[1, 6]));
+        let state = Arc::clone(&fixture.2);
+        let read_lid = readers.read_lid;
+        readers.read_lid = Box::new(move || {
+            state.lock().unwrap().mode = DaemonMode::Enforce;
+            read_lid()
+        });
+
+        let kills = pass_on(&fixture, &readers);
+
+        assert_eq!(*log.borrow(), reads_up_to(6));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(kills[0].0.starts_with("LID VIOLATION"), "{}", kills[0].0);
+        assert!(!kills[0].1, "a real kill");
+        assert_eq!(
+            fixture.2.lock().unwrap().violations_logged,
+            1,
+            "the USB device was counted in learn mode"
+        );
+    }
+
+    #[test]
+    fn test_an_enforce_pass_hands_the_readers_the_lists_of_the_config() {
+        let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+        {
+            let mut cfg = fixture.0.write().unwrap();
+            cfg.network.interfaces = vec!["eth0".to_string()];
+            cfg.pci.ignore = vec!["0000:00:1f".to_string(), "0000:00:14.0".to_string()];
+            cfg.display.ignore = vec!["eDP-1".to_string()];
+        }
+        let (log, args, readers) = recording_readers(quiet_readings());
+
+        let kills = pass_on(&fixture, &readers);
+
+        assert!(kills.is_empty(), "{kills:?}");
+        assert_eq!(*log.borrow(), PASS_BUSES.to_vec());
+        let list = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            *args.borrow(),
+            [
+                ("interfaces", list(&["eth0"])),
+                ("pci ignore", list(&["0000:00:1f"])),
+                ("pci exact", list(&["0000:00:14.0"])),
+                ("display ignore", list(&["eDP-1"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_a_pci_check_without_a_baseline_reads_nothing() {
+        let (config, baselines, state) = all_buses_fixture(DaemonMode::Enforce, false);
+        baselines.write().unwrap().pci = None;
+        let found = check_pci_violation_with(
+            |_, _| panic!("no PCI baseline, so no PCI read"),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now(),
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn test_a_display_check_without_a_baseline_reads_nothing() {
+        let (config, baselines, state) = all_buses_fixture(DaemonMode::Enforce, false);
+        baselines.write().unwrap().display = None;
+        let found = check_display_violation_with(
+            |_| panic!("no display baseline, so no display read"),
+            &config,
+            &baselines,
+            &state,
+            BootInstant::now(),
+        );
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    // Learn mode and a dry run read every bus, whatever bus has a change.
+
+    /// The reads of a pass that reads every bus, with a change on each bus of
+    /// `PASS_BUSES` numbered in `changed`, counted from 1. Power asks for the
+    /// session lock only on a reading of battery.
+    fn reads_of_every_bus(changed: &[usize]) -> Vec<&'static str> {
+        let mut reads = Vec::new();
+        for (i, bus) in PASS_BUSES.into_iter().enumerate() {
+            reads.push(bus);
+            if bus == "power" && changed.contains(&(i + 1)) {
+                reads.push("session lock");
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn test_a_learn_mode_pass_reads_every_bus_whatever_bus_has_a_change() {
         let now = BootInstant::now();
         for k in 1..=PASS_BUSES.len() {
             let (reads, kills, state) = recording_pass(
@@ -12890,7 +13289,12 @@ mod tests {
                 None,
                 readings_with_changes(&[k]),
             );
-            assert_eq!(reads, reads_up_to(k), "a change on {}", PASS_BUSES[k - 1]);
+            assert_eq!(
+                reads,
+                reads_of_every_bus(&[k]),
+                "a change on {}",
+                PASS_BUSES[k - 1]
+            );
             assert!(
                 kills.is_empty(),
                 "a change on {}: {kills:?}",
@@ -12906,7 +13310,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_learn_mode_pass_with_two_changes_reads_up_to_the_first() {
+    fn test_a_learn_mode_pass_with_two_changes_reads_every_bus_and_logs_both() {
         let now = BootInstant::now();
         let (reads, kills, state) = recording_pass(
             now,
@@ -12915,9 +13319,9 @@ mod tests {
             None,
             readings_with_changes(&[3, 6]),
         );
-        assert_eq!(reads, reads_up_to(3));
+        assert_eq!(reads, reads_of_every_bus(&[3, 6]));
         assert!(kills.is_empty(), "{kills:?}");
-        assert_eq!(state.lock().unwrap().violations_logged, 1);
+        assert_eq!(state.lock().unwrap().violations_logged, 2);
     }
 
     #[test]
@@ -12931,7 +13335,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_dry_run_pass_reads_up_to_the_first_bus_with_a_change() {
+    fn test_a_dry_run_pass_reads_every_bus_whatever_bus_has_a_change() {
         let now = BootInstant::now();
         for k in 1..=PASS_BUSES.len() {
             let (reads, kills, _) = recording_pass(
@@ -12941,7 +13345,12 @@ mod tests {
                 None,
                 readings_with_changes(&[k]),
             );
-            assert_eq!(reads, reads_up_to(k), "a change on {}", PASS_BUSES[k - 1]);
+            assert_eq!(
+                reads,
+                reads_of_every_bus(&[k]),
+                "a change on {}",
+                PASS_BUSES[k - 1]
+            );
             assert_eq!(
                 kills.len(),
                 1,
@@ -12959,7 +13368,7 @@ mod tests {
     }
 
     #[test]
-    fn test_a_dry_run_pass_with_two_changes_reads_up_to_the_first() {
+    fn test_a_dry_run_pass_with_two_changes_reads_every_bus_and_simulates_one_kill() {
         let now = BootInstant::now();
         let (reads, kills, _) = recording_pass(
             now,
@@ -12968,7 +13377,7 @@ mod tests {
             None,
             readings_with_changes(&[3, 6]),
         );
-        assert_eq!(reads, reads_up_to(3));
+        assert_eq!(reads, reads_of_every_bus(&[3, 6]));
         assert_eq!(kills.len(), 1, "{kills:?}");
         assert!(
             kills[0].0.starts_with("SD CARD VIOLATION"),
@@ -12985,6 +13394,284 @@ mod tests {
             recording_pass(now, DaemonMode::Enforce, true, None, quiet_readings());
         assert_eq!(reads, PASS_BUSES.to_vec());
         assert!(kills.is_empty(), "{kills:?}");
+    }
+
+    #[test]
+    fn test_learn_mode_logs_each_change_once_and_keeps_them_in_the_order_of_the_pass() {
+        let fixture = all_buses_fixture(DaemonMode::Learn, false);
+        let (_, _, readers) = recording_readers(readings_with_changes(&[1, 4, 7]));
+
+        for pass in ["first", "second"] {
+            let kills = pass_on(&fixture, &readers);
+            assert!(kills.is_empty(), "{pass} pass: {kills:?}");
+            assert_eq!(
+                fixture.2.lock().unwrap().violations_logged,
+                3,
+                "{pass} pass"
+            );
+        }
+
+        let history = history_of(&fixture.2);
+        assert_eq!(history.len(), 3, "{history:?}");
+        for ((_, text), start) in
+            history
+                .iter()
+                .zip(["USB VIOLATION", "POWER VIOLATION", "PCI VIOLATION"])
+        {
+            assert!(text.starts_with(start), "{history:?}");
+        }
+    }
+
+    #[test]
+    fn test_two_usb_devices_that_stand_through_three_learn_passes_are_logged_once() {
+        let fixture = all_buses_fixture(DaemonMode::Learn, false);
+        let mut readings = quiet_readings();
+        readings.usb = usb_devices(2);
+        let (_, _, readers) = recording_readers(readings);
+
+        for _ in 0..3 {
+            assert!(pass_on(&fixture, &readers).is_empty());
+        }
+
+        assert_eq!(fixture.2.lock().unwrap().violations_logged, 2);
+        assert_eq!(history_of(&fixture.2).len(), 2);
+    }
+
+    #[test]
+    fn test_a_dry_run_simulates_one_kill_per_pass_that_finds_something_new() {
+        let fixture = all_buses_fixture(DaemonMode::Enforce, true);
+        let (_, _, readers) = recording_readers(readings_with_changes(&[1, 3, 7]));
+
+        let mut kills = pass_on(&fixture, &readers);
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(kills[0].0.starts_with("USB VIOLATION"), "{}", kills[0].0);
+        assert!(kills[0].1, "a dry run");
+
+        kills.extend(pass_on(&fixture, &readers));
+        assert_eq!(
+            kills.len(),
+            1,
+            "the second pass finds nothing new: {kills:?}"
+        );
+
+        let (_, _, readers) = recording_readers(readings_with_changes(&[1, 3, 7, 8]));
+        kills.extend(pass_on(&fixture, &readers));
+        assert_eq!(kills.len(), 2, "{kills:?}");
+        assert!(
+            kills[1].0.starts_with("DISPLAY VIOLATION"),
+            "{}",
+            kills[1].0
+        );
+        assert!(kills[1].1, "a dry run");
+        assert_eq!(history_of(&fixture.2).len(), 4);
+    }
+
+    #[test]
+    fn test_a_check_hands_over_eight_violations_and_counts_the_rest() {
+        let fixture = all_buses_fixture(DaemonMode::Learn, false);
+        let mut readings = quiet_readings();
+
+        readings.usb = usb_devices(9);
+        let (_, _, readers) = recording_readers(readings.clone());
+        assert!(pass_on(&fixture, &readers).is_empty());
+        {
+            let st = fixture.2.lock().unwrap();
+            assert_eq!(st.violations_logged, 8);
+            assert_eq!(st.last_pass.len(), 8);
+            assert_eq!(st.unlisted, [("usb", 1)]);
+        }
+
+        readings.usb = usb_devices(10);
+        let (_, _, readers) = recording_readers(readings);
+        assert!(pass_on(&fixture, &readers).is_empty());
+        let st = fixture.2.lock().unwrap();
+        assert_eq!(st.violations_logged, 8, "the first eight stand");
+        assert_eq!(st.unlisted, [("usb", 2)]);
+    }
+
+    #[test]
+    fn test_policy_monitor_takes_every_change_into_the_baseline_and_hands_over_nothing() {
+        let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+        {
+            let mut cfg = fixture.0.write().unwrap();
+            cfg.pci.policy = PciPolicy::Monitor;
+            cfg.display.policy = DisplayPolicy::Monitor;
+        }
+        let mut readings = readings_with_changes(&[8]);
+        readings.pci = pci_of(&["0000:03:00.0", "0000:04:00.0"]);
+        let (log, _, readers) = recording_readers(readings.clone());
+
+        let kills = pass_on(&fixture, &readers);
+
+        assert!(kills.is_empty(), "{kills:?}");
+        assert_eq!(*log.borrow(), PASS_BUSES.to_vec());
+        let bl = fixture.1.read().unwrap();
+        assert_eq!(
+            bl.pci,
+            Some(readings.pci),
+            "three changes, one new baseline"
+        );
+        assert_eq!(bl.display, Some(readings.display));
+        let st = fixture.2.lock().unwrap();
+        assert!(st.last_pass.is_empty(), "no violation was handled");
+        assert_eq!(st.violations().count(), 0);
+    }
+
+    /// A real kill writes no line between the decision and the kill function,
+    /// also when its bus has more changes than a check lists. The count is
+    /// kept all the same.
+    #[test]
+    fn test_a_real_kill_with_nine_new_devices_logs_nothing_before_the_kill_function() {
+        const NAME: &str =
+            "tests::test_a_real_kill_with_nine_new_devices_logs_nothing_before_the_kill_function";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let (config, baselines, state) = all_buses_fixture(DaemonMode::Enforce, false);
+            let mut readings = quiet_readings();
+            readings.usb = usb_devices(9);
+            let (_, _, readers) = recording_readers(readings);
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let kill_fn = {
+                let records = Arc::clone(&records);
+                let calls = Arc::clone(&calls);
+                move |_: &config::Config, reason: &str, dry_run: bool, _: kill::KillStart<'_>| {
+                    let logged: Vec<String> = records
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|r| r.message.clone())
+                        .collect();
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push((reason.to_string(), dry_run, logged));
+                }
+            };
+            let mut inhibitor = None;
+
+            run_poll_pass(
+                BootInstant::now(),
+                &config,
+                &baselines,
+                &state,
+                &readers,
+                &kill_fn,
+                &mut inhibitor,
+                &PollWake::default(),
+                &no_notify(),
+            );
+
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            let (reason, dry_run, logged) = &calls[0];
+            assert!(reason.starts_with("USB VIOLATION"), "{reason}");
+            assert!(!dry_run, "a real kill");
+            assert!(
+                logged.is_empty(),
+                "lines before the kill function: {logged:?}"
+            );
+            let records = records.lock().unwrap();
+            assert!(
+                !records.iter().any(|r| r.message.contains("not listed")),
+                "a pass that ends in a real kill logs no count line: {records:?}"
+            );
+            assert_eq!(state.lock().unwrap().unlisted, [("usb", 1)]);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// With policy `monitor` the PCI check logs each change of its list on a
+    /// line of its own.
+    #[test]
+    fn test_policy_monitor_logs_each_pci_change_on_a_line_of_its_own() {
+        const NAME: &str = "tests::test_policy_monitor_logs_each_pci_change_on_a_line_of_its_own";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let fixture = all_buses_fixture(DaemonMode::Enforce, false);
+            fixture.0.write().unwrap().pci.policy = PciPolicy::Monitor;
+            let mut readings = quiet_readings();
+            readings.pci = pci_of(&["0000:03:00.0", "0000:04:00.0"]);
+            let (_, _, readers) = recording_readers(readings.clone());
+
+            let kills = pass_on(&fixture, &readers);
+
+            assert!(kills.is_empty(), "{kills:?}");
+            let records = records.lock().unwrap();
+            let lines: Vec<_> = records
+                .iter()
+                .filter(|r| r.message.starts_with("PCI change:"))
+                .map(|r| r.message.as_str())
+                .collect();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            for selector in ["0000:00:02.0", "0000:03:00.0", "0000:04:00.0"] {
+                assert_eq!(
+                    lines.iter().filter(|l| l.contains(selector)).count(),
+                    1,
+                    "{selector}: {lines:?}"
+                );
+            }
+            assert_eq!(fixture.1.read().unwrap().pci, Some(readings.pci));
+            let st = fixture.2.lock().unwrap();
+            assert!(st.last_pass.is_empty(), "no violation was handled");
+            assert_eq!(st.violations().count(), 0);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
+    }
+
+    /// The count line says `change` for 1 and `changes` for more, and a
+    /// count that stays logs nothing.
+    #[test]
+    fn test_learn_mode_logs_the_count_of_changes_not_listed_when_it_changes() {
+        const NAME: &str =
+            "tests::test_learn_mode_logs_the_count_of_changes_not_listed_when_it_changes";
+        if child_dir(NAME).is_some() {
+            let records = install_recording_log(None);
+            let fixture = all_buses_fixture(DaemonMode::Learn, false);
+            let counted = || {
+                records
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.message.contains("not listed"))
+                    .map(|r| {
+                        assert_eq!(r.level, log::Level::Warn, "{}", r.message);
+                        r.message.clone()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            const ONE: &str = "USB: 1 more change not listed";
+            const TWO: &str = "USB: 2 more changes not listed";
+            let mut readings = quiet_readings();
+
+            readings.usb = usb_devices(9);
+            let (_, _, readers) = recording_readers(readings.clone());
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE]);
+
+            readings.usb = usb_devices(10);
+            let (_, _, readers) = recording_readers(readings);
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE, TWO]);
+
+            assert!(pass_on(&fixture, &readers).is_empty());
+            assert_eq!(counted(), [ONE, TWO], "the same 10 log no count line");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = spawn_child(NAME, dir.path());
+        let status = child.wait();
+        assert!(status.success(), "child: {status}");
     }
 
     #[test]

@@ -578,12 +578,14 @@ mod tests {
             conn("eDP-1", true, Some(id("BOE", 0x0a1b, None))),
             conn("HDMI-A-1", true, Some(id("GSM", 0x5b7f, Some(9)))),
             conn("DP-2", false, None),
+            conn("DP-4", false, None),
             conn("DP-1", true, Some(id("DEL", 0x4123, Some(1)))),
         ]);
         let current = DisplaySnapshot::from_connectors(vec![
             conn("HDMI-A-1", false, None),
             conn("DP-3", true, Some(id("SAM", 0x0f12, Some(7)))),
             conn("DP-2", false, None),
+            conn("DP-4", true, Some(id("LEN", 0x61a9, Some(3)))),
             conn("DP-1", true, Some(id("DEL", 0x4123, Some(2)))),
         ]);
 
@@ -597,6 +599,7 @@ mod tests {
                     now: Some(id("DEL", 0x4123, Some(2))),
                 },
                 DisplayChange::Appeared("DP-3".to_string()),
+                DisplayChange::Connected("DP-4".to_string()),
                 DisplayChange::Disconnected("HDMI-A-1".to_string()),
                 DisplayChange::Disappeared("eDP-1".to_string()),
             ]
