@@ -427,7 +427,7 @@ window.plugkill-dashboard {
   background-color: alpha(currentColor, 0.08);
 }
 
-/* A bus the daemon is not watching stays readable, like an off tile (D4). */
+/* A bus the daemon is not watching stays readable, like an off tile. */
 .settings .group.off,
 .settings .group.off .section,
 .settings .group.off .state-detail {
@@ -435,7 +435,7 @@ window.plugkill-dashboard {
 }
 
 /* The line numbers beside a code pane: dimmer than the code, and a label of
-   its own, so a selection never takes them with it (K3). */
+   its own, so a selection never takes them with it. */
 .settings .gutter {
   color: alpha(@window_fg_color, 0.6);
 }

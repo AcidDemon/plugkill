@@ -20,14 +20,12 @@ fn test_generate_keys_output() {
     assert!(stdout.contains("Private key"));
     assert!(stdout.contains("Public key"));
 
-    // Extract base64 lines (non-label, non-empty)
     let key_lines: Vec<&str> = stdout
         .lines()
         .filter(|l| !l.contains("Private") && !l.contains("Public") && !l.is_empty())
         .collect();
     assert_eq!(key_lines.len(), 2);
 
-    // Both should be valid 32-byte base64
     for line in &key_lines {
         let decoded = BASE64_STANDARD.decode(line.trim()).unwrap();
         assert_eq!(decoded.len(), 32);
@@ -50,7 +48,6 @@ fn test_default_config_output() {
 
 #[test]
 fn test_show_pubkey() {
-    // Generate keys, extract private key, write to file, verify --show-pubkey matches
     let gen_output = std::process::Command::new(env!("CARGO_BIN_EXE_plugkill-relay"))
         .arg("--generate-keys")
         .output()

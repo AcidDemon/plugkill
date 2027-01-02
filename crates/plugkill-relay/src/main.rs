@@ -107,7 +107,6 @@ fn main() {
         return;
     }
 
-    // Load config (needed for --trigger and daemon mode)
     let cfg = match config::load(&cli.config) {
         Ok(c) => c,
         Err(e) => {
@@ -127,7 +126,6 @@ fn main() {
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key);
     let our_pubkey = signing_key.verifying_key().to_bytes();
 
-    // Handle --trigger (no daemon)
     if let Some(reason) = &cli.trigger {
         let ok = run_trigger(
             &cfg,
@@ -722,7 +720,7 @@ mod tests {
             &cfg,
             &private_key,
             &our_pubkey,
-            "inv-350",
+            "test-reason",
             false,
             false,
             &|| {
@@ -731,7 +729,7 @@ mod tests {
         );
 
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(daemon.kills(), vec!["inv-350".to_string()]);
+        assert_eq!(daemon.kills(), vec!["test-reason".to_string()]);
         assert!(!ok);
     }
 

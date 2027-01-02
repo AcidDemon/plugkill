@@ -12,14 +12,12 @@ pub fn generate_keypair() -> ([u8; 32], [u8; 32]) {
     (signing_key.to_bytes(), verifying_key.to_bytes())
 }
 
-/// Sign a message with a private key. Returns 64-byte signature.
 pub fn sign(private_key: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let signing_key = SigningKey::from_bytes(private_key);
     let signature = signing_key.sign(message);
     signature.to_bytes()
 }
 
-/// Verify a signature against a public key and message.
 pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
     let Ok(verifying_key) = VerifyingKey::from_bytes(public_key) else {
         return false;
@@ -53,7 +51,6 @@ impl NonceCache {
     }
 }
 
-/// Generate a random 16-byte nonce.
 pub fn random_nonce() -> [u8; 16] {
     let mut nonce = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -106,7 +103,6 @@ mod tests {
             cache.check_and_insert(&random_nonce());
         }
 
-        // first nonce should be evicted
         assert!(!cache.check_and_insert(&first_nonce));
     }
 }

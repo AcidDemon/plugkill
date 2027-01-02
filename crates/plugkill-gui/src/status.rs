@@ -50,10 +50,10 @@ pub struct Status {
     #[serde(default)]
     pub network_links_down: Option<u64>,
     /// The file the daemon loaded, so the settings window reads the same one
-    /// rather than guessing (C1). Empty on a daemon that predates it.
+    /// rather than guessing. Empty on a daemon that predates it.
     #[serde(default)]
     pub config_path: String,
-    /// The daemon's version, for the diagnostics panel (G1).
+    /// The daemon's version, for the diagnostics panel.
     #[serde(default)]
     pub version: String,
     /// Every other key, including the `*_watching` flags that `buses` reads.
@@ -108,7 +108,7 @@ impl<'a> From<&'a Status> for StatusFacts<'a> {
 }
 
 /// One entry of a bus listing: the line a client shows, and the topology path
-/// the device sits at (K2a). The path is empty on a bus that has no topology,
+/// the device sits at. The path is empty on a bus that has no topology,
 /// and on a daemon old enough to still send bare lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "EntryWire")]
@@ -117,7 +117,7 @@ pub struct DeviceEntry {
     pub path: String,
 }
 
-/// Both shapes the daemon has sent: the bare line, and the object K2a added.
+/// Both shapes the daemon has sent: the bare line, and the object with a path.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum EntryWire {

@@ -9,10 +9,14 @@ cd "$top"
 export LC_ALL=C.UTF-8
 
 # Code points, not literals, so this file passes its own check:
-# en dash, em dash, curly quotes, ellipsis, no-break space, emoji and dingbats.
-chars='[\x{2013}\x{2014}\x{2018}\x{2019}\x{201C}\x{201D}\x{2026}\x{00A0}\x{2600}-\x{27BF}\x{1F000}-\x{1FAFF}]'
+# en dash, em dash, curly quotes, ellipsis, no-break space, rightwards arrow,
+# emoji and dingbats.
+chars='[\x{2013}\x{2014}\x{2018}\x{2019}\x{201C}\x{201D}\x{2026}\x{00A0}\x{2192}\x{2600}-\x{27BF}\x{1F000}-\x{1FAFF}]'
 
 phrases='\b(robust\w*|seamless\w*|comprehensive\w*|leverag(e|es|ed|ing)|delv(e|es|ed|ing)|crucial\w*|utili[sz]\w*|ensur(e|es|ed|ing) that|worth noting)\b'
+
+tag='[A-KW][0-9]{1,2}[a-c]?'
+refs="(?-i:(?<!\\w)\\(${tag}(, ?${tag})*\\)|\\bSpec ${tag}\\b|^\\s*(//[/!]?|#|/?\\*+)\\s*${tag}((,| and) ${tag})*[.:](\\s|\$))|\\bponytail\\b|\\binv-[0-9]+\\b"
 
 # The scan below throws away grep's exit status, so a grep without -P or a
 # missing UTF-8 locale would pass every file. Refuse to run instead.
@@ -37,7 +41,7 @@ scan() {
 # line that breaks both rules from being printed twice.
 # shellcheck disable=SC2086
 found=$(
-    scan "$chars|$phrases" . $skip ':!CONTRIBUTING.md' ':!.github/scripts/check-prose.sh'
+    scan "$chars|$phrases|$refs" . $skip ':!CONTRIBUTING.md' ':!.github/scripts/check-prose.sh'
     scan "$chars" CONTRIBUTING.md .github/scripts/check-prose.sh
 )
 

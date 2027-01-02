@@ -328,7 +328,7 @@ impl Dashboard {
             let window = window.clone();
             close.connect_clicked(move |_| window.set_visible(false));
         }
-        // The second way in, beside the tray menu (A2).
+        // The second way in, beside the tray menu.
         let settings_button = gtk::Button::with_label("Settings");
         settings_button.connect_clicked(move |_| settings.open());
         foot.append(&footer);

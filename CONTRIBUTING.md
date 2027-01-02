@@ -26,6 +26,19 @@ is a label over a block (`// USB check`), a doc comment that repeats the
 item's name, and a note that only made sense to the reviewer of the change
 that added it.
 
+## Comments that point outside the repo
+
+A comment does not point at a design document or a task tracker that a
+maintainer cannot open.
+
+`check-prose.sh` fails on a design-document tag such as `(K1)`, `Spec K1`,
+or `K1.` at the start of a comment, on the marker `ponytail`, and on a task
+number such as `INV-123`.
+
+CI can't tell a tag used as a word in a sentence from one that points at a
+document, and it can't catch "the spec" when that document is not in the
+repo. Leave those out in review.
+
 ## Banned characters
 
 `check-prose.sh` fails on these in any tracked text file:
@@ -34,6 +47,7 @@ that added it.
 - U+2018, U+2019, U+201C and U+201D curly quotes
 - U+2026 ellipsis
 - U+00A0 no-break space
+- U+2192 rightwards arrow
 - U+2600 to U+27BF and U+1F000 to U+1FAFF, emoji and dingbats
 
 ## Banned words
