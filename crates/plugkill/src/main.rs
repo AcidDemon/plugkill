@@ -143,15 +143,19 @@ struct Cli {
     #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "60")]
     pair: Option<u64>,
 
-    /// Allow the device that caused the last violation
+    /// Allow a device from the violation history, named by its selector as --violations prints it
+    #[arg(long, value_name = "SELECTOR")]
+    allow: Option<String>,
+
+    /// Allow the one device that stands, and refuse when several do or none does
     #[arg(long)]
     allow_last: bool,
 
-    /// Expiry for --pair or --allow-last, such as 30s, 10m or 2h (default: none, max 720h)
+    /// Expiry for --pair, --allow or --allow-last, such as 30s, 10m or 2h (default: none, max 720h)
     #[arg(long, value_name = "DURATION")]
     r#for: Option<String>,
 
-    /// Revoke one allowance, named by selector such as usb:1d6b:0002
+    /// Revoke one allowance, named by its selector as --allowances prints it
     #[arg(long, value_name = "SELECTOR")]
     revoke: Option<String>,
 
@@ -371,8 +375,8 @@ fn main() {
         return;
     }
 
-    // --for belongs to --pair and --allow-last, so it is parsed once before
-    // either of them sends anything.
+    // --for belongs to --pair, --allow and --allow-last, so it is parsed once
+    // before any of them sends anything.
     let for_secs = match cli
         .r#for
         .as_deref()
@@ -392,6 +396,16 @@ fn main() {
         }
         let req = serde_json::json!({
             "command": "pair", "window_secs": window_secs, "for_secs": for_secs
+        });
+        if let Err(e) = ipc::send_command(&cli.socket, &req, raw_json) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(selector) = cli.allow.as_deref() {
+        let req = serde_json::json!({
+            "command": "allow", "selector": selector, "for_secs": for_secs
         });
         if let Err(e) = ipc::send_command(&cli.socket, &req, raw_json) {
             eprintln!("Error: {e}");
@@ -4686,6 +4700,24 @@ mod tests {
         assert_eq!(check("720h"), Ok(30 * 24 * 3600));
         let refusal = check("721h").unwrap_err();
         assert!(refusal.contains("30 days"), "{refusal}");
+    }
+
+    /// `--allow` names its device: without a selector it is a usage error,
+    /// and it is not read as `--allow-last`.
+    #[test]
+    fn test_allow_takes_a_selector() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["plugkill"], args].concat());
+
+        let missing = parse(&["--allow"]).err().expect("a usage error");
+        assert_eq!(missing.kind(), clap::error::ErrorKind::InvalidValue);
+        assert_eq!(missing.exit_code(), 2);
+
+        let cli = parse(&["--allow", "usb:0781:5583", "--for", "10m"]).unwrap();
+        assert_eq!(cli.allow.as_deref(), Some("usb:0781:5583"));
+        assert_eq!(cli.r#for.as_deref(), Some("10m"));
+        assert!(!cli.allow_last);
+        let cli = parse(&["--allow-last"]).unwrap();
+        assert!(cli.allow_last && cli.allow.is_none());
     }
 
     /// `--help` names the cap on `--learn` that the CLI and the daemon

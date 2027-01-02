@@ -91,15 +91,16 @@ echo '{"command":"status"}' | sudo socat - UNIX-CONNECT:/run/plugkill/plugkill.s
 
 An allowance lets one device through without disarming anything. Disarm switches every bus off at once and re-captures baselines when it ends, so whatever was plugged in during the window becomes accepted state for good, and nothing records that it happened. An allowance is narrower on every axis: one device, listed in `--status`, and revocable.
 
-There are three ways to make one. `--pair` and `--allow-last` at runtime, and the config whitelist for a device you want back after a reboot.
+There are four ways to make one: `--pair`, `--allow` and `--allow-last` at runtime, and the config whitelist for a device you want back after a reboot or that plugkill has not seen.
 
 ```bash
-sudo plugkill --pair                # admit the next new device, 60 second window
-sudo plugkill --pair 300            # a longer window, up to 3600 seconds
-sudo plugkill --allow-last          # allow the device that caused the last violation
+sudo plugkill --pair                    # admit the next new device, 60 second window
+sudo plugkill --pair 300                # a longer window, up to 3600 seconds
+sudo plugkill --allow usb:0951:1666     # allow a device that --violations lists
+sudo plugkill --allow-last              # allow the one device that stands
 ```
 
-`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow-last` is for a device that is already plugged in: you saw the violation go by, and now you want that one device allowed without retyping its IDs. In learning mode and in a dry run a poll reports each device that is not allowed, up to 8 per bus, and `--allow-last` allows the first of them: the first by ID on the first bus, in the order plugkill checks the buses (USB, Thunderbolt, SD card, power, network, lid, PCI, display). If the first violation of the last poll names no device, such as a pulled charger, `--allow-last` refuses and allows nothing. Check the selector it answers with, and `--revoke` it if it is not the device you meant. Pass `--for <DURATION>` with either one for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
+`--pair` closes on the first device it admits or when the window runs out, whichever comes first, so one window admits one device and not everything plugged in during the next minute. A second `--pair` while a window is open moves the deadline instead of stacking, and `--pair 0` closes it. `--allow` and `--allow-last` are for a device that is already plugged in: you saw the violation go by, and now you want that device allowed without retyping its IDs. `--allow <selector>` allows the device you name, with the selector as `--violations` prints it. The violation history has to hold the device, and its newest entry there has to be the device appearing, because an allowance covers a device that is plugged in: a device that was removed is refused, and so is one the daemon has not reported. In learning mode and in a dry run a poll reports each device that is not allowed, up to 8 per bus. `--allow-last` looks at the devices the last poll reported appearing, which `--violations` marks `stands`; a removal, or an event such as a closed lid, does not count. With one such device `--allow-last` allows it. With several, or with more changes on a device bus than the poll listed, it refuses and lists the selectors, and you name the one you mean with `--allow`. With none, for instance when the last poll found only a pulled charger, or found nothing because the device you saw is gone, it refuses and points to `--violations` and `--allow`. Both answer with the selector of the device they allowed. Pass `--for <DURATION>` with `--pair`, `--allow` or `--allow-last` for an allowance that expires on its own; without it, an allowance lasts until you revoke it or the daemon stops. A crash keeps it, see [A crash and a restart](#a-crash-and-a-restart). The longest expiry is 30 days, `--for 720h`, and a longer one is refused.
 
 `--violations` lists the violations the daemon remembers, each once, up to the last 50. A line says whether the last poll still found it (`stands`) or not (`gone`), how long ago a poll last saw it, its selector and the message, followed by the device name in brackets when the message does not hold it. The age is not the time the device was plugged in: a violation that stays is seen again at every poll. An event such as a closed lid has no selector and shows its bus there. After the entries comes a line for each bus where the last poll found more changes than the 8 it lists. The list is in the order of the history, which puts a new violation on top and leaves one that stays where it is, so it is not sorted by age. The history is kept in memory only, and a restart empties it. `--violations --json` prints the daemon's reply as it came.
 
@@ -111,7 +112,7 @@ gone    seen 40s ago       display:DEL:a0b1:12345  DISPLAY VIOLATION: DP-1 conne
 USB: 4 more changes not listed
 ```
 
-The table holds at most 256 allowances, the most the saved state can carry. The 257th is refused: `--allow-last` says so, `--pair` opens no window while the table is full, and a window that is still open when the table fills admits nothing, so the device it would have admitted is a violation like any other, and in enforce mode a kill. A replacement for a device already in the table is never refused.
+The table holds at most 256 allowances, the most the saved state can carry. The 257th is refused: `--allow` and `--allow-last` say so, `--pair` opens no window while the table is full, and a window that is still open when the table fills admits nothing, so the device it would have admitted is a violation like any other, and in enforce mode a kill. A replacement for a device already in the table is never refused.
 
 ```bash
 sudo plugkill --allowances              # table of what is allowed right now
@@ -121,7 +122,7 @@ sudo plugkill --revoke usb:1d6b:0002    # drop one
 sudo plugkill --revoke-all              # drop all of them
 ```
 
-Selectors are `<bus>:<identity>`, the way `--allowances` prints them: `usb:1d6b:0002`, `thunderbolt:<uuid>`, `sdcard:<serial>`, `pci:0000:01:00.0`, `display:SAM:772d:811021873`. Revocation takes effect on the next poll. An allowed device is kept out of the baseline while the allowance stands, which is what makes revoking mean anything: the device then reads as newly appeared rather than as something the daemon already accepted.
+Selectors are `<bus>:<identity>`, the way `--allowances` prints them: `usb:1d6b:0002`, `thunderbolt:<uuid>`, `sdcard:<serial>`, `pci:0000:01:00.0`, `display:SAM:772d:811021873`. `--revoke` and `--allow` take a selector as `--allowances` and `--violations` print it, also when it shows a control character as text, such as `sdcard:ab\x1bcd` for a serial with an escape character in it. A backslash prints as it is, so a serial with the four characters `\x1b` in that place prints the same; when the text fits more than one device, both commands refuse and change nothing. The settings window and the tray send the exact selector, which gets a serial with a control character through, and `--revoke-all` revokes every allowance. Revocation takes effect on the next poll. An allowed device is kept out of the baseline while the allowance stands, which is what makes revoking mean anything: the device then reads as newly appeared rather than as something the daemon already accepted. So a revoked device that is still plugged in is a violation on the next poll, and in enforce mode that is a kill: unplug it before you revoke it.
 
 Allowances live in memory and are never written to disk. A restart or a reboot clears them, which is deliberate: a reboot is a clean slate, and there is no file for anyone to seed. To keep a device for good, put it in the config whitelist. `--allowances --toml` prints the TOML for that and `--allowances --nix` the NixOS form, both to paste yourself; neither writes anything, and on NixOS the config is a read-only store path in any case.
 
@@ -129,7 +130,7 @@ Allowances cover USB, Thunderbolt, SD card, PCI and display. Power, network and 
 
 A display allowance follows the monitor, not the port. An allowed monitor moved to another connector stays allowed, and a different monitor on that connector is a violation, which is the swap allowing a port would have let through. Where the platform reports no connector data, which is FreeBSD, a display allowance is refused with an error saying so.
 
-With `require_auth` on, `--pair` and `--allow-last` ask for a password, the same way disarm does. `--revoke` and `--revoke-all` never do: they only take an allowance away, and the safer direction must not be the harder one.
+With `require_auth` on, `--pair`, `--allow` and `--allow-last` ask for a password, the same way disarm does. `--revoke` and `--revoke-all` never do: they only take an allowance away, and the safer direction must not be the harder one.
 
 ### Config reload behavior
 
@@ -210,7 +211,7 @@ On Wayland compositors that implement wlr-layer-shell (Hyprland, Sway, KWin) the
 
 ### Asking for a password first
 
-Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the two that let a device through, `--pair` and `--allow-last`. Learning mode ends with new baselines when it runs out, as a disarm does, so `learn` lets a device through just as `disarm` does: give `net.acidnetworks.plugkill.learn` no looser polkit rule than `net.acidnetworks.plugkill.disarm`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which is on by default and needs `security.polkit.enable`, see NixOS below.
+Group membership alone is the whole check, which does not help if the machine is unlocked and unattended: whoever sits down disarms it and walks off with it. `[general] require_auth = true` puts the commands that can stop a kill behind polkit, which asks the caller for their own password every time and caches nothing: disarm, learn and reload, and the three that let a device through, `--pair`, `--allow` and `--allow-last`. Learning mode ends with new baselines when it runs out, as a disarm does, so `learn` lets a device through just as `disarm` does: give `net.acidnetworks.plugkill.learn` no looser polkit rule than `net.acidnetworks.plugkill.disarm`. Arm, enforce and revoking an allowance only make the daemon stricter and stay open. On NixOS it is `services.plugkill.requireAuth`, which is on by default and needs `security.polkit.enable`, see NixOS below.
 
 Polkit has to know the actions before it can be asked about them, so a source install needs the action file as well. The Nix package installs it already:
 
@@ -348,9 +349,10 @@ Client, against a running daemon:
       --enforce             Switch to enforce mode
       --reload              Reload the configuration
       --pair [SECONDS]      Admit the next new device (default 60, max 3600)
-      --allow-last          Allow the device that caused the last violation
-      --for <DURATION>      Expiry for --pair or --allow-last (default: none, max 720h)
-      --revoke <SELECTOR>   Revoke one allowance
+      --allow <SELECTOR>    Allow a device from the violation history, by its selector
+      --allow-last          Allow the one device that stands, refused for several or none
+      --for <DURATION>      Expiry for --pair, --allow or --allow-last (default: none, max 720h)
+      --revoke <SELECTOR>   Revoke one allowance, by its selector
       --revoke-all          Revoke every allowance
       --violations          List the violations the daemon remembers
       --allowances          List active allowances
@@ -607,7 +609,7 @@ What the start did is in the journal and in `--status`: `state_start` is `loaded
 
 Some things a crash does not keep, or keeps only in part:
 
-- The violation history is not saved, so `--allow-last` after any restart answers that no violation has been recorded. Use `--pair` and plug the device in again.
+- The violation history is not saved, so after any restart `--allow` answers that no entry names the device and `--allow-last` that no device stands. Use `--pair` and plug the device in again.
 - The display baseline is not loaded on FreeBSD, where it is a counter of the daemon process. A start there takes a fresh display baseline, so a display connected or removed while the daemon was down goes unnoticed.
 - A bus whose settings changed in the config or on the command line while the daemon was down gets a fresh baseline: a watch flag, a `--no-*` flag, `[pci] ignore`, `[display] ignore` or `[network] interfaces`.
 - Disarm or learning mode that ran out while the daemon was down ends at the first poll with fresh baselines, as it does when it runs out with the daemon up. An allowance keeps its expiry, a pairing window its end and a grace period its start. The saved mode wins over `--learn-mode`.

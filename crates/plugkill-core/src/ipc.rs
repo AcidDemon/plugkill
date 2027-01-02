@@ -19,7 +19,7 @@ pub const DEFAULT_SOCKET_PATH: &str = "/var/run/plugkill/plugkill.sock";
 
 /// The commands the daemon can put behind polkit when `require_auth` is set.
 /// Here with the protocol so the daemon and the clients cannot drift apart.
-pub const GATED_COMMANDS: [&str; 5] = ["disarm", "learn", "reload", "pair", "allow_last"];
+pub const GATED_COMMANDS: [&str; 6] = ["disarm", "learn", "reload", "pair", "allow", "allow_last"];
 
 /// What the daemon answers when a gated command was not authorized. Clients
 /// match on it to say "authentication required" rather than "failed".
@@ -81,13 +81,26 @@ pub enum Request {
         #[serde(default)]
         for_secs: Option<u64>,
     },
-    /// Allow the device behind the most recent recorded violation.
+    /// Allow a device that an entry of the violation history names, by its
+    /// selector as the daemon prints it. A command of its own and not a field
+    /// on `allow_last`: a daemon from before it ignores a field it does not
+    /// know and would allow what `allow_last` allows, whatever the selector,
+    /// while it refuses a command it does not know.
+    #[serde(rename = "allow")]
+    Allow {
+        selector: String,
+        /// Expiry, from `--for`. None never expires.
+        #[serde(default)]
+        for_secs: Option<u64>,
+    },
+    /// Allow the one device that stands: the last pass found it, it has an
+    /// ID and it appeared. Refused when several stand and when none does.
     #[serde(rename = "allow_last")]
     AllowLast {
         #[serde(default)]
         for_secs: Option<u64>,
     },
-    /// Drop one allowance, named by its selector.
+    /// Drop one allowance, named by its selector as the daemon prints it.
     #[serde(rename = "revoke")]
     Revoke { selector: String },
     /// Drop every allowance.
@@ -1066,9 +1079,9 @@ fn print_human_response(line: &str) {
     print!("{}", human_response(line));
 }
 
-/// What `print_human_response` prints. The message of `allow_last` and
-/// `revoke` holds a selector, and a Thunderbolt or SD selector is text the
-/// device reported.
+/// What `print_human_response` prints. The message of `allow`, `allow_last`
+/// and `revoke` holds a selector, and a Thunderbolt or SD selector is text
+/// the device reported.
 fn human_response(line: &str) -> String {
     let Ok(resp) = serde_json::from_str::<serde_json::Value>(line) else {
         return format!("{line}\n");
@@ -1168,8 +1181,8 @@ mod tests {
         assert!(send_command(&path, &req, false).is_ok());
     }
 
-    /// The daemon answers `allow_last` with `allowed <selector>` and `revoke`
-    /// with `revoked <selector>`.
+    /// The daemon answers `allow` and `allow_last` with `allowed <selector>`
+    /// and `revoke` with `revoked <selector>`.
     #[test]
     fn test_human_response_shows_control_characters_in_a_message_as_text() {
         let shown = |message: &str| {
@@ -1570,6 +1583,18 @@ mod tests {
         let last: Request =
             serde_json::from_str(r#"{"command":"allow_last","for_secs":null}"#).unwrap();
         assert!(matches!(last, Request::AllowLast { for_secs: None }));
+        let allow: Request = serde_json::from_str(
+            r#"{"command":"allow","selector":"usb:1d6b:0002","for_secs":600}"#,
+        )
+        .unwrap();
+        let Request::Allow { selector, for_secs } = allow else {
+            panic!("expected Request::Allow");
+        };
+        assert_eq!((selector.as_str(), for_secs), ("usb:1d6b:0002", Some(600)));
+        assert!(
+            serde_json::from_str::<Request>(r#"{"command":"allow"}"#).is_err(),
+            "allow names its device"
+        );
         let revoke: Request =
             serde_json::from_str(r#"{"command":"revoke","selector":"usb:1d6b:0002"}"#).unwrap();
         let Request::Revoke { selector } = revoke else {
@@ -1582,10 +1607,32 @@ mod tests {
         ));
     }
 
+    /// Why `allow` is a command of its own: a field `Request` does not know is
+    /// dropped, so an `allow_last` with a `selector` is an `allow_last`, and a
+    /// daemon from before `allow` would allow its own choice. A command it
+    /// does not know it refuses, and nothing is allowed.
+    #[test]
+    fn test_a_selector_on_allow_last_is_dropped_and_an_unknown_command_is_refused() {
+        let with_selector: Request = serde_json::from_str(
+            r#"{"command":"allow_last","selector":"usb:1d6b:0002","for_secs":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            with_selector,
+            Request::AllowLast { for_secs: None }
+        ));
+
+        let unknown = serde_json::from_str::<Request>(
+            r#"{"command":"allow_by_name","selector":"usb:1d6b:0002"}"#,
+        )
+        .unwrap_err();
+        assert!(unknown.to_string().contains("unknown variant"), "{unknown}");
+    }
+
     /// Granting waits on a person at a password prompt, revoking does not.
     #[test]
     fn test_granting_waits_for_a_password_and_revoking_does_not() {
-        for command in ["pair", "allow_last"] {
+        for command in ["pair", "allow", "allow_last"] {
             let req = serde_json::json!({"command": command});
             assert_eq!(read_timeout(&req), AUTH_READ_TIMEOUT, "{command}");
         }

@@ -16,7 +16,7 @@ use std::sync::{MutexGuard, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many violations the daemon remembers. Memory only, gone on restart.
-const HISTORY_LEN: usize = 50;
+pub(crate) const HISTORY_LEN: usize = 50;
 
 /// A bus waiting out its grace period. Unless the condition clears first, the
 /// violation fires at `until`: the kill sequence in enforce mode, a logged
@@ -306,20 +306,30 @@ impl DaemonState {
         self.violations.truncate(HISTORY_LEN);
     }
 
-    /// What `allow_last` promotes: the first violation the last pass
-    /// handled, and the top of the history when that pass handled none.
-    /// After a relay kill the relay entry is on top of a device that still
-    /// stands, and this is the device.
-    pub fn last_violation(&self) -> Option<&Violation> {
-        let top = self.violations.front().map(|(_, v)| v);
-        let Some(first) = self.last_pass.first() else {
-            return top;
-        };
-        self.violations
-            .iter()
-            .map(|(_, v)| v)
-            .find(|v| first.is(v))
-            .or(top)
+    /// The devices that stand, for `allow_last`: each device the last pass
+    /// found that appeared, once, in the order of the pass, with its history
+    /// entry. An event names no device and a removal did not appear, so
+    /// neither is here. A device whose entry has dropped out of the history
+    /// comes with `None`: it stands, but nothing says any more that it
+    /// appeared.
+    pub fn standing_devices(&self) -> Vec<(&DeviceRef, Option<&Violation>)> {
+        let mut standing: Vec<(&DeviceRef, Option<&Violation>)> = Vec::new();
+        for handled in &self.last_pass {
+            let Some(id) = handled.id.as_ref() else {
+                continue;
+            };
+            let entry = self
+                .violations
+                .iter()
+                .map(|(_, v)| v)
+                .find(|v| handled.is(v));
+            let removed = entry.is_some_and(|v| !v.appeared);
+            if removed || standing.iter().any(|(seen, _)| *seen == id) {
+                continue;
+            }
+            standing.push((id, entry));
+        }
+        standing
     }
 
     /// Whether the last pass found `violation`: its bus, device and text, in
@@ -1509,11 +1519,6 @@ mod tests {
         assert_eq!(kept.len(), HISTORY_LEN);
         assert_eq!(kept[0], "lid closed 59", "newest first");
         assert_eq!(kept[HISTORY_LEN - 1], "lid closed 10", "oldest dropped");
-        assert_eq!(
-            st.last_violation().map(|v| v.description.as_str()),
-            Some("lid closed 59"),
-            "allow_last reads the head of the history"
-        );
     }
 
     /// Record `found` as one pass at `at` and hand it to the list of the last
@@ -1567,11 +1572,6 @@ mod tests {
 
         assert_eq!(st.violations().count(), 2, "one row per distinct event");
         assert_eq!(history(&st)[0], (61, "lid closed"), "refreshed");
-        assert_eq!(
-            st.last_violation().map(|v| v.description.as_str()),
-            Some("lid closed"),
-            "the newest stays at the head"
-        );
     }
 
     #[test]
@@ -1646,25 +1646,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_allow_last_reads_the_last_pass_and_else_the_top_of_the_history() {
-        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
-        assert!(st.last_violation().is_none(), "nothing recorded");
+    fn removed(product: &str) -> Violation {
+        Violation::device(
+            format!("USB VIOLATION: {product} removed"),
+            stick(product),
+            None,
+            false,
+        )
+    }
 
-        pass(&mut st, 1, &[device("5583")]);
-        st.record_pass(2, vec![Violation::event("relay", "seized".to_string())]);
+    fn standing(st: &DaemonState) -> Vec<(DeviceRef, Option<&str>)> {
+        st.standing_devices()
+            .into_iter()
+            .map(|(id, entry)| (id.clone(), entry.map(|v| v.description.as_str())))
+            .collect()
+    }
+
+    /// A device stands when the last pass found it, it has an ID and it
+    /// appeared. An event, a removal and an entry of an older pass do not.
+    #[test]
+    fn test_a_device_stands_when_the_last_pass_found_it_and_it_appeared() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        assert!(standing(&st).is_empty(), "nothing recorded");
+
+        pass(&mut st, 1, &[device("0001")]);
+        pass(
+            &mut st,
+            2,
+            &[lid(), device("5583"), removed("0002"), device("5583")],
+        );
+        st.record_pass(3, vec![Violation::event("relay", "seized".to_string())]);
         assert_eq!(
-            st.last_violation().and_then(|v| v.id.clone()),
-            Some(stick("5583")),
-            "the first of the last pass"
+            standing(&st),
+            [(stick("5583"), Some("USB VIOLATION: 5583"))],
+            "once, and neither the lid, the removal, the relay nor the older pass"
+        );
+
+        pass(&mut st, 4, &[device("5583"), device("5584")]);
+        assert_eq!(
+            standing(&st),
+            [
+                (stick("5583"), Some("USB VIOLATION: 5583")),
+                (stick("5584"), Some("USB VIOLATION: 5584")),
+            ],
+            "in the order of the pass"
         );
 
         st.last_pass.clear();
-        assert_eq!(
-            st.last_violation().map(|v| v.description.as_str()),
-            Some("seized"),
-            "the top of the history"
-        );
+        assert!(standing(&st).is_empty(), "a pass that found nothing");
     }
 
     /// A pass handles `found` in its order and ends, as the poll loop runs it.
@@ -1682,13 +1711,13 @@ mod tests {
         st.finish_pass(Vec::new());
     }
 
-    /// The first violation of a pass stands at the bottom of a full history,
-    /// and the same pass puts a new one on top: the first drops out, and
-    /// `allow_last` falls back to the top.
+    /// The first device of a pass stands at the bottom of a full history, and
+    /// the same pass puts a new one on top: the first drops out of the
+    /// history and still stands, with no entry to say it appeared.
     #[test]
-    fn test_allow_last_takes_the_top_when_the_first_of_the_pass_dropped_out() {
+    fn test_a_device_that_dropped_out_of_the_history_still_stands() {
         let mut st = DaemonState::new_for_test(DaemonMode::Learn);
-        let oldest = Violation::event("lid", "lid closed 0".to_string());
+        let oldest = device("0000");
         finished_pass(&mut st, std::slice::from_ref(&oldest));
         for i in 1..HISTORY_LEN {
             let other = Violation::event("network", format!("link down {i}"));
@@ -1697,7 +1726,7 @@ mod tests {
         assert_eq!(st.violations().count(), HISTORY_LEN);
         assert_eq!(
             st.violations().last().map(|(_, v)| v.description.as_str()),
-            Some("lid closed 0"),
+            Some("USB VIOLATION: 0000"),
             "it stands, so it keeps its place at the bottom"
         );
 
@@ -1706,14 +1735,15 @@ mod tests {
         assert_eq!(st.violations().count(), HISTORY_LEN);
         assert!(
             !st.violations()
-                .any(|(_, v)| v.description == "lid closed 0"),
+                .any(|(_, v)| v.description == "USB VIOLATION: 0000"),
             "the first of the pass dropped out"
         );
-        assert_eq!(st.last_pass[0].description, "lid closed 0");
         assert_eq!(
-            st.last_violation().and_then(|v| v.id.clone()),
-            Some(stick("5583")),
-            "the top of the history"
+            standing(&st),
+            [
+                (stick("0000"), None),
+                (stick("5583"), Some("USB VIOLATION: 5583")),
+            ]
         );
     }
 
