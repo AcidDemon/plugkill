@@ -597,6 +597,10 @@ first or last in its section: two entries added there conflict. -->
   ran on without receiving KILLs.
 - plugkill-gui: the dashboard footer gives the uptime and the number of
   violations on two lines. Before, a long uptime cut the line off.
+- plugkill-gui: the tray icon shows in Quickshell panels in every state.
+  Before, only the armed icon did, and learning mode, a disarm, a pending
+  kill and a stopped daemon all showed the panel's missing-image
+  placeholder.
 - plugkill-gui: in the Violations panel of the settings window, the note
   "runtime allow is only offered on the newest violation" wraps, and the
   panel fits the window at its default width of 960 px. Before, the note

@@ -91,6 +91,12 @@ impl ksni::Tray for PlugkillTray {
         icons::icon_name(&self.state, self.blink_on).into()
     }
 
+    // Quickshell never falls back to the plain icon under NeedsAttention: with
+    // this one empty it draws its missing-image checkerboard.
+    fn attention_icon_name(&self) -> String {
+        self.icon_name()
+    }
+
     fn tool_tip(&self) -> ToolTip {
         let (title, detail) = self.state.title_and_detail();
         let mut lines = vec![detail];
@@ -435,5 +441,34 @@ mod tests {
             ksni::Status::NeedsAttention
         ));
         assert_eq!(ksni::Tray::icon_name(&tray), "plugkill-down-symbolic");
+    }
+
+    /// Blinking included: a host told NeedsAttention redraws on a change of
+    /// the attention icon, not of the plain one.
+    #[test]
+    fn test_the_attention_icon_is_the_state_icon() {
+        let (tx, _rx) = async_channel::unbounded();
+        let mut tray = PlugkillTray::new(String::new(), tx);
+        for (state, blink_on, icon) in [
+            (
+                TrayState::Learning { secs_left: None },
+                false,
+                "plugkill-learning-symbolic",
+            ),
+            (pending(), false, "plugkill-pending-symbolic"),
+            (pending(), true, "plugkill-pending-blink-symbolic"),
+        ] {
+            tray.state = state;
+            tray.blink_on = blink_on;
+            assert_eq!(ksni::Tray::attention_icon_name(&tray), icon);
+        }
+    }
+
+    fn pending() -> TrayState {
+        TrayState::KillPending {
+            bus: "power".into(),
+            reason: "AC power removed".into(),
+            secs_left: 5,
+        }
     }
 }
