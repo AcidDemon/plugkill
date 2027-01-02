@@ -248,6 +248,11 @@ first or last in its section: two entries added there conflict. -->
   and again when it has gone and come back, where it was logged on every
   poll. A dry run simulates the kill once for it. The violation count of
   learning mode now counts occurrences, not polls.
+- The violation history, which the `violations` command and the Settings
+  window of plugkill-gui show, holds each violation once. One that comes
+  back after a poll without it moves to the top with its new time, where it
+  got a second entry before. One that stays keeps its place, also under a
+  newer entry, and only its time changes.
 - A Thunderbolt host router that shows up after the start is a violation
   like any other new device. On a machine whose controller appears only
   when a device is plugged in, the first plug kills in enforce mode until

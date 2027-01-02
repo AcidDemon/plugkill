@@ -116,6 +116,15 @@ pub struct HandledViolation {
     pub dry_run: bool,
 }
 
+impl HandledViolation {
+    /// Whether `violation` has the same bus, device and text, in any mode.
+    fn is(&self, violation: &Violation) -> bool {
+        self.bus == violation.bus
+            && self.id == violation.id
+            && self.description == violation.description
+    }
+}
+
 /// Runtime state of the daemon, shared between the poll loop and socket handler.
 pub struct DaemonState {
     pub armed: bool,
@@ -169,16 +178,17 @@ pub struct DaemonState {
     /// The config file this daemon loaded, as `status` reports it.
     /// A constructor argument so the daemon cannot forget to wire it.
     pub config_path: PathBuf,
-    /// What the detector reported, newest first, capped at `HISTORY_LEN`. The
-    /// head is what `allow_last` promotes; the whole deque is what the
-    /// `violations` command returns. Not saved: after a restart
-    /// `allow_last` has nothing to promote.
+    /// What the detector reported, newest first, each violation once, capped
+    /// at `HISTORY_LEN`. The whole deque is what the `violations` command
+    /// returns. Not saved: after a restart `allow_last` has nothing to
+    /// promote.
     violations: VecDeque<(u64, Violation)>,
-    /// The violation the poll before handled, which this poll does not
-    /// handle again in learn mode or a dry run. Forgotten by a poll that
-    /// finds no violation and by a poll that skips the checks because the
-    /// daemon is disarmed. Written by the poll thread only.
-    pub last_handled: Option<HandledViolation>,
+    /// The violations the last pass handled, in the order of the pass. This
+    /// pass does not handle them again in learn mode or a dry run. Emptied by
+    /// a pass that finds no violation and by a pass that skips the checks
+    /// because the daemon is disarmed. Not saved. Written by the poll thread
+    /// only.
+    pub last_pass: Vec<HandledViolation>,
     /// The state file and the start record. Behind the state lock, so there
     /// is one writer of either file at a time.
     pub persist: Persist,
@@ -212,7 +222,7 @@ impl DaemonState {
             pairing: None,
             config_path,
             violations: VecDeque::new(),
-            last_handled: None,
+            last_pass: Vec::new(),
             persist,
         }
     }
@@ -235,7 +245,8 @@ impl DaemonState {
         self.network_down_held = None;
     }
 
-    /// Record a violation at the head of the history, dropping the oldest past `HISTORY_LEN`.
+    /// Record the violation of a pass in the history, before the pass handles
+    /// it.
     ///
     /// The timestamp is a unix second taken here, not an `Instant`: the state
     /// has no wall clock anywhere else, and a client rendering a table wants
@@ -246,24 +257,49 @@ impl DaemonState {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        // A standing condition (lid shut, unwhitelisted device left plugged
-        // in) re-fires every poll. Refresh the head instead of pushing, so 50
-        // slots hold 50 distinct events rather than 12 seconds of one.
-        if let Some((head_at, head)) = self.violations.front_mut()
-            && head.bus == violation.bus
-            && head.id == violation.id
-            && head.description == violation.description
-        {
-            *head_at = at;
-            return;
+        self.record_pass(at, vec![violation]);
+    }
+
+    /// Record the violations of one pass at `at`. The history holds each
+    /// violation once. One the last pass handled too keeps its place and gets
+    /// the new time, so that a device left plugged in does not push the other
+    /// entries out. One that comes back after a pass without it moves to the
+    /// top, and a new one goes on top, both in the order of the pass with its
+    /// first on top. The oldest drops out past `HISTORY_LEN`.
+    fn record_pass(&mut self, at: u64, pass: Vec<Violation>) {
+        for violation in pass.into_iter().rev() {
+            let found = self.violations.iter().position(|(_, v)| {
+                v.bus == violation.bus
+                    && v.id == violation.id
+                    && v.description == violation.description
+            });
+            let stands = self.last_pass.iter().any(|h| h.is(&violation));
+            match found {
+                Some(i) if stands => self.violations[i].0 = at,
+                Some(i) => {
+                    self.violations.remove(i);
+                    self.violations.push_front((at, violation));
+                }
+                None => self.violations.push_front((at, violation)),
+            }
         }
-        self.violations.push_front((at, violation));
         self.violations.truncate(HISTORY_LEN);
     }
 
-    /// The most recent violation, which is what `allow_last` promotes.
+    /// What `allow_last` promotes: the first violation the last pass
+    /// handled, and the top of the history when that pass handled none.
+    /// After a relay kill the relay entry is on top of a device that still
+    /// stands, and this is the device.
     pub fn last_violation(&self) -> Option<&Violation> {
-        self.violations.front().map(|(_, v)| v)
+        let top = self.violations.front().map(|(_, v)| v);
+        let Some(first) = self.last_pass.first() else {
+            return top;
+        };
+        self.violations
+            .iter()
+            .map(|(_, v)| v)
+            .find(|v| first.is(v))
+            .or(top)
     }
 
     /// The history, newest first, each with the unix second it was recorded.
@@ -1415,21 +1451,154 @@ mod tests {
         );
     }
 
+    /// Record `found` as one pass at `at` and hand it to the list of the last
+    /// pass, as `poll_kill` and `handle_violation` do.
+    fn pass(st: &mut DaemonState, at: u64, found: &[Violation]) {
+        st.record_pass(at, found.to_vec());
+        st.last_pass = found
+            .iter()
+            .map(|v| HandledViolation {
+                bus: v.bus,
+                id: v.id.clone(),
+                description: v.description.clone(),
+                mode: DaemonMode::Learn,
+                dry_run: false,
+            })
+            .collect();
+    }
+
+    fn history(st: &DaemonState) -> Vec<(u64, &str)> {
+        st.violations()
+            .map(|(at, v)| (*at, v.description.as_str()))
+            .collect()
+    }
+
+    fn lid() -> Violation {
+        Violation::event("lid", "lid closed".to_string())
+    }
+
+    fn device(product: &str) -> Violation {
+        Violation::device(
+            format!("USB VIOLATION: {product}"),
+            stick(product),
+            None,
+            true,
+        )
+    }
+
     /// A standing condition re-fires every poll. It must not push the other 49
     /// entries out of the history.
     #[test]
     fn test_a_repeated_violation_refreshes_the_head_instead_of_flooding() {
         let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
-        st.record_violation(Violation::event("power", "AC power removed".to_string()));
-        for _ in 0..60 {
-            st.record_violation(Violation::event("lid", "lid closed".to_string()));
+        pass(
+            &mut st,
+            1,
+            &[Violation::event("power", "AC power removed".to_string())],
+        );
+        for at in 2..62 {
+            pass(&mut st, at, &[lid()]);
         }
 
         assert_eq!(st.violations().count(), 2, "one row per distinct event");
+        assert_eq!(history(&st)[0], (61, "lid closed"), "refreshed");
         assert_eq!(
             st.last_violation().map(|v| v.description.as_str()),
             Some("lid closed"),
             "the newest stays at the head"
+        );
+    }
+
+    #[test]
+    fn test_a_violation_that_stands_keeps_its_place_under_a_newer_entry() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        pass(&mut st, 1, &[lid()]);
+        st.record_pass(2, vec![Violation::event("relay", "seized".to_string())]);
+        pass(&mut st, 3, &[lid()]);
+
+        assert_eq!(history(&st), [(2, "seized"), (3, "lid closed")]);
+    }
+
+    #[test]
+    fn test_a_violation_that_comes_back_moves_to_the_top_once() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        pass(&mut st, 1, &[lid()]);
+        pass(&mut st, 2, &[device("5583")]);
+        pass(&mut st, 3, &[]);
+        pass(&mut st, 4, &[lid()]);
+
+        assert_eq!(
+            history(&st),
+            [(4, "lid closed"), (2, "USB VIOLATION: 5583")]
+        );
+    }
+
+    #[test]
+    fn test_a_pair_that_flickers_leaves_two_entries() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        for at in 0..100 {
+            let found = if at % 2 == 0 { lid() } else { device("5583") };
+            pass(&mut st, at, &[found]);
+        }
+
+        assert_eq!(
+            history(&st),
+            [(99, "USB VIOLATION: 5583"), (98, "lid closed")]
+        );
+    }
+
+    #[test]
+    fn test_one_more_violation_than_the_history_holds_drops_the_oldest() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        for at in 0..=HISTORY_LEN as u64 {
+            pass(&mut st, at, &[device(&format!("{at:04}"))]);
+        }
+
+        let kept = history(&st);
+        assert_eq!(kept.len(), HISTORY_LEN);
+        assert_eq!(kept[0], (50, "USB VIOLATION: 0050"), "newest first");
+        assert_eq!(kept[HISTORY_LEN - 1], (1, "USB VIOLATION: 0001"));
+    }
+
+    #[test]
+    fn test_the_new_violations_of_a_pass_are_listed_in_its_order() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        pass(&mut st, 1, &[lid()]);
+        pass(
+            &mut st,
+            2,
+            &[device("5583"), device("5584"), device("5585")],
+        );
+
+        assert_eq!(
+            history(&st),
+            [
+                (2, "USB VIOLATION: 5583"),
+                (2, "USB VIOLATION: 5584"),
+                (2, "USB VIOLATION: 5585"),
+                (1, "lid closed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_allow_last_reads_the_last_pass_and_else_the_top_of_the_history() {
+        let mut st = DaemonState::new_for_test(DaemonMode::Enforce);
+        assert!(st.last_violation().is_none(), "nothing recorded");
+
+        pass(&mut st, 1, &[device("5583")]);
+        st.record_pass(2, vec![Violation::event("relay", "seized".to_string())]);
+        assert_eq!(
+            st.last_violation().and_then(|v| v.id.clone()),
+            Some(stick("5583")),
+            "the first of the last pass"
+        );
+
+        st.last_pass.clear();
+        assert_eq!(
+            st.last_violation().map(|v| v.description.as_str()),
+            Some("seized"),
+            "the top of the history"
         );
     }
 
