@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default control-socket path. Linux uses `/run` (systemd RuntimeDirectory);
 /// FreeBSD and others have no `/run`, so `/var/run`.
@@ -195,15 +195,112 @@ pub fn send_command(
     }
 
     if raw_json {
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
-            println!("{}", serde_json::to_string_pretty(&value).unwrap_or(line));
-        } else {
-            println!("{line}");
-        }
+        print!("{}", json_text(&line));
     } else {
         print_human_response(&line);
     }
     Ok(())
+}
+
+/// What `--json` prints for a reply: the reply pretty-printed, or the line as
+/// it came when it is no JSON.
+fn json_text(line: &str) -> String {
+    let pretty = serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|value| serde_json::to_string_pretty(&value).ok());
+    pretty.unwrap_or_else(|| line.to_string()) + "\n"
+}
+
+/// Ask the daemon for the violations it remembers and print them, or with
+/// `raw_json` the reply as `send_command` prints it.
+pub fn print_violations(socket_path: &Path, raw_json: bool) -> Result<(), String> {
+    let line = request_line(socket_path, &serde_json::json!({"command": "violations"}))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    print!("{}", violations_output(&line, raw_json, now)?);
+    Ok(())
+}
+
+/// What `print_violations` prints for the reply `line` at unix second `now`,
+/// or the error of a reply that is not `ok`.
+fn violations_output(line: &str, raw_json: bool, now: u64) -> Result<String, String> {
+    let resp: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("invalid JSON response: {e}"))?;
+    if resp.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error")
+            .to_string());
+    }
+    if raw_json {
+        return Ok(json_text(line));
+    }
+    Ok(violation_lines(
+        resp.get("data").unwrap_or(&serde_json::Value::Null),
+        now,
+    ))
+}
+
+/// The text of `--violations` for the data of a `violations` reply at unix
+/// second `now`: one line per entry in the order of the reply, then one line
+/// for each bus with changes the last pass did not list. The time of an entry
+/// is the last pass that found it, so the age is when it was last seen.
+fn violation_lines(data: &serde_json::Value, now: u64) -> String {
+    let entries = data
+        .get("violations")
+        .and_then(|v| v.as_array())
+        .map_or(&[][..], |v| v.as_slice());
+    let rows: Vec<[String; 4]> = entries
+        .iter()
+        .map(|entry| {
+            let stands = entry.get("standing").and_then(|v| v.as_bool()) == Some(true);
+            let at = entry.get("at_unix").and_then(|v| v.as_u64()).unwrap_or(now);
+            let selector = match entry.get("selector").and_then(|v| v.as_str()) {
+                Some(selector) => selector,
+                None => text(entry, "bus"),
+            };
+            let message = text(entry, "message");
+            let mut shown = escaped(message).into_owned();
+            let name = text(entry, "name");
+            if !name.is_empty() && !message.contains(name) {
+                shown.push_str(&format!(" [{}]", escaped(name)));
+            }
+            [
+                if stands { "stands" } else { "gone" }.to_string(),
+                format!("seen {} ago", format_duration(now.saturating_sub(at))),
+                escaped(selector).into_owned(),
+                shown,
+            ]
+        })
+        .collect();
+    let width = |column: usize| {
+        rows.iter()
+            .map(|row| row[column].chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let (stands, seen, selector) = (width(0), width(1), width(2));
+    let mut out = String::new();
+    if rows.is_empty() {
+        out.push_str("No violations since the daemon started.\n");
+    }
+    for [a, b, c, d] in &rows {
+        out.push_str(&format!("{a:<stands$}  {b:<seen$}  {c:<selector$}  {d}\n"));
+    }
+    let not_listed = data.get("not_listed").and_then(|v| v.as_object());
+    for (bus, count) in not_listed.into_iter().flatten() {
+        let count = count.as_u64().unwrap_or(0);
+        let changes = if count == 1 { "change" } else { "changes" };
+        let label = BUSES
+            .iter()
+            .find(|(key, _)| bus_state_key(key) == bus)
+            .map_or_else(|| escaped(bus), |(_, label)| (*label).into());
+        out.push_str(&format!("{label}: {count} more {changes} not listed\n"));
+    }
+    out
 }
 
 /// Render a whole-second duration as `1h 2m 5s`, dropping empty leading units.
@@ -1086,6 +1183,134 @@ mod tests {
             shown("revoked sdcard:0xdead\nbeef\u{1b}[2J"),
             "revoked sdcard:0xdead\\nbeef\\x1b[2J\n"
         );
+    }
+
+    /// One entry of a `violations` reply, recorded `age` seconds before 10000.
+    fn violation(
+        standing: bool,
+        age: u64,
+        bus: &str,
+        selector: Option<&str>,
+        name: Option<&str>,
+        message: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "at_unix": 10_000 - age,
+            "bus": bus,
+            "selector": selector,
+            "name": name,
+            "message": message,
+            "standing": standing,
+            "appeared": true,
+        })
+    }
+
+    /// The README shows this output.
+    #[test]
+    fn test_violation_lines_print_one_line_per_entry_in_the_order_of_the_reply() {
+        let data = serde_json::json!({
+            "violations": [
+                violation(true, 2, "usb", Some("usb:0951:1666"), Some("DataTraveler 3.0"),
+                    "USB VIOLATION: unauthorized device added: 0951:1666 [DataTraveler 3.0]"),
+                violation(false, 3725, "lid", None, None, "LID VIOLATION: laptop lid closed"),
+                violation(false, 40, "display", Some("display:DEL:a0b1:12345"), Some("DELL U2720Q"),
+                    "DISPLAY VIOLATION: DP-1 connected"),
+            ],
+            "not_listed": {"usb": 4},
+        });
+
+        assert_eq!(
+            violation_lines(&data, 10_000),
+            "stands  seen 2s ago        usb:0951:1666           \
+             USB VIOLATION: unauthorized device added: 0951:1666 [DataTraveler 3.0]\n\
+             gone    seen 1h 2m 5s ago  lid                     LID VIOLATION: laptop lid closed\n\
+             gone    seen 40s ago       display:DEL:a0b1:12345  \
+             DISPLAY VIOLATION: DP-1 connected [DELL U2720Q]\n\
+             USB: 4 more changes not listed\n"
+        );
+    }
+
+    #[test]
+    fn test_violation_lines_say_so_when_there_are_none() {
+        let data = serde_json::json!({"violations": [], "not_listed": {}});
+        assert_eq!(
+            violation_lines(&data, 10_000),
+            "No violations since the daemon started.\n"
+        );
+    }
+
+    #[test]
+    fn test_violation_lines_end_with_a_line_for_each_bus_with_changes_not_listed() {
+        let data = serde_json::json!({
+            "violations": [violation(true, 0, "sdcard", Some("sdcard:0x1"), None, "SD CARD VIOLATION")],
+            "not_listed": {"sdcard": 1, "pci": 9},
+        });
+        let text = violation_lines(&data, 10_000);
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(lines.len(), 3, "{text}");
+        assert!(lines[0].starts_with("stands"), "{text}");
+        assert!(
+            lines.contains(&"SD card: 1 more change not listed"),
+            "{text}"
+        );
+        assert!(lines.contains(&"PCI: 9 more changes not listed"), "{text}");
+    }
+
+    /// The name, the selector and the message are text a device reported.
+    #[test]
+    fn test_violation_lines_show_control_characters_as_text() {
+        let data = serde_json::json!({
+            "violations": [
+                violation(true, 0, "thunderbolt", Some("thunderbolt:ab\u{1b}[2Kcd"),
+                    Some("Dock\nusb:dead:beef"), "THUNDERBOLT VIOLATION: new\ndevice"),
+                violation(false, 0, "thunderbolt", Some("thunderbolt:ef\ngh"),
+                    Some("Drive\u{1b}]0;x"), "THUNDERBOLT VIOLATION: gone"),
+            ],
+            "not_listed": {},
+        });
+        let text = violation_lines(&data, 10_000);
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(lines.len(), 2, "one line per entry: {text}");
+        assert!(lines[0].contains("thunderbolt:ab\\x1b[2Kcd"), "{text}");
+        assert!(lines[0].contains("[Dock\\nusb:dead:beef]"), "{text}");
+        assert!(lines[0].contains("new\\ndevice"), "{text}");
+        assert!(lines[1].contains("thunderbolt:ef\\ngh"), "{text}");
+        assert!(lines[1].contains("[Drive\\x1b]0;x]"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+
+    #[test]
+    fn test_violations_json_is_the_reply_as_it_came() {
+        let reply = serde_json::json!({"ok": true, "data": {
+            "violations": [violation(true, 5, "usb", Some("usb:0951:1666"), None, "USB VIOLATION")],
+            "not_listed": {"usb": 2},
+        }});
+
+        let printed = violations_output(&reply.to_string(), true, 10_000).unwrap();
+
+        assert_eq!(printed, json_text(&reply.to_string()));
+        let back: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(back, reply);
+    }
+
+    /// The caller exits with 1 on an error.
+    #[test]
+    fn test_print_violations_returns_the_error_of_the_daemon() {
+        let (_dir, path) = serve_once(r#"{"ok":false,"error":"nope"}"#);
+        assert_eq!(print_violations(&path, false).unwrap_err(), "nope");
+        let (_dir, path) = serve_once(r#"{"ok":false,"error":"nope"}"#);
+        assert_eq!(print_violations(&path, true).unwrap_err(), "nope");
+
+        let dir = TempDir::new().unwrap();
+        assert!(print_violations(&dir.path().join("none.sock"), false).is_err());
+    }
+
+    #[test]
+    fn test_print_violations_accepts_an_empty_list() {
+        let (_dir, path) = serve_once(r#"{"ok":true,"data":{"violations":[],"not_listed":{}}}"#);
+        assert!(print_violations(&path, false).is_ok());
     }
 
     #[test]

@@ -67,6 +67,16 @@ first or last in its section: two entries added there conflict. -->
   `kill_started`, true once a kill has started; and `sleep_ms` from the
   config. The answer to `learn` gives the length of learning mode in
   seconds as `learn_until_secs`.
+- Each entry of the `violations` reply has two more fields: `standing`,
+  true when the last poll found the violation, and `appeared`, true when
+  it is a device that appeared. The reply has `not_listed`: for each bus
+  where the last poll found more than 8 changes, the number it did not
+  list. It is `{}` when there are none.
+- `plugkill --violations` prints the violation history, one line per
+  entry: `stands` or `gone`, how long ago a poll last saw it, its selector
+  or, for an event, its bus, and the message, with the device name when
+  the message does not hold it. A line for each bus in `not_listed`
+  follows. With `--json` it prints the reply as it came.
 - plugkill-gui: the read-only section "Commands and destruction" in the
   Settings ends with the kill deadline, as
   `Kill deadline: powers off 30 s after a kill starts`, or as

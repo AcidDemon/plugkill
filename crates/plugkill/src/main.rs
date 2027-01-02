@@ -159,6 +159,10 @@ struct Cli {
     #[arg(long)]
     revoke_all: bool,
 
+    /// List the violations the daemon remembers
+    #[arg(long)]
+    violations: bool,
+
     /// List active allowances
     #[arg(long)]
     allowances: bool,
@@ -431,6 +435,13 @@ fn main() {
             ipc::AllowanceOutput::Table
         };
         if let Err(e) = ipc::print_allowances(&cli.socket, output) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if cli.violations {
+        if let Err(e) = ipc::print_violations(&cli.socket, raw_json) {
             eprintln!("Error: {e}");
             std::process::exit(1);
         }

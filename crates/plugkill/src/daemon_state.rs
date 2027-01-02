@@ -293,7 +293,7 @@ impl DaemonState {
                     && v.id == violation.id
                     && v.description == violation.description
             });
-            let stands = self.last_pass.iter().any(|h| h.is(&violation));
+            let stands = self.stands(&violation);
             match found {
                 Some(i) if stands => self.violations[i].0 = at,
                 Some(i) => {
@@ -320,6 +320,12 @@ impl DaemonState {
             .map(|(_, v)| v)
             .find(|v| first.is(v))
             .or(top)
+    }
+
+    /// Whether the last pass found `violation`: its bus, device and text, in
+    /// any mode.
+    pub fn stands(&self, violation: &Violation) -> bool {
+        self.last_pass.iter().any(|h| h.is(violation))
     }
 
     /// The history, newest first, each with the unix second it was recorded.
