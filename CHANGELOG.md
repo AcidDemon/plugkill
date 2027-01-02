@@ -115,10 +115,11 @@ first or last in its section: two entries added there conflict. -->
 - The allowance table holds at most 256 allowances. `--allow-last` refuses
   the 257th, `--pair` opens no window while the table is full, and a
   window still open when it fills admits nothing.
-- A pairing window that sees two new devices in the same poll admits the
-  first, and the second is a violation in that poll. In enforce mode the
-  second device kills one poll sooner than before. Before, the poll after
-  the admission found it.
+- A poll goes on after a pairing window admits a device. Any other
+  violation in that poll, such as a second new device, a removal or a
+  closed lid, is handled in that same poll, so in enforce mode it kills one
+  poll sooner than before. Before, the poll ended at the admission and the
+  next poll found it.
 - A command that changes the state answers after the state is written,
   and says so when it could not be written.
 - A listed folder that is a symlink is no longer followed: a kill removes
