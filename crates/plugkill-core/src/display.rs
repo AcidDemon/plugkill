@@ -283,26 +283,43 @@ impl DisplaySnapshot {
         self.connectors.iter().find(|c| c.connector == connector)
     }
 
-    /// First difference against `baseline`, or `None` when they agree.
+    /// First difference against `baseline`, or `None` when they agree: the
+    /// first entry of `changes`.
     pub fn detect_changes(&self, baseline: &DisplaySnapshot) -> Option<DisplayChange> {
+        self.changes(baseline).into_iter().next()
+    }
+
+    /// Every difference against `baseline`, or an empty list when they agree.
+    ///
+    /// When the generation counters differ the list is `TopologyChanged` and
+    /// nothing else. Otherwise it holds one change for each connector of this
+    /// snapshot that differs, in the order of `connectors`, then one
+    /// `Disappeared` for each connector of the baseline that is gone, in the
+    /// order of the baseline. `from_connectors` sorts both by name, compared
+    /// as a string. The first entry is the same from poll to poll while the
+    /// same monitors are attached.
+    pub fn changes(&self, baseline: &DisplaySnapshot) -> Vec<DisplayChange> {
         if self.opaque_generation != baseline.opaque_generation {
-            return Some(DisplayChange::TopologyChanged);
+            return vec![DisplayChange::TopologyChanged];
         }
+        let mut changes = Vec::new();
         for c in &self.connectors {
             let Some(was) = baseline.get(&c.connector) else {
-                return Some(DisplayChange::Appeared(c.connector.clone()));
+                changes.push(DisplayChange::Appeared(c.connector.clone()));
+                continue;
             };
             if c.connected != was.connected {
-                return Some(if c.connected {
+                changes.push(if c.connected {
                     DisplayChange::Connected(c.connector.clone())
                 } else {
                     DisplayChange::Disconnected(c.connector.clone())
                 });
+                continue;
             }
             // Identity only means anything while something is attached. A
             // disconnected connector reports no EDID on either side.
             if c.connected && c.edid != was.edid {
-                return Some(DisplayChange::Replaced {
+                changes.push(DisplayChange::Replaced {
                     connector: c.connector.clone(),
                     now: c.edid.clone(),
                 });
@@ -310,10 +327,10 @@ impl DisplaySnapshot {
         }
         for was in &baseline.connectors {
             if self.get(&was.connector).is_none() {
-                return Some(DisplayChange::Disappeared(was.connector.clone()));
+                changes.push(DisplayChange::Disappeared(was.connector.clone()));
             }
         }
-        None
+        changes
     }
 }
 
@@ -537,5 +554,63 @@ mod tests {
             .to_string(),
             "DP-6 now SAM:772d:811021873 (Odyssey G93SD)"
         );
+    }
+
+    #[test]
+    fn test_changes_is_only_topology_changed_when_the_counter_differs() {
+        let mut baseline = DisplaySnapshot::from_connectors(vec![conn("DP-1", false, None)]);
+        baseline.opaque_generation = Some(4);
+        let mut current = DisplaySnapshot::from_connectors(vec![
+            conn("DP-1", true, Some(id("DEL", 0x4123, Some(1)))),
+            conn("DP-2", true, None),
+        ]);
+        current.opaque_generation = Some(5);
+
+        let changes = current.changes(&baseline);
+
+        assert_eq!(changes, vec![DisplayChange::TopologyChanged]);
+        assert_eq!(current.detect_changes(&baseline), changes.first().cloned());
+    }
+
+    #[test]
+    fn test_changes_lists_each_connector_that_differs_then_each_one_gone() {
+        let baseline = DisplaySnapshot::from_connectors(vec![
+            conn("eDP-1", true, Some(id("BOE", 0x0a1b, None))),
+            conn("HDMI-A-1", true, Some(id("GSM", 0x5b7f, Some(9)))),
+            conn("DP-2", false, None),
+            conn("DP-1", true, Some(id("DEL", 0x4123, Some(1)))),
+        ]);
+        let current = DisplaySnapshot::from_connectors(vec![
+            conn("HDMI-A-1", false, None),
+            conn("DP-3", true, Some(id("SAM", 0x0f12, Some(7)))),
+            conn("DP-2", false, None),
+            conn("DP-1", true, Some(id("DEL", 0x4123, Some(2)))),
+        ]);
+
+        let changes = current.changes(&baseline);
+
+        assert_eq!(
+            changes,
+            vec![
+                DisplayChange::Replaced {
+                    connector: "DP-1".to_string(),
+                    now: Some(id("DEL", 0x4123, Some(2))),
+                },
+                DisplayChange::Appeared("DP-3".to_string()),
+                DisplayChange::Disconnected("HDMI-A-1".to_string()),
+                DisplayChange::Disappeared("eDP-1".to_string()),
+            ]
+        );
+        assert_eq!(current.detect_changes(&baseline), changes.first().cloned());
+    }
+
+    #[test]
+    fn test_changes_is_empty_when_nothing_changed() {
+        let baseline = DisplaySnapshot::from_connectors(vec![
+            conn("DP-1", true, Some(id("DEL", 0x4123, Some(1)))),
+            conn("DP-2", false, None),
+        ]);
+        assert!(baseline.changes(&baseline).is_empty());
+        assert_eq!(baseline.detect_changes(&baseline), None);
     }
 }

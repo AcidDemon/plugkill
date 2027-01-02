@@ -865,6 +865,12 @@ fn main() {
         enumerate_usb: Box::new(usb::enumerate_devices),
         read_power: Box::new(power::read_power_state),
         read_lid: Box::new(lid::read_lid_state),
+        enumerate_thunderbolt: Box::new(thunderbolt::enumerate_thunderbolt_devices),
+        enumerate_sdcard: Box::new(sdcard::enumerate_sdcard_devices),
+        session_locked: Box::new(power::is_session_locked),
+        enumerate_network: Box::new(network::enumerate_interfaces),
+        enumerate_pci: Box::new(pci::enumerate_pci),
+        display_snapshot: Box::new(display::display_snapshot),
     };
     let notify: Arc<NotifyFn> = Arc::new(sd_notify);
     let kill_sequence =
@@ -914,12 +920,24 @@ fn main() {
 /// The notify call the poll pass sends its watchdog hold through.
 type NotifyFn = dyn Fn(Option<&OsStr>, &[u8], Duration) -> std::io::Result<()> + Send + Sync;
 
+/// A read that takes the names the config filters it by.
+type FilteredRead<T> = Box<dyn Fn(&[String]) -> T>;
+
+/// The PCI read, with the config ignore tokens and the exact selectors.
+type PciRead = Box<dyn Fn(&[String], &HashSet<String>) -> Result<pci::PciSnapshot, Error>>;
+
 /// The device reads one poll pass makes, so a test can hand in fakes.
 struct DeviceReaders {
     capture_usb: Box<dyn Fn() -> Result<(DeviceSnapshot, UsbNames), Error>>,
     enumerate_usb: Box<dyn Fn() -> Result<DeviceSnapshot, Error>>,
     read_power: Box<dyn Fn() -> PowerState>,
     read_lid: Box<dyn Fn() -> LidState>,
+    enumerate_thunderbolt: Box<dyn Fn() -> Result<ThunderboltSnapshot, Error>>,
+    enumerate_sdcard: Box<dyn Fn() -> Result<SdCardSnapshot, Error>>,
+    session_locked: Box<dyn Fn() -> Option<bool>>,
+    enumerate_network: FilteredRead<network::NetworkSnapshot>,
+    enumerate_pci: PciRead,
+    display_snapshot: FilteredRead<display::DisplaySnapshot>,
 }
 
 /// The daemon around one poll pass that is not the state, config, baselines,
@@ -1152,26 +1170,68 @@ fn poll_once<T>(
         }
         PollAction::Kill(description) => Some(Violation::event("relay", description)),
         PollAction::Check => detect_violations_with(
-            || (readers.enumerate_usb)(),
+            (
+                || (readers.enumerate_usb)(),
+                || (readers.enumerate_thunderbolt)(),
+                || (readers.enumerate_sdcard)(),
+            ),
             &config_arc,
             &baselines,
             &daemon_state,
             now,
         )
         .or_else(|| {
-            check_power_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
-                .map(|d| Violation::event("power", d))
+            check_power_violation_with(
+                || (readers.read_power)(),
+                || (readers.session_locked)(),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                BootInstant::now,
+                going_to_sleep,
+            )
+            .map(|d| Violation::event("power", d))
         })
         .or_else(|| {
-            check_network_violation(&config_arc, &baselines, &daemon_state, suspends)
-                .map(|d| Violation::event("network", d))
+            check_network_violation_with(
+                |interfaces| (readers.enumerate_network)(interfaces),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                BootInstant::now,
+                suspends,
+            )
+            .map(|d| Violation::event("network", d))
         })
         .or_else(|| {
-            check_lid_violation(&config_arc, &baselines, &daemon_state, going_to_sleep)
-                .map(|d| Violation::event("lid", d))
+            check_lid_violation_with(
+                || (readers.read_lid)(),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                BootInstant::now,
+                going_to_sleep,
+            )
+            .map(|d| Violation::event("lid", d))
         })
-        .or_else(|| check_pci_violation(&config_arc, &baselines, &daemon_state, now))
-        .or_else(|| check_display_violation(&config_arc, &baselines, &daemon_state, now)),
+        .or_else(|| {
+            check_pci_violation_with(
+                |ignore, exact| (readers.enumerate_pci)(ignore, exact),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                now,
+            )
+        })
+        .or_else(|| {
+            check_display_violation_with(
+                |ignore| (readers.display_snapshot)(ignore),
+                &config_arc,
+                &baselines,
+                &daemon_state,
+                now,
+            )
+        }),
     };
 
     // A device appearing while a pairing window is open is admitted rather
@@ -2135,12 +2195,16 @@ fn admit_or_keep(
     }
 }
 
-/// Check all active buses for violations, with the USB enumeration passed in
-/// so a test can change what the bus holds. Returns the first violation found,
-/// with the identity of the device behind it so `allow_last` and the pairing
-/// window have something to act on.
+/// Check the USB, Thunderbolt and SD card buses for violations, in that order,
+/// with the three enumerations passed in so a test can change what the buses
+/// hold. Returns the first violation found, with the identity of the device
+/// behind it so `allow_last` and the pairing window have something to act on.
 fn detect_violations_with(
-    enumerate_usb: impl FnOnce() -> Result<DeviceSnapshot, Error>,
+    (enumerate_usb, enumerate_thunderbolt, enumerate_sdcard): (
+        impl FnOnce() -> Result<DeviceSnapshot, Error>,
+        impl FnOnce() -> Result<ThunderboltSnapshot, Error>,
+        impl FnOnce() -> Result<SdCardSnapshot, Error>,
+    ),
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2185,22 +2249,15 @@ fn detect_violations_with(
         }
     }
 
-    if let Some(violation) = check_thunderbolt_with(
-        thunderbolt::enumerate_thunderbolt_devices,
-        &cfg,
-        &bl,
-        &allowed,
-    ) {
+    if let Some(violation) = check_thunderbolt_with(enumerate_thunderbolt, &cfg, &bl, &allowed) {
         return Some(violation);
     }
 
-    if let Some(violation) =
-        check_sdcard_with(sdcard::enumerate_sdcard_devices, &cfg, &bl, &allowed)
-    {
+    if let Some(violation) = check_sdcard_with(enumerate_sdcard, &cfg, &bl, &allowed) {
         return Some(violation);
     }
 
-    // Power check is handled separately in check_power_violation() because
+    // Power check is handled separately in check_power_violation_with() because
     // it needs mutable access to DaemonState for grace period tracking.
     None
 }
@@ -2422,8 +2479,10 @@ fn buses_to_capture(g: &config::GeneralConfig, bl: &Baselines, only_missing: boo
 /// behind one so `pair` and `allow_last` have something to act on. A
 /// removal keeps no identity: there is nothing plugged in to allow. Enumeration
 /// failure is logged rather than treated as a kill, since the FreeBSD backend
-/// shells out to pciconf.
-fn check_pci_violation(
+/// shells out to pciconf. The enumeration is passed in so a test can change
+/// what the bus holds.
+fn check_pci_violation_with(
+    enumerate: impl FnOnce(&[String], &HashSet<String>) -> Result<pci::PciSnapshot, Error>,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2438,7 +2497,7 @@ fn check_pci_violation(
     let baseline = bl.pci.as_ref()?;
 
     let (ignore, exact) = pci_ignore(&cfg, &allowed_ids(daemon_state, now));
-    let current = match pci::enumerate_pci(&ignore, &exact) {
+    let current = match enumerate(&ignore, &exact) {
         Ok(c) => c,
         Err(e) => {
             warn!("PCI enumeration failed: {e}");
@@ -2469,8 +2528,10 @@ fn check_pci_violation(
 /// disappearing, connecting or disconnecting, or a different monitor on the
 /// same connector. Carries the monitor's EDID identity when the change names
 /// one, so `pair` and `allow_last` can allow that monitor and not the port it
-/// happens to sit in.
-fn check_display_violation(
+/// happens to sit in. The display read is passed in so a test can change what
+/// the connectors hold.
+fn check_display_violation_with(
+    read_display: impl FnOnce(&[String]) -> display::DisplaySnapshot,
     config_arc: &Arc<RwLock<config::Config>>,
     baselines: &Arc<RwLock<Baselines>>,
     daemon_state: &Arc<Mutex<DaemonState>>,
@@ -2486,7 +2547,7 @@ fn check_display_violation(
     // Both sides are blanked, so an allowed monitor cancels out wherever it is
     // plugged in. The blanked snapshot is never stored, so a revoke takes
     // effect on the next poll with nothing to undo.
-    let current = hide_allowed_displays(&display::display_snapshot(&cfg.display.ignore), &allowed);
+    let current = hide_allowed_displays(&read_display(&cfg.display.ignore), &allowed);
     let change = current.detect_changes(&hide_allowed_displays(&baseline, &allowed))?;
 
     if cfg.display.policy == DisplayPolicy::Monitor {
@@ -2526,27 +2587,10 @@ fn display_identity(
 }
 
 /// Check for power supply violations, managing grace period and trigger-once state.
-/// Returns a violation description if one should be triggered, or None.
-fn check_power_violation(
-    config_arc: &Arc<RwLock<config::Config>>,
-    baselines: &Arc<RwLock<Baselines>>,
-    daemon_state: &Arc<Mutex<DaemonState>>,
-    going_to_sleep: bool,
-) -> Option<String> {
-    check_power_violation_with(
-        power::read_power_state,
-        power::is_session_locked,
-        config_arc,
-        baselines,
-        daemon_state,
-        BootInstant::now,
-        going_to_sleep,
-    )
-}
-
-/// The decision behind `check_power_violation`, with the two hardware reads
-/// handed in so the grace set and clear paths can be tested. Both stay lazy:
-/// neither is read on a poll that returns before it needs them.
+/// Returns a violation description if one should be triggered, or None. The
+/// two hardware reads are handed in so the grace set and clear paths can be
+/// tested. Both stay lazy: neither is read on a poll that returns before it
+/// needs them.
 fn check_power_violation_with(
     read_power: impl FnOnce() -> PowerState,
     session_locked: impl FnOnce() -> Option<bool>,
@@ -2714,26 +2758,9 @@ fn check_power_violation_with(
 }
 
 /// Check for network link-down violations, managing grace period.
-/// Returns a violation description if one should be triggered, or None.
-fn check_network_violation(
-    config_arc: &Arc<RwLock<config::Config>>,
-    baselines: &Arc<RwLock<Baselines>>,
-    daemon_state: &Arc<Mutex<DaemonState>>,
-    suspends: Suspends,
-) -> Option<String> {
-    check_network_violation_with(
-        network::enumerate_interfaces,
-        config_arc,
-        baselines,
-        daemon_state,
-        BootInstant::now,
-        suspends,
-    )
-}
-
-/// The decision behind `check_network_violation`, with the enumeration handed
-/// in so the grace set and clear paths can be tested. It stays lazy: an
-/// unwatched or unbaselined bus never enumerates.
+/// Returns a violation description if one should be triggered, or None. The
+/// enumeration is handed in so the grace set and clear paths can be tested.
+/// It stays lazy: an unwatched or unbaselined bus never enumerates.
 fn check_network_violation_with(
     read_interfaces: impl FnOnce(&[String]) -> network::NetworkSnapshot,
     config_arc: &Arc<RwLock<config::Config>>,
@@ -2876,26 +2903,9 @@ fn check_network_violation_with(
 }
 
 /// Check for lid close violations, managing grace period.
-/// Returns a violation description if one should be triggered, or None.
-fn check_lid_violation(
-    config_arc: &Arc<RwLock<config::Config>>,
-    baselines: &Arc<RwLock<Baselines>>,
-    daemon_state: &Arc<Mutex<DaemonState>>,
-    going_to_sleep: bool,
-) -> Option<String> {
-    check_lid_violation_with(
-        lid::read_lid_state,
-        config_arc,
-        baselines,
-        daemon_state,
-        BootInstant::now,
-        going_to_sleep,
-    )
-}
-
-/// The decision behind `check_lid_violation`, with the logind read handed in
-/// so the grace set and clear paths can be tested. It stays lazy: an unwatched
-/// or unbaselined bus never calls logind.
+/// Returns a violation description if one should be triggered, or None. The
+/// logind read is handed in so the grace set and clear paths can be tested.
+/// It stays lazy: an unwatched or unbaselined bus never calls logind.
 fn check_lid_violation_with(
     read_lid: impl FnOnce() -> LidState,
     config_arc: &Arc<RwLock<config::Config>>,
@@ -8651,6 +8661,23 @@ mod tests {
         );
     }
 
+    /// The display check as the daemon filled it before `DeviceReaders`
+    /// carried the display read: on this host's real capture.
+    fn check_display_violation(
+        config_arc: &Arc<RwLock<config::Config>>,
+        baselines: &Arc<RwLock<Baselines>>,
+        daemon_state: &Arc<Mutex<DaemonState>>,
+        now: BootInstant,
+    ) -> Option<Violation> {
+        check_display_violation_with(
+            display::display_snapshot,
+            config_arc,
+            baselines,
+            daemon_state,
+            now,
+        )
+    }
+
     /// `check_display_violation` end to end in enforce (Kill) mode. The
     /// sentinel baseline cannot equal any real capture from this host's
     /// sysfs, so a difference and therefore a violation is guaranteed
@@ -11593,6 +11620,12 @@ mod tests {
             enumerate_usb: Box::new(move || Ok(live.clone())),
             read_power: Box::new(|| PowerState::Unknown),
             read_lid: Box::new(|| LidState::Unknown),
+            enumerate_thunderbolt: Box::new(|| Ok(ThunderboltSnapshot::from_set(HashSet::new()))),
+            enumerate_sdcard: Box::new(|| Ok(SdCardSnapshot::from_set(HashSet::new()))),
+            session_locked: Box::new(|| None),
+            enumerate_network: Box::new(|_| network::NetworkSnapshot::from_map(HashMap::new())),
+            enumerate_pci: Box::new(|_, _| Ok(pci::PciSnapshot::from_set(HashSet::new()))),
+            display_snapshot: Box::new(|_| display::DisplaySnapshot::from_connectors(Vec::new())),
         }
     }
 
@@ -12302,6 +12335,483 @@ mod tests {
             "a dry run sends no watchdog hold: {:?}",
             sent.lock().unwrap()
         );
+    }
+
+    // --- which buses one pass reads, in which order -------------------------
+
+    /// The eight checks of a pass, in the order `poll_once` runs them.
+    const PASS_BUSES: [&str; 8] = [
+        "usb",
+        "thunderbolt",
+        "sdcard",
+        "power",
+        "network",
+        "lid",
+        "pci",
+        "display",
+    ];
+
+    /// How the kill reason of each bus in `PASS_BUSES` begins.
+    const PASS_VIOLATIONS: [&str; 8] = [
+        "USB VIOLATION",
+        "THUNDERBOLT VIOLATION",
+        "SD CARD VIOLATION",
+        "POWER VIOLATION",
+        "NETWORK VIOLATION",
+        "LID VIOLATION",
+        "PCI VIOLATION",
+        "DISPLAY VIOLATION",
+    ];
+
+    type ReadLog = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+    /// The reads of one recording pass in their order, its kill calls, and the
+    /// state after it.
+    type RecordedPass = (
+        Vec<&'static str>,
+        Vec<(String, bool)>,
+        Arc<Mutex<DaemonState>>,
+    );
+
+    /// What each reader of a recording pass returns.
+    #[derive(Clone)]
+    struct PassReadings {
+        usb: DeviceSnapshot,
+        thunderbolt: ThunderboltSnapshot,
+        sdcard: SdCardSnapshot,
+        power: PowerState,
+        session_locked: Option<bool>,
+        network: network::NetworkSnapshot,
+        lid: LidState,
+        pci: pci::PciSnapshot,
+        display: display::DisplaySnapshot,
+    }
+
+    fn eth0(link: network::LinkState) -> network::NetworkSnapshot {
+        network::NetworkSnapshot::from_map([("eth0".to_string(), link)].into())
+    }
+
+    fn pci_of(selectors: &[&str]) -> pci::PciSnapshot {
+        pci::PciSnapshot::from_set(selectors.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// The readings that match `all_buses_fixture`'s baselines.
+    fn quiet_readings() -> PassReadings {
+        PassReadings {
+            usb: snapshot_of(&[]),
+            thunderbolt: ThunderboltSnapshot::from_set(HashSet::new()),
+            sdcard: SdCardSnapshot::from_set(HashSet::new()),
+            power: PowerState::Ac,
+            session_locked: Some(true),
+            network: eth0(network::LinkState::Up),
+            lid: LidState::Open,
+            pci: pci_of(&["0000:00:02.0"]),
+            display: display::DisplaySnapshot::from_connectors(vec![attached(
+                "DP-1",
+                Some(monitor("DEL", 0x4123, 1)),
+            )]),
+        }
+    }
+
+    /// The readings with a change on each bus of `PASS_BUSES` numbered in
+    /// `buses`, counted from 1.
+    fn readings_with_changes(buses: &[usize]) -> PassReadings {
+        let mut r = quiet_readings();
+        for &bus in buses {
+            match PASS_BUSES[bus - 1] {
+                "usb" => r.usb = snapshot_of(&[(&usb_id("0781", "5583"), 1)]),
+                "thunderbolt" => {
+                    r.thunderbolt = ThunderboltSnapshot::from_set([tb_id("dock")].into())
+                }
+                "sdcard" => r.sdcard = SdCardSnapshot::from_set([sd_id("0x1234")].into()),
+                "power" => r.power = PowerState::Battery,
+                "network" => r.network = eth0(network::LinkState::Down),
+                "lid" => r.lid = LidState::Closed,
+                "pci" => r.pci = pci_of(&["0000:00:02.0", "0000:03:00.0"]),
+                "display" => {
+                    r.display
+                        .connectors
+                        .push(attached("HDMI-A-1", Some(monitor("SAM", 0x0f12, 7))));
+                }
+                other => unreachable!("no bus {other}"),
+            }
+        }
+        r
+    }
+
+    /// Readers that write the name of their read into the log and return the
+    /// readings handed in. The two capture reads log too, so a pass that
+    /// takes a baseline shows it.
+    fn recording_readers(readings: PassReadings) -> (ReadLog, DeviceReaders) {
+        let log: ReadLog = Default::default();
+        let logged = |name: &'static str| {
+            let log = log.clone();
+            move || log.borrow_mut().push(name)
+        };
+        let (r, note) = (readings.clone(), logged("capture usb"));
+        let capture_usb = Box::new(move || {
+            note();
+            Ok((r.usb.clone(), UsbNames::new()))
+        });
+        let (r, note) = (readings.clone(), logged("usb"));
+        let enumerate_usb = Box::new(move || {
+            note();
+            Ok(r.usb.clone())
+        });
+        let (r, note) = (readings.clone(), logged("power"));
+        let read_power = Box::new(move || {
+            note();
+            r.power
+        });
+        let (r, note) = (readings.clone(), logged("lid"));
+        let read_lid = Box::new(move || {
+            note();
+            r.lid
+        });
+        let (r, note) = (readings.clone(), logged("thunderbolt"));
+        let enumerate_thunderbolt = Box::new(move || {
+            note();
+            Ok(r.thunderbolt.clone())
+        });
+        let (r, note) = (readings.clone(), logged("sdcard"));
+        let enumerate_sdcard = Box::new(move || {
+            note();
+            Ok(r.sdcard.clone())
+        });
+        let (r, note) = (readings.clone(), logged("session lock"));
+        let session_locked = Box::new(move || {
+            note();
+            r.session_locked
+        });
+        let (r, note) = (readings.clone(), logged("network"));
+        let enumerate_network = Box::new(move |_: &[String]| {
+            note();
+            r.network.clone()
+        });
+        let (r, note) = (readings.clone(), logged("pci"));
+        let enumerate_pci = Box::new(move |_: &[String], _: &HashSet<String>| {
+            note();
+            Ok(r.pci.clone())
+        });
+        let (r, note) = (readings, logged("display"));
+        let display_snapshot = Box::new(move |_: &[String]| {
+            note();
+            r.display.clone()
+        });
+        let readers = DeviceReaders {
+            capture_usb,
+            enumerate_usb,
+            read_power,
+            read_lid,
+            enumerate_thunderbolt,
+            enumerate_sdcard,
+            session_locked,
+            enumerate_network,
+            enumerate_pci,
+            display_snapshot,
+        };
+        (log, readers)
+    }
+
+    /// All eight checks on, each with a baseline, so the baseline step of a
+    /// pass reads nothing. Every policy kills with no grace, and the power
+    /// check asks for a locked session.
+    fn all_buses_fixture(mode: DaemonMode, dry_run: bool) -> UsbPassFixture {
+        let mut cfg = config::Config::default();
+        cfg.general.dry_run = dry_run;
+        cfg.general.watch_usb = true;
+        cfg.general.watch_thunderbolt = true;
+        cfg.general.watch_sdcard = true;
+        cfg.general.watch_power = true;
+        cfg.general.watch_network = true;
+        cfg.general.watch_lid = true;
+        cfg.general.watch_pci = true;
+        cfg.general.watch_display = true;
+        cfg.power.policy = PowerPolicy::AcRequired;
+        cfg.power.grace_secs = 0;
+        cfg.power.require_locked = true;
+        cfg.network.policy = NetworkPolicy::Kill;
+        cfg.network.grace_secs = 0;
+        cfg.lid.policy = LidPolicy::Kill;
+        cfg.lid.grace_secs = 0;
+        cfg.pci.policy = PciPolicy::Kill;
+        cfg.display.policy = DisplayPolicy::Kill;
+
+        let quiet = quiet_readings();
+        let mut bl = empty_baselines();
+        bl.usb = Some(quiet.usb);
+        bl.thunderbolt = Some(quiet.thunderbolt);
+        bl.sdcard = Some(quiet.sdcard);
+        bl.power = Some(quiet.power);
+        bl.network = Some(quiet.network);
+        bl.lid = Some(quiet.lid);
+        bl.pci = Some(quiet.pci);
+        bl.display = Some(quiet.display);
+        (
+            Arc::new(RwLock::new(cfg)),
+            Arc::new(RwLock::new(bl)),
+            Arc::new(Mutex::new(DaemonState::new_for_test(mode))),
+        )
+    }
+
+    /// One pass at `now` over `all_buses_fixture` with the readings given and
+    /// with the bus numbered `switch_off`, counted from 1, switched off.
+    /// Returns the reads in the order they came, the kill calls, and the state.
+    fn recording_pass(
+        now: BootInstant,
+        mode: DaemonMode,
+        dry_run: bool,
+        switch_off: Option<usize>,
+        readings: PassReadings,
+    ) -> RecordedPass {
+        let (config, baselines, state) = all_buses_fixture(mode, dry_run);
+        if let Some(bus) = switch_off {
+            let g = &mut config.write().unwrap().general;
+            match PASS_BUSES[bus - 1] {
+                "usb" => g.watch_usb = false,
+                "thunderbolt" => g.watch_thunderbolt = false,
+                "sdcard" => g.watch_sdcard = false,
+                "power" => g.watch_power = false,
+                "network" => g.watch_network = false,
+                "lid" => g.watch_lid = false,
+                "pci" => g.watch_pci = false,
+                "display" => g.watch_display = false,
+                other => unreachable!("no bus {other}"),
+            }
+        }
+        let (log, readers) = recording_readers(readings);
+        let (kills, kill_fn) = recording_kill();
+        let notify = no_notify();
+        let wake = PollWake::default();
+        let mut inhibitor = None;
+
+        run_poll_pass(
+            now,
+            &config,
+            &baselines,
+            &state,
+            &readers,
+            &kill_fn,
+            &mut inhibitor,
+            &wake,
+            &notify,
+        );
+
+        let reads = log.borrow().clone();
+        let kills = kills.lock().unwrap().clone();
+        (reads, kills, state)
+    }
+
+    /// The reads of a pass that stops at bus `k` of `PASS_BUSES`, counted
+    /// from 1, because that bus has a change. Power asks for the session lock
+    /// only on a reading of battery.
+    fn reads_up_to(k: usize) -> Vec<&'static str> {
+        let mut reads = PASS_BUSES[..k].to_vec();
+        if PASS_BUSES[k - 1] == "power" {
+            reads.push("session lock");
+        }
+        reads
+    }
+
+    // Enforce mode kills on the first violation, after the same reads as
+    // before and no later. Task 1 of the poll design pinned these rows; no
+    // later task of that design edits them.
+
+    #[test]
+    fn test_an_enforce_pass_reads_up_to_the_first_bus_with_a_change_and_kills_once() {
+        let now = BootInstant::now();
+        for k in 1..=PASS_BUSES.len() {
+            let (reads, kills, _) = recording_pass(
+                now,
+                DaemonMode::Enforce,
+                false,
+                None,
+                readings_with_changes(&[k]),
+            );
+            assert_eq!(reads, reads_up_to(k), "a change on {}", PASS_BUSES[k - 1]);
+            assert_eq!(
+                kills.len(),
+                1,
+                "a change on {}: {kills:?}",
+                PASS_BUSES[k - 1]
+            );
+            assert!(
+                kills[0].0.starts_with(PASS_VIOLATIONS[k - 1]),
+                "a change on {}: {}",
+                PASS_BUSES[k - 1],
+                kills[0].0
+            );
+            assert!(
+                !kills[0].1,
+                "a change on {}: not a dry run",
+                PASS_BUSES[k - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_enforce_pass_with_two_changes_reads_up_to_the_first_and_kills_once() {
+        let now = BootInstant::now();
+        let (reads, kills, _) = recording_pass(
+            now,
+            DaemonMode::Enforce,
+            false,
+            None,
+            readings_with_changes(&[3, 6]),
+        );
+        assert_eq!(reads, reads_up_to(3));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(
+            kills[0].0.starts_with("SD CARD VIOLATION"),
+            "{}",
+            kills[0].0
+        );
+        assert!(!kills[0].1, "not a dry run");
+    }
+
+    #[test]
+    fn test_an_enforce_pass_with_no_change_reads_every_bus_and_kills_nothing() {
+        let now = BootInstant::now();
+        let (reads, kills, _) =
+            recording_pass(now, DaemonMode::Enforce, false, None, quiet_readings());
+        assert_eq!(reads, PASS_BUSES.to_vec());
+        assert!(kills.is_empty(), "{kills:?}");
+    }
+
+    #[test]
+    fn test_an_enforce_pass_does_not_read_a_bus_that_is_switched_off() {
+        let now = BootInstant::now();
+        for k in 1..=PASS_BUSES.len() {
+            let (reads, kills, _) = recording_pass(
+                now,
+                DaemonMode::Enforce,
+                false,
+                Some(k),
+                readings_with_changes(&[k]),
+            );
+            let others: Vec<_> = PASS_BUSES
+                .iter()
+                .copied()
+                .filter(|b| *b != PASS_BUSES[k - 1])
+                .collect();
+            assert_eq!(reads, others, "{} switched off", PASS_BUSES[k - 1]);
+            assert!(
+                kills.is_empty(),
+                "{} switched off: {kills:?}",
+                PASS_BUSES[k - 1]
+            );
+        }
+    }
+
+    // Learn mode and a dry run read as far as enforce mode while the checks
+    // stop at the first violation.
+
+    #[test]
+    fn test_a_learn_mode_pass_reads_up_to_the_first_bus_with_a_change() {
+        let now = BootInstant::now();
+        for k in 1..=PASS_BUSES.len() {
+            let (reads, kills, state) = recording_pass(
+                now,
+                DaemonMode::Learn,
+                false,
+                None,
+                readings_with_changes(&[k]),
+            );
+            assert_eq!(reads, reads_up_to(k), "a change on {}", PASS_BUSES[k - 1]);
+            assert!(
+                kills.is_empty(),
+                "a change on {}: {kills:?}",
+                PASS_BUSES[k - 1]
+            );
+            assert_eq!(
+                state.lock().unwrap().violations_logged,
+                1,
+                "a change on {}",
+                PASS_BUSES[k - 1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_a_learn_mode_pass_with_two_changes_reads_up_to_the_first() {
+        let now = BootInstant::now();
+        let (reads, kills, state) = recording_pass(
+            now,
+            DaemonMode::Learn,
+            false,
+            None,
+            readings_with_changes(&[3, 6]),
+        );
+        assert_eq!(reads, reads_up_to(3));
+        assert!(kills.is_empty(), "{kills:?}");
+        assert_eq!(state.lock().unwrap().violations_logged, 1);
+    }
+
+    #[test]
+    fn test_a_learn_mode_pass_with_no_change_reads_every_bus() {
+        let now = BootInstant::now();
+        let (reads, kills, state) =
+            recording_pass(now, DaemonMode::Learn, false, None, quiet_readings());
+        assert_eq!(reads, PASS_BUSES.to_vec());
+        assert!(kills.is_empty(), "{kills:?}");
+        assert_eq!(state.lock().unwrap().violations_logged, 0);
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_reads_up_to_the_first_bus_with_a_change() {
+        let now = BootInstant::now();
+        for k in 1..=PASS_BUSES.len() {
+            let (reads, kills, _) = recording_pass(
+                now,
+                DaemonMode::Enforce,
+                true,
+                None,
+                readings_with_changes(&[k]),
+            );
+            assert_eq!(reads, reads_up_to(k), "a change on {}", PASS_BUSES[k - 1]);
+            assert_eq!(
+                kills.len(),
+                1,
+                "a change on {}: {kills:?}",
+                PASS_BUSES[k - 1]
+            );
+            assert!(
+                kills[0].0.starts_with(PASS_VIOLATIONS[k - 1]),
+                "a change on {}: {}",
+                PASS_BUSES[k - 1],
+                kills[0].0
+            );
+            assert!(kills[0].1, "a change on {}: a dry run", PASS_BUSES[k - 1]);
+        }
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_with_two_changes_reads_up_to_the_first() {
+        let now = BootInstant::now();
+        let (reads, kills, _) = recording_pass(
+            now,
+            DaemonMode::Enforce,
+            true,
+            None,
+            readings_with_changes(&[3, 6]),
+        );
+        assert_eq!(reads, reads_up_to(3));
+        assert_eq!(kills.len(), 1, "{kills:?}");
+        assert!(
+            kills[0].0.starts_with("SD CARD VIOLATION"),
+            "{}",
+            kills[0].0
+        );
+        assert!(kills[0].1, "a dry run");
+    }
+
+    #[test]
+    fn test_a_dry_run_pass_with_no_change_reads_every_bus() {
+        let now = BootInstant::now();
+        let (reads, kills, _) =
+            recording_pass(now, DaemonMode::Enforce, true, None, quiet_readings());
+        assert_eq!(reads, PASS_BUSES.to_vec());
+        assert!(kills.is_empty(), "{kills:?}");
     }
 
     #[test]
